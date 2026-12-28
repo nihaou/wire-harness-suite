@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Delete Harness</title>
+  <path d="M12 18 L52 18" fill="none" stroke="currentColor" stroke-width="4.4"/>
+  <path d="M24 18 L24 12 Q24 10 26 10 L38 10 Q40 10 40 12 L40 18" fill="none" stroke="currentColor" stroke-width="4.0"/>
+  <path d="M17 18 L20 52 Q20 55 23 55 L41 55 Q44 55 44 52 L47 18" fill="none" stroke="currentColor" stroke-width="4.2"/>
+  <path d="M27 27 L27 46" fill="none" stroke="#236ead" stroke-width="3.8"/>
+  <path d="M37 27 L37 46" fill="none" stroke="#236ead" stroke-width="3.8"/>
+</svg>

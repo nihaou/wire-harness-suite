@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Auto 3D Spline Harness</title>
+  <path d="M10 48 C10 28 24 14 32 32 C40 50 54 36 54 16 L49 16 C49 32 41 42 36 30 C28 10 15 16 15 48 Z" fill="currentColor"/>
+  <circle cx="12.5" cy="48" r="6" fill="currentColor"/>
+  <circle cx="32" cy="32" r="5" fill="currentColor"/>
+  <circle cx="51.5" cy="16" r="6" fill="currentColor"/>
+</svg>

@@ -1,0 +1,82 @@
+package craft:plugin@0.2.0;
+
+interface types {
+    type json = string;
+
+    record command-failure {
+        command: string,
+        reason: string,
+    }
+
+    record field-failure {
+        field: string,
+        reason: string,
+    }
+
+    variant plugin-error {
+        permission-denied(string),
+        command-failed(command-failure),
+        limit-exceeded(string),
+        invalid-manifest(field-failure),
+        invalid-input(field-failure),
+        trap(string),
+        cancelled,
+        unsupported(string),
+    }
+}
+
+interface commands {
+    use types.{json, plugin-error};
+    run: func(command: string, args: json) -> result<json, plugin-error>;
+}
+
+interface log {
+    enum level {
+        debug,
+        info,
+        warn,
+        error,
+    }
+    log: func(level: level, message: string);
+}
+
+interface files {
+    use types.{plugin-error};
+    read-file: func(grant: string, path: string) -> result<list<u8>, plugin-error>;
+    write-file: func(grant: string, path: string, data: list<u8>) -> result<_, plugin-error>;
+}
+
+interface storage {
+    use types.{plugin-error};
+    put-blob: func(name: string, data: list<u8>, cache: bool, append: bool) -> result<u64, plugin-error>;
+    get-blob: func(plugin: option<string>, name: string, offset: u64, len: u32) -> result<list<u8>, plugin-error>;
+    get-document: func(plugin: option<string>, offset: u64, len: u32) -> result<list<u8>, plugin-error>;
+}
+
+interface user-storage {
+    use types.{json, plugin-error};
+    get: func(key: string) -> result<option<json>, plugin-error>;
+    set: func(key: string, value: json) -> result<_, plugin-error>;
+    remove: func(key: string) -> result<bool, plugin-error>;
+    %list: func() -> result<list<string>, plugin-error>;
+}
+
+interface entry {
+    use types.{json, plugin-error};
+    execute: func(entry: string, params: json) -> result<json, plugin-error>;
+}
+
+interface dialog-provider {
+    use types.{json, plugin-error};
+    update-fields: func(entry: string, values: json) -> result<json, plugin-error>;
+}
+
+world command-plugin {
+    import commands;
+    import log;
+    import files;
+    import storage;
+    import user-storage;
+    export entry;
+    export dialog-provider;
+}

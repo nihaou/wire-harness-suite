@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Harness BOM and Cut-List</title>
+  <path d="M12 10 L52 10 Q56 10 56 14 L56 50 Q56 54 52 54 L12 54 Q8 54 8 50 L8 14 Q8 10 12 10 Z" fill="none" stroke="currentColor" stroke-width="4.2"/>
+  <path d="M8 22 L56 22" fill="none" stroke="currentColor" stroke-width="3.6"/>
+  <path d="M8 38 L56 38" fill="none" stroke="currentColor" stroke-width="3.2"/>
+  <path d="M24 22 L24 54" fill="none" stroke="currentColor" stroke-width="3.2"/>
+  <path d="M30 30 L48 30" fill="none" stroke="#236ead" stroke-width="3.6"/>
+  <path d="M30 46 L44 46" fill="none" stroke="#236ead" stroke-width="3.6"/>
+</svg>

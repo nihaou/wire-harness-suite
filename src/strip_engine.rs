@@ -1,0 +1,2552 @@
+//! 외피(Jacket) + 양단 피복 탈피(Strip) + 내부 심선(Internal Cores) + 전오전기 JOR 링단자 / JOP·JOV 핀단자 / JOY Y-단자 / 페룰 + 마커 슬리브 + 다심 개별 분기(Fan-out)/공압착 3D 생성 엔진 (v0.6.0)
+//! - 모든 탈피 심선·압착 배럴·핀 팁·식별 마커 슬리브 경로를 단 1개의 공용 3D 스케치(`CoresSk`)에 생성합니다.
+//! - JOR 링단자·JOY Y-단자는 실제 프레스 성형 동단자처럼 **원형 링 + 테이퍼 목(Neck/Palm) 일체형 윤곽**과
+//!   **압착 배럴 바닥면 평탄 정렬(Flush Bottom)** 로 모델링되며, 기본값(`bolt_center`)에서 클릭한 시작·끝점에 볼트 홀 중심이 일치합니다.
+
+use std::collections::BTreeMap;
+use serde_json::{json, Value};
+
+use crate::harness_mod::{
+    dedup_preserve_endpoints, dist3, extract_created_curves_3d, extract_scalar_sketch_ref,
+    invalid_input, log_msg, mm_expr, run_cmd, vec_add, vec_cross, vec_dot, vec_len, vec_norm,
+    vec_scale, vec_sub,
+};
+use crate::host::{Level, PluginError};
+use crate::specs::{
+    calc_bundle_od, find_wire_resolved, resolve_effective_end_finish, resolve_jop_pin_spec,
+    resolve_jor_ring_spec,
+};
+
+pub(crate) const MAX_VISUAL_CORES: usize = 16;
+pub(crate) const JACKET_COLOR_HEX: &str = "#2b3038";
+pub(crate) const FERRULE_COLOR_HEX: &str = "#cfd6df";
+pub(crate) const JOR_METAL_COLOR_HEX: &str = "#d5dce4";
+pub(crate) const COPPER_COLOR_HEX: &str = "#c87533";
+pub(crate) const CRIMP_SLEEVE_COLOR_HEX: &str = "#d4a24c";
+pub(crate) const MARKER_SLEEVE_COLOR_HEX: &str = "#f4b400";
+
+#[derive(Debug, Clone)]
+pub(crate) struct CoreFanoutTarget {
+    /// 실제 장착면 위의 중심점 (링 볼트 중심 / 핀 삽입구 중심 / 일반 목표점)
+    pub mount_pt: [f64; 3],
+    /// 자동 감지 또는 지정된 장착면 외향 법선 (+nf)
+    pub face_normal: Option<[f64; 3]>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TerminalOptions<'a> {
+    pub start_finish: &'a str,
+    pub end_finish: &'a str,
+    pub length_mm: f64,
+    pub area_sq: f64,
+    pub bolt_size: &'a str,
+    pub orient: &'a str,
+    /// `"bolt_center"` (기본: 볼트 홀 중심 = 클릭점, 전선은 배럴 입구까지만 자동 절단) | `"wire_tip"` (클릭점 앞쪽으로 단자 돌출)
+    pub anchor: &'a str,
+    /// 시작단 기준면 외향 법선 (링단자 뒷면 밀착면 법선 / 핀단자 삽입구 외향 법선)
+    pub start_face_normal: Option<[f64; 3]>,
+    /// 끝단 기준면 외향 법선
+    pub end_face_normal: Option<[f64; 3]>,
+    /// 시작단 케이블 진출 방향 (링단자 배럴 출구 방향 / 핀단자 인출 방향; 단자 외향 `t_out = -exit_dir`)
+    pub start_exit_dir: Option<[f64; 3]>,
+    /// 끝단 케이블 진출 방향
+    pub end_exit_dir: Option<[f64; 3]>,
+    /// 다심 끝단 처리 방식: `"per_core"`(기본: 심선별 개별 단자) | `"common_crimp"`(다심을 1개 단자에 공압착)
+    pub multi_core_mode: &'a str,
+    /// 시작단 심선별 개별 단자 목록 (인덱스별 덮어쓰기, 비어 있으면 `start_finish`)
+    pub start_core_finishes: &'a [String],
+    /// 끝단 심선별 개별 단자 목록 (인덱스별 덮어쓰기, 비어 있으면 `effective_end()`)
+    pub end_core_finishes: &'a [String],
+    /// 시작단 심선별 개별 목표 위치 (비어 있으면 기본 묶음 벌어짐)
+    pub start_core_targets: &'a [CoreFanoutTarget],
+    /// 끝단 심선별 개별 목표 위치 (비어 있으면 기본 묶음 벌어짐)
+    pub end_core_targets: &'a [CoreFanoutTarget],
+}
+
+pub(crate) fn parse_core_finish_token(tok: &str) -> Option<&'static str> {
+    match tok.trim().to_ascii_lowercase().as_str() {
+        "ring" | "ring_terminal" | "jor" | "o" | "링" | "링단자" => Some("ring_terminal"),
+        "pin" | "pin_terminal" | "jop" | "jov" | "핀" | "핀단자" => Some("pin_terminal"),
+        "fork" | "fork_terminal" | "joy" | "y" | "포크" | "y단자" => Some("fork_terminal"),
+        "ferrule" | "frl" | "페룰" => Some("ferrule"),
+        "bare" | "bare_copper" | "copper" | "cu" | "도체" => Some("bare_copper"),
+        "sleeve" | "crimp_sleeve" | "slv" | "슬리브" => Some("crimp_sleeve"),
+        "none" | "off" | "-" | "없음" => Some("none"),
+        _ => None,
+    }
+}
+
+/// 2번 심선 단자 드롭다운(`core2_override`) + 3심 이상 규칙 문자열(`spec_str`, 예: `"E1:ring,E2:pin,E3:fork"`)을
+/// 심선 인덱스별(`0..count`) 단자 코드 벡터로 전개합니다.
+pub(crate) fn build_per_core_finishes(
+    is_start: bool,
+    count: usize,
+    default_finish: &str,
+    core2_override: &str,
+    spec_str: &str,
+) -> Vec<String> {
+    let n = count.max(1);
+    let base = if crate::specs::is_vg95234_finish(default_finish) {
+        "none"
+    } else {
+        default_finish
+    };
+    let mut out = vec![base.to_string(); n];
+    if n >= 2 {
+        let c2 = core2_override.trim();
+        if !c2.is_empty() && !c2.eq_ignore_ascii_case("same") {
+            if let Some(norm) = parse_core_finish_token(c2) {
+                out[1] = norm.to_string();
+            }
+        }
+    }
+    for raw in spec_str.split([',', ';', '\n']) {
+        let item = raw.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let Some((lhs, rhs)) = item.split_once(':').or_else(|| item.split_once('=')) else {
+            continue;
+        };
+        let Some(fin) = parse_core_finish_token(rhs) else {
+            continue;
+        };
+        let key = lhs.trim().to_ascii_uppercase();
+        let (applies, num_part) = if let Some(r) = key.strip_prefix('S') {
+            (is_start, r)
+        } else if let Some(r) = key.strip_prefix('E') {
+            (!is_start, r)
+        } else if let Some(r) = key.strip_prefix('C') {
+            (true, r)
+        } else {
+            (true, key.as_str())
+        };
+        if !applies {
+            continue;
+        }
+        if let Ok(one_based) = num_part.trim().parse::<usize>() {
+            if one_based >= 1 && one_based <= n {
+                out[one_based - 1] = fin.to_string();
+            }
+        }
+    }
+    out
+}
+
+impl<'a> TerminalOptions<'a> {
+    pub(crate) fn effective_end(&self) -> &'a str {
+        resolve_effective_end_finish(self.start_finish, self.end_finish)
+    }
+
+    pub(crate) fn finish_for_core(&self, is_start: bool, core_idx: usize) -> &str {
+        let slice = if is_start {
+            self.start_core_finishes
+        } else {
+            self.end_core_finishes
+        };
+        if let Some(s) = slice.get(core_idx) {
+            let t = s.trim();
+            if !t.is_empty() && !t.eq_ignore_ascii_case("same") {
+                return t;
+            }
+        }
+        if is_start {
+            self.start_finish
+        } else {
+            self.effective_end()
+        }
+    }
+
+    pub(crate) fn is_common_crimp(&self) -> bool {
+        self.multi_core_mode == "common_crimp"
+    }
+
+    pub(crate) fn any_enabled(&self) -> bool {
+        let active = |f: &str| !f.is_empty() && f != "none" && !crate::specs::is_vg95234_finish(f);
+        active(self.start_finish)
+            || active(self.effective_end())
+            || self.start_core_finishes.iter().any(|s| active(s))
+            || self.end_core_finishes.iter().any(|s| active(s))
+    }
+
+    pub(crate) fn is_wire_tip_anchor(&self) -> bool {
+        self.anchor == "wire_tip"
+    }
+}
+
+/// 단자 끝단 정렬·트림·직선 유지 구간 규격 (기준점 `p_tip`에서 전선 쪽 `exit_dir` 방향 거리, mm)
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TerminalLeadSpec {
+    /// 전선 본체(절연 외피/심선)가 시작(또는 종료)되는 거리 (mm): 단자 배럴/페룰 내부 안전 안착 지점
+    pub trim_mm: f64,
+    /// 절연 칼라/슬리브/페룰의 후단 끝 위치 (mm)
+    pub collar_back_mm: f64,
+    /// 전선이 단자 축과 100% 직선 동축을 유지해야 하는 최소 끝점 거리 (mm, 칼라 후단 + 직선 여유)
+    pub straight_end_mm: f64,
+    /// 실제 단자가 적용되어 직선 동축 정렬이 필요한지 여부
+    pub active: bool,
+}
+
+/// 모든 단자 타입(링·Y·핀·페룰·노출동선·슬리브)의 **외향 단자 축(`t_term_out`, 전선 → 단자 끝 방향)**을
+/// 단일 규칙으로 통일 계산합니다. 전선이 단자에서 빠져나오는 방향은 `exit_dir = -t_term_out`입니다.
+pub(crate) fn resolve_terminal_axis(
+    finish: &str,
+    t_out_raw: [f64; 3],
+    face_nrm: Option<[f64; 3]>,
+    forced_exit: Option<[f64; 3]>,
+) -> [f64; 3] {
+    let eff_t_out = match forced_exit.and_then(vec_norm) {
+        Some(ed) => vec_scale(ed, -1.0),
+        None => vec_norm(t_out_raw).unwrap_or([1.0, 0.0, 0.0]),
+    };
+    if matches!(finish, "ring_terminal" | "fork_terminal") {
+        if let Some(nf) = face_nrm.and_then(vec_norm) {
+            let t_proj = vec_sub(eff_t_out, vec_scale(nf, vec_dot(eff_t_out, nf)));
+            return vec_norm(t_proj).unwrap_or_else(|| {
+                let ref_v = if nf[2].abs() < 0.85 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+                vec_norm(vec_cross(ref_v, nf)).unwrap_or([1.0, 0.0, 0.0])
+            });
+        }
+    }
+    eff_t_out
+}
+
+/// 단자 종류별 정확한 전선 절단(후퇴) 거리, 칼라 후단 거리, 직선 유지 구간 거리를 계산합니다.
+pub(crate) fn terminal_end_lead_spec(
+    finish: &str,
+    area_sq: f64,
+    core_od_mm: f64,
+    bolt_size: &str,
+    anchor: &str,
+    term_len_mm: f64,
+) -> TerminalLeadSpec {
+    if finish.is_empty() || finish == "none" || crate::specs::is_vg95234_finish(finish) {
+        return TerminalLeadSpec {
+            trim_mm: 0.0,
+            collar_back_mm: 0.0,
+            straight_end_mm: 0.0,
+            active: false,
+        };
+    }
+    let strain_margin = (core_od_mm * 2.5).clamp(7.0, 18.0);
+    let is_wire_tip = anchor == "wire_tip";
+    match finish {
+        "ring_terminal" | "fork_terminal" => {
+            let s = resolve_jor_ring_spec(area_sq, core_od_mm, bolt_size, finish == "fork_terminal");
+            let ro = s.ring_width_b_mm * 0.5;
+            let neck = (ro * 0.65).clamp(2.5, 14.0);
+            let ins_len = if s.insulated_collar_color.is_some() {
+                (s.barrel_len_e_mm * 0.6).max(3.2)
+            } else {
+                0.0
+            };
+            if is_wire_tip {
+                let d_barrel_back = s.barrel_len_e_mm * 0.35;
+                let d_collar_back = d_barrel_back + ins_len;
+                TerminalLeadSpec {
+                    trim_mm: 0.0,
+                    collar_back_mm: d_collar_back,
+                    straight_end_mm: d_collar_back + strain_margin,
+                    active: true,
+                }
+            } else {
+                let d_barrel_front = ro + neck * 0.55;
+                let d_barrel_back = d_barrel_front + s.barrel_len_e_mm;
+                let d_collar_back = d_barrel_back + ins_len;
+                // 절연 슬리브(적/청/황)가 있는 링/Y 단자는 전선 피복이 절연 칼라 내부(배럴 후단 ~0.8mm 안쪽)에서
+                // 정지하도록 후퇴시켜 전선이 은색 금속 배럴 측면으로 절대 튀어나오지 않게 합니다.
+                let trim = if s.insulated_collar_color.is_some() {
+                    d_barrel_back - (s.barrel_len_e_mm * 0.15).min(0.8)
+                } else {
+                    d_barrel_front + s.barrel_len_e_mm * 0.45
+                };
+                TerminalLeadSpec {
+                    trim_mm: trim,
+                    collar_back_mm: d_collar_back,
+                    straight_end_mm: d_collar_back + strain_margin,
+                    active: true,
+                }
+            }
+        }
+        "pin_terminal" => {
+            let s = resolve_jop_pin_spec(area_sq, core_od_mm);
+            if is_wire_tip {
+                let d_collar_back = s.collar_len_e_mm * 0.35;
+                TerminalLeadSpec {
+                    trim_mm: 0.0,
+                    collar_back_mm: d_collar_back,
+                    straight_end_mm: d_collar_back + strain_margin,
+                    active: true,
+                }
+            } else {
+                let d_collar_back = s.pin_len_f_mm + s.collar_len_e_mm;
+                let trim = s.pin_len_f_mm + s.collar_len_e_mm * 0.35;
+                TerminalLeadSpec {
+                    trim_mm: trim,
+                    collar_back_mm: d_collar_back,
+                    straight_end_mm: d_collar_back + strain_margin,
+                    active: true,
+                }
+            }
+        }
+        "ferrule" | "bare_copper" => {
+            let tlen = term_len_mm.clamp(2.0, 50.0);
+            // 압축페룰/노출동선은 전선 외경보다 작으므로 전선 피복을 페룰 후단(0.4mm 중첩)에서 정확히 정지
+            let trim = (tlen - 0.4).max(0.5);
+            TerminalLeadSpec {
+                trim_mm: trim,
+                collar_back_mm: tlen,
+                straight_end_mm: tlen + strain_margin,
+                active: true,
+            }
+        }
+        "crimp_sleeve" => {
+            let tlen = term_len_mm.clamp(2.0, 50.0);
+            TerminalLeadSpec {
+                trim_mm: 0.4,
+                collar_back_mm: tlen,
+                straight_end_mm: tlen + strain_margin,
+                active: true,
+            }
+        }
+        _ => TerminalLeadSpec {
+            trim_mm: 0.0,
+            collar_back_mm: 0.0,
+            straight_end_mm: 0.0,
+            active: false,
+        },
+    }
+}
+
+/// 전선 끝점(`p_tip`)에 전오 JOR/JOY/JOP 단자를 체결할 때 전선 본체(외피 또는 절연 심선)가
+/// 볼트 홀이나 금속 핀을 침범하지 않도록 배럴 입구까지 후퇴시킬 길이(mm)를 반환합니다.
+pub(crate) fn terminal_cable_trim_mm(
+    finish: &str,
+    area_sq: f64,
+    core_od_mm: f64,
+    bolt_size: &str,
+    anchor: &str,
+) -> f64 {
+    if anchor == "wire_tip" {
+        return 0.0;
+    }
+    match finish {
+        "ring_terminal" | "fork_terminal" | "pin_terminal" => {
+            terminal_end_lead_spec(finish, area_sq, core_od_mm, bolt_size, anchor, 10.0).trim_mm
+        }
+        _ => 0.0,
+    }
+}
+
+/// 3차 클램프 균일 B-스플라인(`sketch.spline3d.control_point`)의 볼록 껍질 성질을 이용해
+/// 단자가 부착된 시작/끝단에서 **4개의 엄격히 공선(collinear)인 제어점**을 단자 배럴 축(`exit_dir`)에 배치하여,
+/// 전선이 단자 배럴·절연 칼라·페룰을 통과하고 칼라 뒤 직선 구간(`straight_end_mm`)까지
+/// **곡률 0 / 편심 0.000mm의 완전한 직선 동축**을 유지한 뒤 C² 연속으로 부드럽게 휘어지도록 제어점 열을 생성합니다.
+/// 반환값: `Some((points, use_control_spline))` (`use_control_spline == false`이면 완전 직선 `sketch.line3d`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_terminal_aligned_control_points(
+    samples: &[[f64; 3]],
+    cum_s: &[f64],
+    frames: &[([f64; 3], [f64; 3], [f64; 3])],
+    s_spec: TerminalLeadSpec,
+    e_spec: TerminalLeadSpec,
+    dir_s: [f64; 3],
+    dir_e: [f64; 3],
+) -> Option<(Vec<[f64; 3]>, bool)> {
+    let total_len = cum_s.last().copied().unwrap_or(0.0);
+    if samples.len() < 2 || total_len < 3.0 {
+        return None;
+    }
+    if !s_spec.active && !e_spec.active {
+        return None;
+    }
+
+    let p0 = samples[0];
+    let pn = *samples.last().unwrap();
+
+    // 짧은 점퍼선에서도 양단 후퇴 길이가 서로 겹치지 않도록 안전 상한 보정
+    let max_trim_total = (total_len - 4.0).max(0.0);
+    let mut trim_s = if s_spec.active { s_spec.trim_mm.max(0.0) } else { 0.0 };
+    let mut trim_e = if e_spec.active { e_spec.trim_mm.max(0.0) } else { 0.0 };
+    if trim_s + trim_e > max_trim_total {
+        if trim_s + trim_e > 1e-6 {
+            let sc = max_trim_total / (trim_s + trim_e);
+            trim_s *= sc;
+            trim_e *= sc;
+        } else {
+            return None;
+        }
+    }
+
+    let s_entry = if s_spec.active {
+        vec_add(p0, vec_scale(dir_s, trim_s))
+    } else {
+        p0
+    };
+    let e_entry = if e_spec.active {
+        vec_add(pn, vec_scale(dir_e, trim_e))
+    } else {
+        pn
+    };
+
+    let avail = (total_len - trim_s - trim_e).max(0.0);
+    let chord = dist3(s_entry, e_entry);
+    if avail < 1.5 || chord < 1.0 {
+        return None;
+    }
+
+    // 클램프 균일 3차 B-스플라인에서 처음 4점(Q0..Q3)이 공선이면 첫 매듭 구간 끝점 C(t4) ≈ Q0 + 0.6389 * L 이므로
+    // 원하는 완전 직선 거리(straight_end_mm - trim_mm)를 0.62로 나누어 L을 잡으면
+    // 절연 칼라 전체 + 칼라 후단 직선 여유 구간까지 100.000% 수학적 직선이 보장됩니다.
+    let mut lead_s = if s_spec.active {
+        let req_straight = (s_spec.straight_end_mm.max(s_spec.collar_back_mm + 4.0) - trim_s).max(6.0);
+        (req_straight / 0.62).clamp(9.0, 42.0)
+    } else {
+        0.0
+    };
+    let mut lead_e = if e_spec.active {
+        let req_straight = (e_spec.straight_end_mm.max(e_spec.collar_back_mm + 4.0) - trim_e).max(6.0);
+        (req_straight / 0.62).clamp(9.0, 42.0)
+    } else {
+        0.0
+    };
+
+    // 가용 호장 대비 양단 직선 리드가 서로 충돌/역전되지 않도록 비례 축소
+    let max_lead_sum = (avail * 0.84).max(2.0);
+    if lead_s + lead_e > max_lead_sum && lead_s + lead_e > 1e-6 {
+        let sc = max_lead_sum / (lead_s + lead_e);
+        lead_s *= sc;
+        lead_e *= sc;
+    }
+    // 3D 직선 현 기준으로도 s_lead와 e_lead가 서로 교차(되돌아감)하지 않도록 추가 보호
+    if s_spec.active && e_spec.active && chord > 2.0 {
+        let s_lead_chk = vec_add(s_entry, vec_scale(dir_s, lead_s));
+        let e_lead_chk = vec_add(e_entry, vec_scale(dir_e, lead_e));
+        let chord_dir = vec_sub(e_entry, s_entry);
+        let gap_vec = vec_sub(e_lead_chk, s_lead_chk);
+        if vec_dot(gap_vec, chord_dir) < 0.0 && (lead_s + lead_e) > chord * 0.72 {
+            let sc = (chord * 0.72) / (lead_s + lead_e);
+            lead_s *= sc;
+            lead_e *= sc;
+        }
+    }
+
+    let mut ctrl: Vec<[f64; 3]> = Vec::with_capacity(24);
+    if s_spec.active && lead_s >= 2.4 {
+        ctrl.push(s_entry);
+        ctrl.push(vec_add(s_entry, vec_scale(dir_s, lead_s / 3.0)));
+        ctrl.push(vec_add(s_entry, vec_scale(dir_s, 2.0 * lead_s / 3.0)));
+        ctrl.push(vec_add(s_entry, vec_scale(dir_s, lead_s)));
+    } else {
+        ctrl.push(s_entry);
+    }
+
+    // 중간 구간: 양단 직선 리드 끝점 이후에서 원 경로를 부드럽게 샘플링
+    let trans_s = if s_spec.active { (lead_s * 0.35).clamp(3.0, 12.0) } else { 0.0 };
+    let trans_e = if e_spec.active { (lead_e * 0.35).clamp(3.0, 12.0) } else { 0.0 };
+    let mid_s0 = trim_s + lead_s + trans_s;
+    let mid_s1 = total_len - trim_e - lead_e - trans_e;
+    if mid_s1 > mid_s0 + 3.0 {
+        let mid_span = mid_s1 - mid_s0;
+        let n_mid = ((mid_span / 22.0).round() as usize).clamp(1, 14);
+        let min_gap = ((lead_s.max(lead_e)) / 3.5).clamp(2.0, 6.0);
+        for k in 0..=n_mid {
+            let s = if n_mid == 1 {
+                0.5 * (mid_s0 + mid_s1)
+            } else {
+                mid_s0 + mid_span * (k as f64) / (n_mid as f64)
+            };
+            let (pm, _, _, _) = eval_curve_frame(samples, cum_s, frames, s);
+            let e_anchor = if e_spec.active && lead_e >= 2.4 {
+                vec_add(e_entry, vec_scale(dir_e, lead_e))
+            } else {
+                e_entry
+            };
+            if dist3(*ctrl.last().unwrap(), pm) >= min_gap && dist3(pm, e_anchor) >= min_gap {
+                ctrl.push(pm);
+            }
+        }
+    }
+
+    if e_spec.active && lead_e >= 2.4 {
+        let q_lead = vec_add(e_entry, vec_scale(dir_e, lead_e));
+        let q_23 = vec_add(e_entry, vec_scale(dir_e, 2.0 * lead_e / 3.0));
+        let q_13 = vec_add(e_entry, vec_scale(dir_e, lead_e / 3.0));
+        if dist3(*ctrl.last().unwrap(), q_lead) >= 1.2 {
+            ctrl.push(q_lead);
+        }
+        ctrl.push(q_23);
+        ctrl.push(q_13);
+        ctrl.push(e_entry);
+    } else if dist3(*ctrl.last().unwrap(), e_entry) >= 0.5 {
+        ctrl.push(e_entry);
+    }
+
+    if ctrl.len() < 2 {
+        return None;
+    }
+    if ctrl.len() == 2 || is_nearly_collinear(&ctrl, 0.12) {
+        Some((vec![ctrl[0], *ctrl.last().unwrap()], false))
+    } else {
+        Some((ctrl, true))
+    }
+}
+
+pub(crate) fn terminal_finish_spec(
+    finish: &str,
+    single_core_od_mm: f64,
+) -> Option<(&'static str, f64, &'static str, bool)> {
+    match finish {
+        // (body_tag, terminal_od_mm, color_hex, trim_insulation)
+        "ferrule" => Some(("FRL", (single_core_od_mm * 0.85).max(0.6), FERRULE_COLOR_HEX, true)),
+        "bare_copper" => Some(("CU", (single_core_od_mm * 0.62).max(0.45), COPPER_COLOR_HEX, true)),
+        "crimp_sleeve" => Some(("SLV", single_core_od_mm + 0.35, CRIMP_SLEEVE_COLOR_HEX, false)),
+        _ => None,
+    }
+}
+
+pub(crate) const CORE_PALETTE: &[(&str, &str)] = &[
+    ("RED", "#d93025"),
+    ("BLK", "#1c2026"),
+    ("GRN", "#2e7d32"),
+    ("WHT", "#e8eaed"),
+    ("YEL", "#f4b400"),
+    ("BLU", "#1a73e8"),
+    ("ORN", "#ef6c00"),
+    ("BRN", "#6d4c41"),
+    ("VIO", "#8e24aa"),
+    ("GRY", "#80868b"),
+    ("PNK", "#d81b60"),
+    ("CYN", "#00838f"),
+    ("LME", "#7cb342"),
+    ("IND", "#3949ab"),
+    ("AMB", "#ffb300"),
+    ("TEL", "#00897b"),
+];
+
+/// 원형 심선 N가닥을 겹치지 않게 묶었을 때의 외접원 지름 배수(D_bundle / d_single)
+pub(crate) fn core_pack_factor(count: u32) -> f64 {
+    match count {
+        0 | 1 => 1.0,
+        2 => 2.0,
+        3 => 1.0 + 2.0 / 3.0_f64.sqrt(),                     // 2.1547
+        4 => 1.0 + 2.0_f64.sqrt(),                           // 2.4142
+        5 => 1.0 + 1.0 / (std::f64::consts::PI / 5.0).sin(), // 2.7013
+        6 | 7 => 3.0,
+        n => (1.15 * (n as f64).sqrt()).max(3.0),
+    }
+}
+
+/// 외피 외경(jacket_od_mm)과 단심 외경(single_core_od_mm)을 계산합니다.
+/// `strip_enabled == false`일 때는 기존 `calc_bundle_od` 결과를 그대로 유지합니다.
+pub(crate) fn resolve_strip_specs(
+    sizing_mode: &str,
+    wire_spec: &str,
+    wire_count: u32,
+    custom_od_mm: f64,
+    strip_enabled: bool,
+    jacket_wall_mm: f64,
+) -> Result<(String, f64, f64), PluginError> {
+    let n = wire_count.max(1);
+    let wall = jacket_wall_mm.clamp(0.2, 15.0);
+
+    if sizing_mode == "custom" {
+        if !custom_od_mm.is_finite() || custom_od_mm < 0.5 {
+            return Err(invalid_input(
+                "custom_od_mm",
+                "외경은 0.5 mm 이상이어야 합니다.",
+            ));
+        }
+        let jacket_od = custom_od_mm;
+        let inner_d = (jacket_od - 2.0 * wall).max(jacket_od * 0.55);
+        let single_od = (inner_d / core_pack_factor(n)).max(0.4);
+        let tag = if strip_enabled {
+            format!("OD{:.1}_{}C", jacket_od, n)
+        } else {
+            format!("OD{:.1}", jacket_od)
+        };
+        return Ok((tag, jacket_od, single_od));
+    }
+
+    let ws = find_wire_resolved(wire_spec).ok_or_else(|| {
+        invalid_input(
+            "wire_spec",
+            format!("지원하지 않는 전선 규격입니다: {wire_spec}"),
+        )
+    })?;
+    let single_od = ws.od_mm;
+    if !strip_enabled {
+        let od = calc_bundle_od(single_od, n);
+        return Ok((format!("{}x{}", ws.label, n), od, single_od));
+    }
+
+    let core_bundle_od = calc_bundle_od(single_od, n).max(single_od * core_pack_factor(n));
+    let jacket_od = core_bundle_od + 2.0 * wall;
+    Ok((format!("{}x{}", ws.label, n), jacket_od, single_od))
+}
+
+/// N개 심선의 단면 2D 중심 좌표(mm)를 비겹침 원형/동심원 패턴으로 배치합니다.
+pub(crate) fn pack_core_offsets(count: usize, single_od: f64, max_envelope_r: f64) -> Vec<[f64; 2]> {
+    let n = count.max(1);
+    let pitch = single_od * 1.03;
+    let mut raw: Vec<[f64; 2]> = Vec::with_capacity(n);
+
+    match n {
+        1 => raw.push([0.0, 0.0]),
+        2 => {
+            let r = 0.5 * pitch;
+            raw.push([-r, 0.0]);
+            raw.push([r, 0.0]);
+        }
+        3 => {
+            let r = pitch / 3.0_f64.sqrt();
+            for i in 0..3 {
+                let a = (i as f64) * 2.0 * std::f64::consts::PI / 3.0 + std::f64::consts::FRAC_PI_2;
+                raw.push([r * a.cos(), r * a.sin()]);
+            }
+        }
+        4 => {
+            let r = pitch / 2.0_f64.sqrt();
+            for i in 0..4 {
+                let a = (i as f64) * std::f64::consts::FRAC_PI_2 + std::f64::consts::FRAC_PI_4;
+                raw.push([r * a.cos(), r * a.sin()]);
+            }
+        }
+        5 => {
+            let r = pitch / (2.0 * (std::f64::consts::PI / 5.0).sin());
+            for i in 0..5 {
+                let a = (i as f64) * 2.0 * std::f64::consts::PI / 5.0 + std::f64::consts::FRAC_PI_2;
+                raw.push([r * a.cos(), r * a.sin()]);
+            }
+        }
+        6 => {
+            let r = pitch;
+            for i in 0..6 {
+                let a = (i as f64) * std::f64::consts::PI / 3.0;
+                raw.push([r * a.cos(), r * a.sin()]);
+            }
+        }
+        7 => {
+            raw.push([0.0, 0.0]);
+            let r = pitch;
+            for i in 0..6 {
+                let a = (i as f64) * std::f64::consts::PI / 3.0;
+                raw.push([r * a.cos(), r * a.sin()]);
+            }
+        }
+        _ => {
+            // 8심 이상: 1(중앙) + 6(1차 링) + 나머지(2차 링)
+            raw.push([0.0, 0.0]);
+            let r1 = pitch;
+            for i in 0..6 {
+                let a = (i as f64) * std::f64::consts::PI / 3.0;
+                raw.push([r1 * a.cos(), r1 * a.sin()]);
+            }
+            let rem = n - 7;
+            let r2 = (2.0 * pitch).max(pitch / (2.0 * (std::f64::consts::PI / (rem as f64)).sin()));
+            for i in 0..rem {
+                let a = (i as f64) * 2.0 * std::f64::consts::PI / (rem as f64);
+                raw.push([r2 * a.cos(), r2 * a.sin()]);
+            }
+        }
+    }
+
+    let avail_r = (max_envelope_r - 0.5 * single_od - 0.05).max(0.0);
+    let max_off = raw
+        .iter()
+        .map(|p| (p[0] * p[0] + p[1] * p[1]).sqrt())
+        .fold(0.0_f64, f64::max);
+    if max_off > avail_r && max_off > 1e-6 {
+        let s = avail_r / max_off;
+        for p in &mut raw {
+            p[0] *= s;
+            p[1] *= s;
+        }
+    }
+    raw
+}
+
+/// 3D 원호(`start` -> `end`, 중심 `center`)를 실제 원호를 따라 `steps` 등분 샘플링합니다.
+pub(crate) fn sample_3d_arc_points(
+    start: [f64; 3],
+    end: [f64; 3],
+    center: [f64; 3],
+    steps: usize,
+) -> Vec<[f64; 3]> {
+    let v0 = vec_sub(start, center);
+    let v1 = vec_sub(end, center);
+    let r0 = vec_len(v0);
+    let r1 = vec_len(v1);
+    if r0 < 1e-5 || r1 < 1e-5 {
+        return vec![start, end];
+    }
+    let u0 = vec_scale(v0, 1.0 / r0);
+    let u1 = vec_scale(v1, 1.0 / r1);
+    let cos_a = vec_dot(u0, u1).clamp(-1.0, 1.0);
+    let angle = cos_a.acos();
+    if !angle.is_finite() || angle < 1e-4 || (std::f64::consts::PI - angle).abs() < 1e-4 {
+        return vec![start, end];
+    }
+    let sin_a = angle.sin();
+    let n = steps.clamp(3, 16);
+    let mut pts = Vec::with_capacity(n + 1);
+    for k in 0..=n {
+        let t = (k as f64) / (n as f64);
+        let w0 = ((1.0 - t) * angle).sin() / sin_a;
+        let w1 = (t * angle).sin() / sin_a;
+        let dir = vec_add(vec_scale(u0, w0), vec_scale(u1, w1));
+        let r = r0 * (1.0 - t) + r1 * t;
+        pts.push(vec_add(center, vec_scale(dir, r)));
+    }
+    pts
+}
+
+fn catmull_rom_centripetal(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], p3: [f64; 3], t: f64) -> [f64; 3] {
+    let alpha = 0.5_f64;
+    let d01 = dist3(p0, p1).max(1e-6).powf(alpha);
+    let d12 = dist3(p1, p2).max(1e-6).powf(alpha);
+    let d23 = dist3(p2, p3).max(1e-6).powf(alpha);
+
+    let t0 = 0.0;
+    let t1 = t0 + d01;
+    let t2 = t1 + d12;
+    let t3 = t2 + d23;
+    let u = t1 + (t2 - t1) * t.clamp(0.0, 1.0);
+
+    let lerp3 = |a: [f64; 3], b: [f64; 3], ta: f64, tb: f64, tv: f64| -> [f64; 3] {
+        let denom = (tb - ta).max(1e-9);
+        let w = (tv - ta) / denom;
+        [
+            a[0] + (b[0] - a[0]) * w,
+            a[1] + (b[1] - a[1]) * w,
+            a[2] + (b[2] - a[2]) * w,
+        ]
+    };
+
+    let a1 = lerp3(p0, p1, t0, t1, u);
+    let a2 = lerp3(p1, p2, t1, t2, u);
+    let a3 = lerp3(p2, p3, t2, t3, u);
+    let b1 = lerp3(a1, a2, t0, t2, u);
+    let b2 = lerp3(a2, a3, t1, t3, u);
+    lerp3(b1, b2, t1, t2, u)
+}
+
+/// 3D 통과점 목록으로부터 고해상도 중심선 샘플과 누적 호장(`cum_s`)을 계산합니다.
+pub(crate) fn sample_centerline(pts: &[[f64; 3]], is_polyline: bool) -> (Vec<[f64; 3]>, Vec<f64>) {
+    if pts.len() < 2 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut samples: Vec<[f64; 3]> = Vec::new();
+    if is_polyline || pts.len() == 2 {
+        for (i, w) in pts.windows(2).enumerate() {
+            let seg_len = dist3(w[0], w[1]);
+            if seg_len < 1e-6 {
+                continue;
+            }
+            let steps = ((seg_len / 3.0).ceil() as usize).clamp(4, 32);
+            let start_k = if i == 0 { 0 } else { 1 };
+            for k in start_k..=steps {
+                let t = (k as f64) / (steps as f64);
+                samples.push([
+                    w[0][0] + (w[1][0] - w[0][0]) * t,
+                    w[0][1] + (w[1][1] - w[0][1]) * t,
+                    w[0][2] + (w[1][2] - w[0][2]) * t,
+                ]);
+            }
+        }
+    } else {
+        let n = pts.len();
+        let p_before = vec_sub(vec_scale(pts[0], 2.0), pts[1]);
+        let p_after = vec_sub(vec_scale(pts[n - 1], 2.0), pts[n - 2]);
+        let steps_per_span = 20usize;
+        for i in 0..(n - 1) {
+            let p0 = if i == 0 { p_before } else { pts[i - 1] };
+            let p1 = pts[i];
+            let p2 = pts[i + 1];
+            let p3 = if i + 2 < n { pts[i + 2] } else { p_after };
+            let start_k = if i == 0 { 0 } else { 1 };
+            for k in start_k..=steps_per_span {
+                let t = (k as f64) / (steps_per_span as f64);
+                samples.push(catmull_rom_centripetal(p0, p1, p2, p3, t));
+            }
+        }
+    }
+
+    let mut clean_samples: Vec<[f64; 3]> = Vec::with_capacity(samples.len());
+    let mut cum_s: Vec<f64> = Vec::with_capacity(samples.len());
+    for pt in samples {
+        if let Some(&prev) = clean_samples.last() {
+            let d = dist3(prev, pt);
+            if d < 1e-5 {
+                continue;
+            }
+            let next_s = cum_s.last().copied().unwrap_or(0.0) + d;
+            clean_samples.push(pt);
+            cum_s.push(next_s);
+        } else {
+            clean_samples.push(pt);
+            cum_s.push(0.0);
+        }
+    }
+    (clean_samples, cum_s)
+}
+
+/// 클램프 균일 B-스플라인(`sketch.spline3d.control_point`, degree=3)을 De Boor 알고리즘으로 정밀 평가합니다.
+pub(crate) fn eval_clamped_bspline(ctrl: &[[f64; 3]], degree: usize, u_raw: f64) -> [f64; 3] {
+    let n = ctrl.len();
+    if n == 0 {
+        return [0.0, 0.0, 0.0];
+    }
+    if n == 1 {
+        return ctrl[0];
+    }
+    let p = degree.min(n - 1);
+    let u = u_raw.clamp(0.0, 1.0);
+    if u <= 0.0 {
+        return ctrl[0];
+    }
+    if u >= 1.0 {
+        return ctrl[n - 1];
+    }
+
+    let m = n + p; // knots len = m + 1
+    let mut knots = vec![0.0_f64; m + 1];
+    let interior_spans = (n - p) as f64;
+    for i in 0..=m {
+        if i <= p {
+            knots[i] = 0.0;
+        } else if i >= n {
+            knots[i] = 1.0;
+        } else {
+            knots[i] = ((i - p) as f64) / interior_spans;
+        }
+    }
+
+    // span k such that knots[k] <= u < knots[k+1]
+    let mut k = p;
+    while k + 1 < n && u >= knots[k + 1] {
+        k += 1;
+    }
+
+    let mut d: Vec<[f64; 3]> = Vec::with_capacity(p + 1);
+    for j in 0..=p {
+        d.push(ctrl[k - p + j]);
+    }
+    for r in 1..=p {
+        for j in (r..=p).rev() {
+            let idx = j + k - p;
+            let denom = knots[idx + 1 + p - r] - knots[idx];
+            let alpha = if denom.abs() > 1e-12 {
+                (u - knots[idx]) / denom
+            } else {
+                0.0
+            };
+            let a = d[j - 1];
+            let b = d[j];
+            d[j] = [
+                (1.0 - alpha) * a[0] + alpha * b[0],
+                (1.0 - alpha) * a[1] + alpha * b[1],
+                (1.0 - alpha) * a[2] + alpha * b[2],
+            ];
+        }
+    }
+    d[p]
+}
+
+/// 3D 제어점 스플라인(`sketch.spline3d.control_point`)의 실제 곡선 중심선과 누적 호장(`cum_s`)을 계산합니다.
+pub(crate) fn sample_control_spline(ctrl: &[[f64; 3]]) -> (Vec<[f64; 3]>, Vec<f64>) {
+    if ctrl.len() < 2 {
+        return (Vec::new(), Vec::new());
+    }
+    if ctrl.len() == 2 {
+        return sample_centerline(ctrl, true);
+    }
+    let degree = 3usize.min(ctrl.len() - 1);
+    let steps = ((ctrl.len() - 1) * 20).clamp(28, 180);
+    let mut clean_samples: Vec<[f64; 3]> = Vec::with_capacity(steps + 1);
+    let mut cum_s: Vec<f64> = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let u = (i as f64) / (steps as f64);
+        let pt = eval_clamped_bspline(ctrl, degree, u);
+        if let Some(&prev) = clean_samples.last() {
+            let d = dist3(prev, pt);
+            if d < 1e-5 {
+                continue;
+            }
+            let next_s = cum_s.last().copied().unwrap_or(0.0) + d;
+            clean_samples.push(pt);
+            cum_s.push(next_s);
+        } else {
+            clean_samples.push(pt);
+            cum_s.push(0.0);
+        }
+    }
+    // 끝점 정밀 보정
+    if let (Some(&last_ctrl), Some(last_s)) = (ctrl.last(), clean_samples.last()) {
+        let d = dist3(*last_s, last_ctrl);
+        if d > 1e-5 {
+            let next_s = cum_s.last().copied().unwrap_or(0.0) + d;
+            clean_samples.push(last_ctrl);
+            cum_s.push(next_s);
+        }
+    }
+    (clean_samples, cum_s)
+}
+
+/// 경로 종류(`polyline_fillet` / `control_spline_3d` / `auto_spline_3d`)에 정확히 일치하는 중심선 샘플을 반환합니다.
+pub(crate) fn sample_centerline_for_kind(
+    pts: &[[f64; 3]],
+    route_kind: &str,
+) -> (Vec<[f64; 3]>, Vec<f64>) {
+    match route_kind {
+        "polyline_fillet" => sample_centerline(pts, true),
+        "control_spline_3d" => sample_control_spline(pts),
+        _ => sample_centerline(pts, false),
+    }
+}
+
+/// 경로 종류에 맞춘 정밀 경로 총 길이(mm)를 반환합니다.
+pub(crate) fn estimate_path_length_for_kind(pts: &[[f64; 3]], route_kind: &str) -> f64 {
+    if pts.len() < 2 {
+        return 0.0;
+    }
+    if route_kind == "polyline_fillet" {
+        return pts.windows(2).map(|w| dist3(w[0], w[1])).sum();
+    }
+    let (_, cum_s) = sample_centerline_for_kind(pts, route_kind);
+    cum_s.last().copied().unwrap_or(0.0)
+}
+
+/// SMLib 파이프 스윕 실패(`Bad NonMonotonic CPts` / `CurveCusp`)를 사전 방지하기 위해
+/// 1) 관 반경 대비 너무 가까운 중간 중복점을 정제하고,
+/// 2) 급격한 꺾임(> 118°) 꼭짓점은 부드러운 완충점 2개로 자동 완화합니다 (양 끝점 P1/Pn은 절대 이동하지 않음).
+pub(crate) fn stabilize_route_points_for_sweep(
+    raw_pts: &[[f64; 3]],
+    bundle_od: f64,
+    is_control_spline: bool,
+    lock_start_stub: bool,
+    lock_end_stub: bool,
+) -> (Vec<[f64; 3]>, Vec<String>) {
+    let mut notes: Vec<String> = Vec::new();
+    if raw_pts.len() <= 2 {
+        return (raw_pts.to_vec(), notes);
+    }
+
+    // 1) 과도하게 근접한 중간점 정리 (시작/끝 고정 스텁은 보호)
+    let min_sep = (bundle_od * 0.55).clamp(1.2, 8.0);
+    let mut pts: Vec<[f64; 3]> = Vec::with_capacity(raw_pts.len());
+    pts.push(raw_pts[0]);
+    let last_idx = raw_pts.len() - 1;
+    let mut dropped = 0usize;
+    for i in 1..last_idx {
+        let is_locked_stub = (lock_start_stub && i == 1) || (lock_end_stub && i + 1 == last_idx);
+        let prev = *pts.last().unwrap();
+        let d_prev = dist3(prev, raw_pts[i]);
+        let d_end = dist3(raw_pts[i], raw_pts[last_idx]);
+        if !is_locked_stub && (d_prev < min_sep || d_end < min_sep) {
+            dropped += 1;
+            continue;
+        }
+        pts.push(raw_pts[i]);
+    }
+    pts.push(raw_pts[last_idx]);
+    if dropped > 0 {
+        notes.push(format!(
+            "근접 중복점 {dropped}개 자동 정리(최소 간격 {min_sep:.1}mm)"
+        ));
+    }
+
+    if pts.len() < 3 || is_control_spline {
+        // 제어점 B-스플라인은 자체가 볼록 껍질 내부에서 부드럽게 감쇠하므로 급꺾임 비벨 생략
+        return (pts, notes);
+    }
+
+    // 2) 통과 스플라인에서 급격한 꺾임(> 118°) 코너 완화
+    let mut relaxed: Vec<[f64; 3]> = Vec::with_capacity(pts.len() + 4);
+    relaxed.push(pts[0]);
+    let mut eased_count = 0usize;
+    let bevel_target = (bundle_od * 1.15).clamp(4.0, 28.0);
+    for i in 1..(pts.len() - 1) {
+        let a = pts[i - 1];
+        let b = pts[i];
+        let c = pts[i + 1];
+        let v_in = vec_sub(b, a);
+        let v_out = vec_sub(c, b);
+        let l_in = vec_len(v_in);
+        let l_out = vec_len(v_out);
+        if l_in > 1e-3 && l_out > 1e-3 {
+            let cos_turn = vec_dot(v_in, v_out) / (l_in * l_out);
+            // cos_turn < -0.47 => 꺾임 각도 > ~118°
+            if cos_turn < -0.47 && l_in > min_sep * 2.0 && l_out > min_sep * 2.0 {
+                let d_in = (l_in * 0.28).min(bevel_target);
+                let d_out = (l_out * 0.28).min(bevel_target);
+                let p_before = vec_sub(b, vec_scale(vec_norm(v_in).unwrap_or([1.0, 0.0, 0.0]), d_in));
+                let p_after = vec_add(b, vec_scale(vec_norm(v_out).unwrap_or([1.0, 0.0, 0.0]), d_out));
+                if dist3(*relaxed.last().unwrap(), p_before) >= 1.0 {
+                    relaxed.push(p_before);
+                }
+                if dist3(*relaxed.last().unwrap(), p_after) >= 1.0 {
+                    relaxed.push(p_after);
+                }
+                eased_count += 1;
+                continue;
+            }
+        }
+        relaxed.push(b);
+    }
+    relaxed.push(*pts.last().unwrap());
+    if eased_count > 0 {
+        notes.push(format!(
+            "급격한 꺾임 코너 {eased_count}곳 자동 완화(스윕 실패 방지)"
+        ));
+    }
+    (relaxed, notes)
+}
+
+/// 직선 폴리라인의 양 끝단을 `strip_start`, `strip_end`만큼 잘라내어 외피용 폴리라인 정점을 반환합니다.
+pub(crate) fn trim_polyline_ends(
+    pts: &[[f64; 3]],
+    strip_start: f64,
+    strip_end: f64,
+) -> Option<Vec<[f64; 3]>> {
+    if pts.len() < 2 {
+        return None;
+    }
+    let total: f64 = pts.windows(2).map(|w| dist3(w[0], w[1])).sum();
+    let s0 = strip_start.max(0.0);
+    let s1 = (total - strip_end.max(0.0)).max(0.0);
+    if s1 - s0 < 2.0 {
+        return None;
+    }
+
+    let mut out: Vec<[f64; 3]> = Vec::new();
+    let mut acc = 0.0_f64;
+    for w in pts.windows(2) {
+        let seg_len = dist3(w[0], w[1]);
+        if seg_len < 1e-6 {
+            continue;
+        }
+        let next = acc + seg_len;
+        let interp = |s: f64| -> [f64; 3] {
+            let t = ((s - acc) / seg_len).clamp(0.0, 1.0);
+            [
+                w[0][0] + (w[1][0] - w[0][0]) * t,
+                w[0][1] + (w[1][1] - w[0][1]) * t,
+                w[0][2] + (w[1][2] - w[0][2]) * t,
+            ]
+        };
+
+        if out.is_empty() && s0 >= acc - 1e-6 && s0 <= next + 1e-6 {
+            out.push(interp(s0));
+        }
+        if next > s0 + 0.3 && next < s1 - 0.3 {
+            out.push(w[1]);
+        }
+        if s1 >= acc - 1e-6 && s1 <= next + 1e-6 {
+            out.push(interp(s1));
+            break;
+        }
+        acc = next;
+    }
+
+    let deduped = dedup_preserve_endpoints(&out, 0.3);
+    if deduped.len() >= 2 {
+        Some(deduped)
+    } else {
+        None
+    }
+}
+
+/// 최소 회전 평행 이동(Bishop) 프레임을 전체 중심선 샘플에 대해 계산합니다.
+pub(crate) fn compute_bishop_frames(samples: &[[f64; 3]]) -> Vec<([f64; 3], [f64; 3], [f64; 3])> {
+    let n = samples.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let mut tangents: Vec<[f64; 3]> = Vec::with_capacity(n);
+    for i in 0..n {
+        let dir = if i == 0 {
+            vec_sub(samples[1], samples[0])
+        } else if i + 1 == n {
+            vec_sub(samples[n - 1], samples[n - 2])
+        } else {
+            vec_sub(samples[i + 1], samples[i - 1])
+        };
+        let t = vec_norm(dir)
+            .or_else(|| tangents.last().copied())
+            .unwrap_or([1.0, 0.0, 0.0]);
+        tangents.push(t);
+    }
+
+    let t0 = tangents[0];
+    let ref_axis = if t0[2].abs() < 0.85 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let mut u = vec_norm(vec_cross(ref_axis, t0)).unwrap_or([0.0, 1.0, 0.0]);
+    let mut v = vec_norm(vec_cross(t0, u)).unwrap_or([0.0, 0.0, 1.0]);
+
+    let mut frames = Vec::with_capacity(n);
+    frames.push((t0, u, v));
+
+    for i in 1..n {
+        let prev_t = tangents[i - 1];
+        let curr_t = tangents[i];
+        let axis_raw = vec_cross(prev_t, curr_t);
+        let sin_a = vec_len(axis_raw);
+        let cos_a = vec_dot(prev_t, curr_t).clamp(-1.0, 1.0);
+        if sin_a > 1e-7 {
+            let axis = vec_scale(axis_raw, 1.0 / sin_a);
+            let angle = sin_a.atan2(cos_a);
+            let ca = angle.cos();
+            let sa = angle.sin();
+            let k_dot_u = vec_dot(axis, u);
+            let k_cross_u = vec_cross(axis, u);
+            u = vec_add(
+                vec_add(vec_scale(u, ca), vec_scale(k_cross_u, sa)),
+                vec_scale(axis, k_dot_u * (1.0 - ca)),
+            );
+        }
+        u = vec_sub(u, vec_scale(curr_t, vec_dot(u, curr_t)));
+        u = vec_norm(u).unwrap_or(u);
+        v = vec_norm(vec_cross(curr_t, u)).unwrap_or(v);
+        frames.push((curr_t, u, v));
+    }
+    frames
+}
+
+/// 호장 `s`에서의 중심선 좌표와 Bishop 프레임 `(P, T, U, V)`를 선형 보간합니다.
+pub(crate) fn eval_curve_frame(
+    samples: &[[f64; 3]],
+    cum_s: &[f64],
+    frames: &[([f64; 3], [f64; 3], [f64; 3])],
+    s: f64,
+) -> ([f64; 3], [f64; 3], [f64; 3], [f64; 3]) {
+    let total = cum_s.last().copied().unwrap_or(0.0);
+    let sc = s.clamp(0.0, total);
+    if samples.len() <= 1 || total <= 1e-9 {
+        let (t, u, v) = frames
+            .first()
+            .copied()
+            .unwrap_or(([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]));
+        return (samples[0], t, u, v);
+    }
+
+    let idx = match cum_s.binary_search_by(|x| x.partial_cmp(&sc).unwrap_or(std::cmp::Ordering::Equal)) {
+        Ok(i) => {
+            let (t, u, v) = frames[i];
+            return (samples[i], t, u, v);
+        }
+        Err(ins) => ins.saturating_sub(1).min(samples.len() - 2),
+    };
+
+    let s0 = cum_s[idx];
+    let s1 = cum_s[idx + 1];
+    let alpha = if s1 - s0 > 1e-9 {
+        ((sc - s0) / (s1 - s0)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let p = vec_add(samples[idx], vec_scale(vec_sub(samples[idx + 1], samples[idx]), alpha));
+    let (t0, u0, _) = frames[idx];
+    let (t1, u1, _) = frames[idx + 1];
+    let t = vec_norm(vec_add(vec_scale(t0, 1.0 - alpha), vec_scale(t1, alpha))).unwrap_or(t0);
+    let mut u = vec_add(vec_scale(u0, 1.0 - alpha), vec_scale(u1, alpha));
+    u = vec_sub(u, vec_scale(t, vec_dot(u, t)));
+    let u = vec_norm(u).unwrap_or(u0);
+    let v = vec_norm(vec_cross(t, u)).unwrap_or(frames[idx].2);
+    (p, t, u, v)
+}
+
+/// 호장 구간 `[s_start .. s_end]`에서 외피용 3D 스플라인 점 목록을 추출합니다.
+pub(crate) fn sample_subcurve_points(
+    samples: &[[f64; 3]],
+    cum_s: &[f64],
+    frames: &[([f64; 3], [f64; 3], [f64; 3])],
+    s_start: f64,
+    s_end: f64,
+) -> Vec<[f64; 3]> {
+    let span = (s_end - s_start).abs();
+    if span < 0.5 || samples.len() < 2 {
+        return Vec::new();
+    }
+    let segs = ((span / 18.0).ceil() as usize).clamp(3, 20);
+    let mut pts = Vec::with_capacity(segs + 1);
+    for k in 0..=segs {
+        let t = (k as f64) / (segs as f64);
+        let s = s_start + (s_end - s_start) * t;
+        let (p, _, _, _) = eval_curve_frame(samples, cum_s, frames, s);
+        pts.push(p);
+    }
+    dedup_preserve_endpoints(&pts, 0.4)
+}
+
+fn is_nearly_collinear(pts: &[[f64; 3]], tol_mm: f64) -> bool {
+    if pts.len() <= 2 {
+        return true;
+    }
+    let a = pts[0];
+    let b = *pts.last().unwrap();
+    let ab = vec_sub(b, a);
+    let len = vec_len(ab);
+    if len < 1e-6 {
+        return true;
+    }
+    let dir = vec_scale(ab, 1.0 / len);
+    for p in &pts[1..pts.len() - 1] {
+        let ap = vec_sub(*p, a);
+        let proj = vec_dot(ap, dir);
+        let perp = vec_sub(ap, vec_scale(dir, proj));
+        if vec_len(perp) > tol_mm {
+            return false;
+        }
+    }
+    true
+}
+
+/// 3D 중심선 샘플에서 Menger 외접원 곡률 반경의 최솟값과 해당 3D 위치 `(min_r_mm, worst_pt)`를 계산합니다.
+pub(crate) fn compute_min_curvature_radius(samples: &[[f64; 3]]) -> Option<(f64, [f64; 3])> {
+    if samples.len() < 3 {
+        return None;
+    }
+    let mut best_r = f64::INFINITY;
+    let mut best_pt = samples[0];
+    // 노이즈를 피하기 위해 최소 간격 2 이상 스트라이드로 평가
+    let stride = if samples.len() >= 12 { 2 } else { 1 };
+    let mut i = stride;
+    while i + stride < samples.len() {
+        let a = samples[i - stride];
+        let b = samples[i];
+        let c = samples[i + stride];
+        let ab = vec_sub(b, a);
+        let bc = vec_sub(c, b);
+        let ca = vec_sub(a, c);
+        let lab = vec_len(ab);
+        let lbc = vec_len(bc);
+        let lca = vec_len(ca);
+        let cross_len = vec_len(vec_cross(ab, bc));
+        if lab > 0.2 && lbc > 0.2 && lca > 0.2 && cross_len > 1e-6 {
+            let r = (lab * lbc * lca) / (2.0 * cross_len);
+            if r.is_finite() && r < best_r {
+                best_r = r;
+                best_pt = b;
+            }
+        }
+        i += 1;
+    }
+    if best_r.is_finite() {
+        Some((best_r, best_pt))
+    } else {
+        None
+    }
+}
+
+/// 탈피 심선·페룰 경로가 급격한 꺾임(>75°)이나 자가교차 곡률(R < 0.9*OD)을 가지면
+/// SMLib `Bad NonMonotonic CPts` 실패를 방지하기 위해 직선 현([시작, 끝])으로 안전하게 정제합니다.
+pub(crate) fn sanitize_core_curve_pts(pts: &[[f64; 3]], od_mm: f64) -> Vec<[f64; 3]> {
+    if pts.len() <= 2 {
+        return pts.to_vec();
+    }
+    let min_safe_r = (od_mm * 0.9).max(1.2);
+    let mut unsafe_bend = false;
+    for w in pts.windows(3) {
+        let ab = vec_sub(w[1], w[0]);
+        let bc = vec_sub(w[2], w[1]);
+        let lab = vec_len(ab);
+        let lbc = vec_len(bc);
+        if lab < 1e-4 || lbc < 1e-4 {
+            unsafe_bend = true;
+            break;
+        }
+        let cos_a = (vec_dot(ab, bc) / (lab * lbc)).clamp(-1.0, 1.0);
+        if cos_a < 0.25 {
+            // 75° 이상 급꺾임 또는 역방향 폴딩 감지
+            unsafe_bend = true;
+            break;
+        }
+        let cross_len = vec_len(vec_cross(ab, bc));
+        if cross_len > 1e-6 {
+            let lca = dist3(w[0], w[2]);
+            let r = (lab * lbc * lca) / (2.0 * cross_len);
+            if r < min_safe_r {
+                unsafe_bend = true;
+                break;
+            }
+        }
+    }
+    if unsafe_bend {
+        vec![pts[0], *pts.last().unwrap()]
+    } else {
+        pts.to_vec()
+    }
+}
+
+struct PlannedCoreWire {
+    is_start: bool,
+    is_terminal: bool,
+    is_marker: bool,
+    core_idx: usize,
+    body_name: String,
+    od_mm: f64,
+    color_hex: Option<&'static str>,
+    pts: Vec<[f64; 3]>,
+}
+
+struct PlannedLugPlate {
+    is_fork: bool,
+    body_name: String,
+    sketch_name: String,
+    /// 링 판재 바닥면 평면 원점 (압착 배럴 바닥면과 Flush 정렬)
+    origin: [f64; 3],
+    x_dir: [f64; 3],
+    y_dir: [f64; 3],
+    outer_r: f64,
+    hole_r: f64,
+    neck_len: f64,
+    neck_half_w: f64,
+    thickness: f64,
+}
+
+pub(crate) struct StrippedCoresOutput {
+    pub(crate) start_core_bodies: Vec<String>,
+    pub(crate) end_core_bodies: Vec<String>,
+    pub(crate) terminal_bodies: Vec<String>,
+    pub(crate) marker_sleeve_bodies: Vec<String>,
+    pub(crate) cores_sketch: Option<Value>,
+    pub(crate) extra_sketches: Vec<Value>,
+    pub(crate) created_features: Vec<u64>,
+}
+
+fn compute_lug_y_dir(t_out: [f64; 3], orient: &str) -> [f64; 3] {
+    let ref_up = if t_out[2].abs() < 0.85 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let u_base = vec_norm(vec_cross(ref_up, t_out)).unwrap_or([0.0, 1.0, 0.0]);
+    if orient == "rotate90" {
+        vec_norm(vec_cross(t_out, u_base)).unwrap_or(u_base)
+    } else {
+        u_base
+    }
+}
+
+/// 단일 심선/케이블 끝점(`p_tip`, 외향 접선 `t_out`)에 전오 JOR 링단자·JOY Y-단자·JOP/JOV 핀단자를 계획합니다.
+#[allow(clippy::too_many_arguments)]
+fn plan_jeono_terminal_at_tip(
+    finish: &str,
+    is_start: bool,
+    end_tag: &str,
+    core_idx: usize,
+    run_id: u64,
+    p_tip: [f64; 3],
+    t_out: [f64; 3],
+    single_core_od_mm: f64,
+    opts: TerminalOptions<'_>,
+    planned_wires: &mut Vec<PlannedCoreWire>,
+    planned_lugs: &mut Vec<PlannedLugPlate>,
+) {
+    let face_nrm = if is_start {
+        opts.start_face_normal.and_then(vec_norm)
+    } else {
+        opts.end_face_normal.and_then(vec_norm)
+    };
+    let forced_exit = if is_start {
+        opts.start_exit_dir.and_then(vec_norm)
+    } else {
+        opts.end_exit_dir.and_then(vec_norm)
+    };
+    let eff_t_out = resolve_terminal_axis(finish, t_out, face_nrm, forced_exit);
+
+    match finish {
+        "ring_terminal" | "fork_terminal" => {
+            let is_fork = finish == "fork_terminal";
+            let spec = resolve_jor_ring_spec(opts.area_sq, single_core_od_mm, opts.bolt_size, is_fork);
+            let ro = spec.ring_width_b_mm * 0.5;
+            let ri = spec.bolt_hole_d2_mm * 0.5;
+            let neck_len = (ro * 0.65).clamp(2.5, 14.0);
+            let neck_half_w = (spec.barrel_od_mm * 0.44).min(ro * 0.86).max(1.0);
+            let (t_lug, u_lug, n_lug) = if let Some(nf) = face_nrm {
+                // 사용자가 선택한 기준면 법선(+nf)에 링단자 뒷면이 0.0mm 밀착되도록 정렬
+                let t_dir = eff_t_out;
+                let u_dir = vec_norm(vec_cross(nf, t_dir)).unwrap_or([0.0, 1.0, 0.0]);
+                (t_dir, u_dir, nf)
+            } else {
+                let u_dir = compute_lug_y_dir(eff_t_out, opts.orient);
+                let n_dir = vec_norm(vec_cross(eff_t_out, u_dir)).unwrap_or([0.0, 0.0, 1.0]);
+                (eff_t_out, u_dir, n_dir)
+            };
+            let tag = if is_fork { "JOY" } else { "JOR" };
+
+            // 기준점: bolt_center(기본: 볼트 홀 중심 = p_tip) vs wire_tip(클릭점 앞쪽으로 단자 돌출)
+            let (ring_center, barrel_front, barrel_back) = if opts.is_wire_tip_anchor() && face_nrm.is_none() {
+                let b_back = vec_sub(p_tip, vec_scale(t_lug, spec.barrel_len_e_mm * 0.35));
+                let b_front = vec_add(b_back, vec_scale(t_lug, spec.barrel_len_e_mm));
+                let r_ctr = vec_add(b_front, vec_scale(t_lug, ro + neck_len * 0.55));
+                (r_ctr, b_front, b_back)
+            } else {
+                let r_ctr = p_tip;
+                let b_front = vec_sub(r_ctr, vec_scale(t_lug, ro + neck_len * 0.55));
+                let b_back = vec_sub(b_front, vec_scale(t_lug, spec.barrel_len_e_mm));
+                (r_ctr, b_front, b_back)
+            };
+
+            // 압착 배럴 파이프 (바닥면은 -n_lug * barrel_od/2, 링 넥 끝단과 겹쳐 매끄럽게 결합)
+            let barrel_weld = vec_add(barrel_front, vec_scale(t_lug, (neck_len * 0.25).min(1.5)));
+            if dist3(barrel_back, barrel_weld) >= 0.8 {
+                planned_wires.push(PlannedCoreWire {
+                    is_start,
+                    is_terminal: true,
+                    is_marker: false,
+                    core_idx,
+                    body_name: format!("Harness_R{run_id}_{end_tag}_C{}_{tag}_Brl", core_idx + 1),
+                    od_mm: spec.barrel_od_mm,
+                    color_hex: Some(JOR_METAL_COLOR_HEX),
+                    pts: vec![barrel_back, barrel_weld],
+                });
+            }
+            if let Some(ins_hex) = spec.insulated_collar_color {
+                let col_front = vec_add(barrel_back, vec_scale(t_lug, 1.0));
+                let col_back = vec_sub(barrel_back, vec_scale(t_lug, (spec.barrel_len_e_mm * 0.6).max(3.2)));
+                if dist3(col_back, col_front) >= 0.8 {
+                    planned_wires.push(PlannedCoreWire {
+                        is_start,
+                        is_terminal: true,
+                        is_marker: false,
+                        core_idx,
+                        body_name: format!("Harness_R{run_id}_{end_tag}_C{}_{tag}_Ins", core_idx + 1),
+                        od_mm: (spec.barrel_od_mm * 1.18).max(single_core_od_mm + 0.8),
+                        color_hex: Some(ins_hex),
+                        pts: vec![col_back, col_front],
+                    });
+                }
+            }
+
+            // 실물 JOR/JOY 프레스 동판: 링 바닥면을 압착 배럴 바닥면(-n_lug * barrel_od/2)에 평탄(Flush) 정렬 후 +n_lug 방향 압출
+            let flush_origin = vec_sub(ring_center, vec_scale(n_lug, spec.barrel_od_mm * 0.5));
+            planned_lugs.push(PlannedLugPlate {
+                is_fork,
+                body_name: format!(
+                    "Harness_R{run_id}_{end_tag}_C{}_{tag}_{}",
+                    core_idx + 1,
+                    spec.bolt_label
+                ),
+                sketch_name: format!("Harness2D_R{run_id}_{end_tag}_C{}_{tag}Sk", core_idx + 1),
+                origin: flush_origin,
+                x_dir: t_lug,
+                y_dir: u_lug,
+                outer_r: ro,
+                hole_r: ri,
+                neck_len,
+                neck_half_w,
+                thickness: spec.plate_t_mm,
+            });
+        }
+        "pin_terminal" => {
+            let spec = resolve_jop_pin_spec(opts.area_sq, single_core_od_mm);
+            let t_pin = eff_t_out;
+            let (pin_tip, pin_base, collar_back) = if opts.is_wire_tip_anchor() && face_nrm.is_none() {
+                let c_back = vec_sub(p_tip, vec_scale(t_pin, spec.collar_len_e_mm * 0.35));
+                let p_base = vec_add(c_back, vec_scale(t_pin, spec.collar_len_e_mm));
+                let p_end = vec_add(p_base, vec_scale(t_pin, spec.pin_len_f_mm));
+                (p_end, p_base, c_back)
+            } else {
+                let p_end = p_tip;
+                let p_base = vec_sub(p_end, vec_scale(t_pin, spec.pin_len_f_mm));
+                let c_back = vec_sub(p_base, vec_scale(t_pin, spec.collar_len_e_mm));
+                (p_end, p_base, c_back)
+            };
+            let pin_start = vec_sub(pin_base, vec_scale(t_pin, 1.0));
+            let collar_front = vec_add(pin_base, vec_scale(t_pin, 0.5));
+            if dist3(pin_start, pin_tip) >= 1.0 {
+                planned_wires.push(PlannedCoreWire {
+                    is_start,
+                    is_terminal: true,
+                    is_marker: false,
+                    core_idx,
+                    body_name: format!("Harness_R{run_id}_{end_tag}_C{}_JOP_Pin", core_idx + 1),
+                    od_mm: spec.pin_od_mm,
+                    color_hex: Some(JOR_METAL_COLOR_HEX),
+                    pts: vec![pin_start, pin_tip],
+                });
+            }
+            if dist3(collar_back, collar_front) >= 1.0 {
+                planned_wires.push(PlannedCoreWire {
+                    is_start,
+                    is_terminal: true,
+                    is_marker: false,
+                    core_idx,
+                    body_name: format!("Harness_R{run_id}_{end_tag}_C{}_JOP_Col", core_idx + 1),
+                    od_mm: spec.collar_od_mm,
+                    color_hex: Some(spec.insulated_collar_color.unwrap_or(JOR_METAL_COLOR_HEX)),
+                    pts: vec![collar_back, collar_front],
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn execute_planned_lugs(
+    planned_lugs: &[PlannedLugPlate],
+    terminal_bodies: &mut Vec<String>,
+    extra_sketches: &mut Vec<Value>,
+    created_features: &mut Vec<u64>,
+    term_color_buckets: &mut BTreeMap<&'static str, Vec<String>>,
+) -> Result<(), PluginError> {
+    for lug in planned_lugs {
+        let sk_res = run_cmd(
+            "sketch.create",
+            json!({
+                "plane": {
+                    "origin": lug.origin,
+                    "x_dir": lug.x_dir,
+                    "y_dir": lug.y_dir
+                },
+                "name": lug.sketch_name
+            }),
+        )?;
+        let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(lug.sketch_name));
+        let ro = lug.outer_r;
+        let ri = lug.hole_r.min(ro * 0.78);
+        let x_neck = -(ro + lug.neck_len);
+        let wn = lug.neck_half_w;
+        let draw_res = (|| -> Result<(), PluginError> {
+            if lug.is_fork {
+                let front_x = ro * 1.05;
+                let slot_back = -(ri * 0.90);
+                run_cmd(
+                    "sketch.line",
+                    json!({
+                        "points": [
+                            [x_neck, -wn],
+                            [-ro * 0.45, -ro],
+                            [front_x, -ro],
+                            [front_x, -ri],
+                            [slot_back, -ri],
+                            [slot_back, ri],
+                            [front_x, ri],
+                            [front_x, ro],
+                            [-ro * 0.45, ro],
+                            [x_neck, wn]
+                        ],
+                        "closed": true
+                    }),
+                )?;
+            } else {
+                // 실물 전오 JOR 일체형 키홀/팜 윤곽: 원형 링 외곽(-115°..+115° 20분할 원호) + 테이퍼 평탄 목(Neck)
+                let arc_steps = 20usize;
+                let a_lo = -115.0_f64.to_radians();
+                let a_hi = 115.0_f64.to_radians();
+                let mut poly: Vec<Value> = Vec::with_capacity(arc_steps + 4);
+                for k in 0..=arc_steps {
+                    let ang = a_lo + (a_hi - a_lo) * (k as f64) / (arc_steps as f64);
+                    poly.push(json!([ro * ang.cos(), ro * ang.sin()]));
+                }
+                poly.push(json!([x_neck, wn]));
+                poly.push(json!([x_neck, -wn]));
+                run_cmd("sketch.line", json!({ "points": poly, "closed": true }))?;
+                run_cmd("sketch.circle.center", json!({ "center": [0.0, 0.0], "radius": ri }))?;
+            }
+            Ok(())
+        })();
+        let fin_res = run_cmd("sketch.finish", json!({}));
+        draw_res?;
+        let fin_val = fin_res?;
+        if sk_ref.is_string() {
+            if let Some(id) = extract_scalar_sketch_ref(&fin_val).filter(|v| v.is_number()) {
+                sk_ref = id;
+            }
+        }
+        if let Some(sid) = sk_ref.as_u64() {
+            created_features.push(sid);
+        }
+        extra_sketches.push(sk_ref.clone());
+
+        let seed_pt = if lug.is_fork {
+            [0.5 * (x_neck - ri * 0.90), 0.0]
+        } else {
+            [0.5 * (ri + ro), 0.0]
+        };
+        // 바닥면 Flush 정렬 상태에서 +n_lug 방향으로 단판 두께(t)만큼 단방향 압출
+        let ext_res = run_cmd(
+            "solid.extrude",
+            json!({
+                "sketch": sk_ref,
+                "profiles": [{ "point": seed_pt }],
+                "exact_regions": true,
+                "distance": mm_expr(lug.thickness.max(0.5)),
+                "direction": "positive",
+                "operation": "new",
+                "body_name": lug.body_name,
+                "name": lug.body_name
+            }),
+        )?;
+        if let Some(fid) = ext_res.get("feature").and_then(|v| v.as_u64()) {
+            created_features.push(fid);
+        }
+        let actual = ext_res
+            .get("created_bodies")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+            .unwrap_or(&lug.body_name)
+            .to_string();
+        terminal_bodies.push(actual.clone());
+        term_color_buckets
+            .entry(JOR_METAL_COLOR_HEX)
+            .or_default()
+            .push(actual);
+    }
+    Ok(())
+}
+
+/// 비탈피(`strip_jacket == false`) 단심/다심 케이블의 시작점·끝점에 전오 JOR 링단자·JOP/JOV 핀단자·JOY Y-단자·페룰을 자동 부착합니다.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_direct_end_terminals(
+    samples: &[[f64; 3]],
+    cum_s: &[f64],
+    frames: &[([f64; 3], [f64; 3], [f64; 3])],
+    run_id: u64,
+    single_core_od_mm: f64,
+    assign_colors: bool,
+    opts: TerminalOptions<'_>,
+) -> Result<StrippedCoresOutput, PluginError> {
+    let total_len = cum_s.last().copied().unwrap_or(0.0);
+    let mut planned: Vec<PlannedCoreWire> = Vec::new();
+    let mut planned_lugs: Vec<PlannedLugPlate> = Vec::new();
+
+    if total_len >= 5.0 && opts.any_enabled() {
+        let s_fin = opts.start_finish;
+        let e_fin = opts.effective_end();
+
+        let mut add_for_end = |is_start: bool, end_tag: &str, fin: &str| {
+            if fin.is_empty() || fin == "none" {
+                return;
+            }
+            let s_pos = if is_start { 0.0 } else { total_len };
+            let (p_tip, t_raw, _, _) = eval_curve_frame(samples, cum_s, frames, s_pos);
+            let t_out = if is_start { vec_scale(t_raw, -1.0) } else { t_raw };
+            if matches!(fin, "ring_terminal" | "fork_terminal" | "pin_terminal") {
+                plan_jeono_terminal_at_tip(
+                    fin,
+                    is_start,
+                    end_tag,
+                    0,
+                    run_id,
+                    p_tip,
+                    t_out,
+                    single_core_od_mm,
+                    opts,
+                    &mut planned,
+                    &mut planned_lugs,
+                );
+            } else if let Some((ttag, tod, hex, _)) = terminal_finish_spec(fin, single_core_od_mm) {
+                let face_nrm = if is_start { opts.start_face_normal } else { opts.end_face_normal };
+                let forced_exit = if is_start { opts.start_exit_dir } else { opts.end_exit_dir };
+                let t_term = resolve_terminal_axis(fin, t_out, face_nrm, forced_exit);
+                let tlen = opts.length_mm.clamp(2.0, 50.0).min(total_len * 0.35);
+                let p_back = vec_sub(p_tip, vec_scale(t_term, tlen));
+                if dist3(p_back, p_tip) >= 0.8 {
+                    planned.push(PlannedCoreWire {
+                        is_start,
+                        is_terminal: true,
+                        is_marker: false,
+                        core_idx: 0,
+                        body_name: format!("Harness_R{run_id}_{end_tag}_C1_{ttag}"),
+                        od_mm: tod,
+                        color_hex: Some(hex),
+                        pts: vec![p_back, p_tip],
+                    });
+                }
+            }
+        };
+
+        add_for_end(true, "S", s_fin);
+        add_for_end(false, "E", e_fin);
+    }
+
+    let mut terminal_bodies: Vec<String> = Vec::new();
+    let mut cores_sketch: Option<Value> = None;
+    let mut extra_sketches: Vec<Value> = Vec::new();
+    let mut created_features: Vec<u64> = Vec::new();
+    let mut term_color_buckets: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+
+    if !planned.is_empty() {
+        let sk_name = format!("Harness3D_R{run_id}_TermsSk");
+        let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_name }))?;
+        let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
+        let draw_res = (|| -> Result<Vec<(usize, Vec<String>)>, PluginError> {
+            let mut cmap = Vec::with_capacity(planned.len());
+            for (idx, item) in planned.iter().enumerate() {
+                let p0 = item.pts[0];
+                let p1 = *item.pts.last().unwrap();
+                let res = run_cmd(
+                    "sketch.line3d",
+                    json!({ "points": [[p0[0], p0[1], p0[2]], [p1[0], p1[1], p1[2]]] }),
+                )?;
+                let curves = extract_created_curves_3d(&res);
+                if !curves.is_empty() {
+                    cmap.push((idx, curves));
+                }
+            }
+            Ok(cmap)
+        })();
+        let fin_res = run_cmd("sketch.finish", json!({}));
+        let curve_map = draw_res?;
+        let fin_val = fin_res?;
+        if sk_ref.is_string() {
+            if let Some(id) = extract_scalar_sketch_ref(&fin_val).filter(|v| v.is_number()) {
+                sk_ref = id;
+            }
+        }
+        if let Some(sid) = sk_ref.as_u64() {
+            created_features.push(sid);
+        }
+        cores_sketch = Some(sk_ref.clone());
+
+        for (idx, curves) in curve_map {
+            let item = &planned[idx];
+            let pipe_res = run_cmd(
+                "solid.pipe",
+                json!({
+                    "path_sketch": sk_ref,
+                    "path": curves,
+                    "diameter": mm_expr(item.od_mm),
+                    "operation": "new",
+                    "name": format!("{} Pipe", item.body_name),
+                    "body_name": item.body_name
+                }),
+            )?;
+            if let Some(fid) = pipe_res.get("feature").and_then(|v| v.as_u64()) {
+                created_features.push(fid);
+            }
+            let actual = pipe_res
+                .get("created_bodies")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .unwrap_or(&item.body_name)
+                .to_string();
+            terminal_bodies.push(actual.clone());
+            if let Some(hex) = item.color_hex {
+                term_color_buckets.entry(hex).or_default().push(actual);
+            }
+        }
+    }
+
+    if !planned_lugs.is_empty() {
+        execute_planned_lugs(
+            &planned_lugs,
+            &mut terminal_bodies,
+            &mut extra_sketches,
+            &mut created_features,
+            &mut term_color_buckets,
+        )?;
+    }
+
+    if assign_colors {
+        for (hex, bodies) in term_color_buckets {
+            if !bodies.is_empty() {
+                let _ = run_cmd("appearance.assign", json!({ "bodies": bodies, "color": hex }));
+            }
+        }
+    }
+
+    Ok(StrippedCoresOutput {
+        start_core_bodies: Vec::new(),
+        end_core_bodies: Vec::new(),
+        terminal_bodies,
+        marker_sleeve_bodies: Vec::new(),
+        cores_sketch,
+        extra_sketches,
+        created_features,
+    })
+}
+
+/// 탈피된 구간(시작단·끝단 또는 외피 없음 시 전구간)의 모든 심선, 끝단 단자/페룰/전오 JOR·JOP·JOY, 양단 마커 슬리브를
+/// 공용 3D 스케치(`CoresSk`) + 2D 러그 압출로 자동 모델링합니다.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_stripped_cores_and_colors(
+    samples: &[[f64; 3]],
+    cum_s: &[f64],
+    frames: &[([f64; 3], [f64; 3], [f64; 3])],
+    run_id: u64,
+    wire_count: u32,
+    single_core_od_mm: f64,
+    jacket_od_mm: f64,
+    strip_start_mm: f64,
+    strip_end_mm: f64,
+    strip_spread_mm: f64,
+    assign_colors: bool,
+    jacket_body: Option<&str>,
+    term_opts: TerminalOptions<'_>,
+    add_marker_sleeves: bool,
+) -> Result<StrippedCoresOutput, PluginError> {
+    let total_len = cum_s.last().copied().unwrap_or(0.0);
+    let has_jacket = jacket_body.is_some();
+    let visual_cores = (wire_count.max(1) as usize).min(MAX_VISUAL_CORES);
+    if (wire_count as usize) > MAX_VISUAL_CORES {
+        log_msg(
+            Level::Info,
+            &format!(
+                "[Harness-Strip] 내부 심수 {wire_count}심 중 대표 {MAX_VISUAL_CORES}심을 탈피 구간에 모델링합니다 (외피 외경은 {wire_count}심 기준 적용)."
+            ),
+        );
+    }
+
+    let offsets = pack_core_offsets(visual_cores, single_core_od_mm, 0.5 * jacket_od_mm);
+    let mut planned: Vec<PlannedCoreWire> = Vec::new();
+    let mut control_spline_indices: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut planned_lugs: Vec<PlannedLugPlate> = Vec::new();
+    let min_pt_gap = (single_core_od_mm * 0.35).max(0.35);
+
+    if has_jacket {
+        let s_start = strip_start_mm.max(0.0);
+        let s_end = strip_end_mm.max(0.0);
+        let jacket_len = (total_len - s_start - s_end).max(0.0);
+        let overlap = 1.5_f64.min(jacket_len * 0.25);
+
+        let mut plan_end = |is_start: bool,
+                            end_tag: &str,
+                            end_finish: &str,
+                            s_mouth: f64,
+                            s_boundary: f64,
+                            s_tip: f64,
+                            strip_len: f64| {
+            let core_targets = if is_start {
+                term_opts.start_core_targets
+            } else {
+                term_opts.end_core_targets
+            };
+            let end_has_face = if is_start {
+                term_opts.start_face_normal.is_some()
+            } else {
+                term_opts.end_face_normal.is_some()
+            };
+            let use_common_crimp = term_opts.is_common_crimp()
+                && visual_cores > 1
+                && core_targets.is_empty()
+                && !end_finish.is_empty()
+                && end_finish != "none"
+                && !crate::specs::is_vg95234_finish(end_finish);
+
+            // (A) 2심 이상 공압착(1단자 합동): 탈피된 여러 심선이 하나의 대형 단자 배럴 입구로 매끄럽게 수렴
+            if use_common_crimp {
+                let comb_area = term_opts.area_sq * (wire_count.max(1) as f64);
+                let comb_od = jacket_od_mm.max(single_core_od_mm * 1.45);
+                let is_jeono_lug = matches!(end_finish, "ring_terminal" | "fork_terminal" | "pin_terminal");
+                let cyl_spec = terminal_finish_spec(end_finish, comb_od);
+                let u_insul_end = if is_jeono_lug {
+                    let trim_mm = terminal_cable_trim_mm(
+                        end_finish,
+                        comb_area,
+                        comb_od,
+                        term_opts.bolt_size,
+                        if end_has_face { "bolt_center" } else { term_opts.anchor },
+                    );
+                    if trim_mm <= 0.1 {
+                        1.0
+                    } else {
+                        (1.0 - trim_mm / strip_len.max(1.0)).clamp(0.18, 0.90)
+                    }
+                } else if let Some((_, _, _, true)) = cyl_spec {
+                    let tlen = term_opts.length_mm.clamp(2.0, 50.0).min(strip_len * 0.65);
+                    (1.0 - tlen / strip_len.max(1.0)).clamp(0.25, 0.90)
+                } else {
+                    1.0
+                };
+
+                let steps_out = 3usize;
+                for (ci, &[ox, oy]) in offsets.iter().enumerate() {
+                    let mut raw_pts: Vec<[f64; 3]> = Vec::with_capacity(steps_out + 2);
+                    if (s_mouth - s_boundary).abs() > 0.2 {
+                        let (pm, _, um, vm) = eval_curve_frame(samples, cum_s, frames, s_mouth);
+                        raw_pts.push(vec_add(pm, vec_add(vec_scale(um, ox), vec_scale(vm, oy))));
+                    }
+                    for k in 0..=steps_out {
+                        let t = (k as f64) / (steps_out as f64);
+                        let u = u_insul_end * t;
+                        let s = s_boundary + (s_tip - s_boundary) * u;
+                        let shrink = 1.0 - 0.72 * (3.0 * t * t - 2.0 * t * t * t);
+                        let (pc, _, uc, vc) = eval_curve_frame(samples, cum_s, frames, s);
+                        raw_pts.push(vec_add(
+                            pc,
+                            vec_add(vec_scale(uc, ox * shrink), vec_scale(vc, oy * shrink)),
+                        ));
+                    }
+                    let clean_pts = sanitize_core_curve_pts(
+                        &dedup_preserve_endpoints(&raw_pts, min_pt_gap),
+                        single_core_od_mm,
+                    );
+                    if clean_pts.len() < 2 {
+                        continue;
+                    }
+                    let (color_tag, _) = CORE_PALETTE[ci % CORE_PALETTE.len()];
+                    planned.push(PlannedCoreWire {
+                        is_start,
+                        is_terminal: false,
+                        is_marker: false,
+                        core_idx: ci,
+                        body_name: format!("Harness_R{run_id}_{end_tag}_C{}_{color_tag}", ci + 1),
+                        od_mm: single_core_od_mm,
+                        color_hex: None,
+                        pts: clean_pts,
+                    });
+                }
+
+                // 공용 단자 1개를 중심선 끝점에 정확히 배치
+                let (p_tip, t_raw, _, _) = eval_curve_frame(samples, cum_s, frames, s_tip);
+                let t_out = if is_start { vec_scale(t_raw, -1.0) } else { t_raw };
+                let mut comb_opts = term_opts;
+                comb_opts.area_sq = comb_area;
+                if is_jeono_lug {
+                    plan_jeono_terminal_at_tip(
+                        end_finish,
+                        is_start,
+                        end_tag,
+                        0,
+                        run_id,
+                        p_tip,
+                        t_out,
+                        comb_od,
+                        comb_opts,
+                        &mut planned,
+                        &mut planned_lugs,
+                    );
+                } else if let Some((ttag, tod, hex, _)) = cyl_spec {
+                    let tlen = term_opts.length_mm.clamp(2.0, 50.0).min(strip_len * 0.65);
+                    let p_back = vec_sub(p_tip, vec_scale(t_out, tlen));
+                    if dist3(p_back, p_tip) >= 0.8 {
+                        planned.push(PlannedCoreWire {
+                            is_start,
+                            is_terminal: true,
+                            is_marker: false,
+                            core_idx: 0,
+                            body_name: format!("Harness_R{run_id}_{end_tag}_C1_{ttag}"),
+                            od_mm: tod,
+                            color_hex: Some(hex),
+                            pts: vec![p_back, p_tip],
+                        });
+                    }
+                }
+                return;
+            }
+
+            let eff_spread = if visual_cores > 1 {
+                strip_spread_mm.max(0.0).min(strip_len * 0.45)
+            } else {
+                0.0
+            };
+
+            let (p_bnd, t_raw_bnd, u_bnd, v_bnd) = eval_curve_frame(samples, cum_s, frames, s_boundary);
+            let t_out_bnd = if is_start { vec_scale(t_raw_bnd, -1.0) } else { t_raw_bnd };
+
+            for (ci, &[ox, oy]) in offsets.iter().enumerate() {
+                let core_fin = term_opts.finish_for_core(is_start, ci);
+                let is_jeono_lug = matches!(core_fin, "ring_terminal" | "fork_terminal" | "pin_terminal");
+                let cyl_spec = terminal_finish_spec(core_fin, single_core_od_mm);
+                let (color_tag, _) = CORE_PALETTE[ci % CORE_PALETTE.len()];
+
+                // (B) 심선 ci에 개별 목표 위치(Fan-out Target)가 지정된 경우:
+                // 외피 입구에서 해당 심선만의 목표 구멍/장착면으로 부드럽게 분기하고 개별 단자를 정밀 체결
+                if let Some(tgt) = core_targets.get(ci) {
+                    let p_start_m = vec_add(p_bnd, vec_add(vec_scale(u_bnd, ox), vec_scale(v_bnd, oy)));
+                    let nf_opt = tgt.face_normal.and_then(vec_norm);
+                    let to_mouth = vec_sub(p_start_m, tgt.mount_pt);
+                    let (p_tip, p_wire_end, lead_dist, exit_dir) = match core_fin {
+                        "ring_terminal" | "fork_terminal" => {
+                            let is_fork = core_fin == "fork_terminal";
+                            let spec = resolve_jor_ring_spec(term_opts.area_sq, single_core_od_mm, term_opts.bolt_size, is_fork);
+                            let lead = terminal_end_lead_spec(
+                                core_fin,
+                                term_opts.area_sq,
+                                single_core_od_mm,
+                                term_opts.bolt_size,
+                                if nf_opt.is_some() { "bolt_center" } else { term_opts.anchor },
+                                term_opts.length_mm,
+                            );
+                            let trim = lead.trim_mm;
+                            let straight_d = ((lead.straight_end_mm - trim).max(6.0) / 0.62).clamp(8.0, 26.0);
+                            if let Some(nf) = nf_opt {
+                                let proj = vec_sub(to_mouth, vec_scale(nf, vec_dot(to_mouth, nf)));
+                                let ref_v = if nf[2].abs() < 0.85 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+                                let fallback_u = vec_norm(vec_cross(ref_v, nf)).unwrap_or([1.0, 0.0, 0.0]);
+                                let ed = vec_norm(proj).unwrap_or(fallback_u);
+                                let tip = vec_add(tgt.mount_pt, vec_scale(nf, spec.barrel_od_mm * 0.5));
+                                let w_end = vec_add(tip, vec_scale(ed, trim));
+                                (tip, w_end, straight_d, ed)
+                            } else {
+                                let ed = vec_norm(to_mouth).unwrap_or(vec_scale(t_out_bnd, -1.0));
+                                let tip = tgt.mount_pt;
+                                let w_end = vec_add(tip, vec_scale(ed, trim));
+                                (tip, w_end, straight_d, ed)
+                            }
+                        }
+                        "pin_terminal" => {
+                            let spec = resolve_jop_pin_spec(term_opts.area_sq, single_core_od_mm);
+                            let ed = nf_opt
+                                .or_else(|| vec_norm(to_mouth))
+                                .unwrap_or([0.0, 0.0, 1.0]);
+                            let tip = vec_sub(tgt.mount_pt, vec_scale(ed, spec.pin_len_f_mm));
+                            let w_end = vec_add(tgt.mount_pt, vec_scale(ed, spec.collar_len_e_mm * 0.35));
+                            let straight_d = ((spec.collar_len_e_mm * 0.65 + 8.0) / 0.62).clamp(8.0, 24.0);
+                            (tip, w_end, straight_d, ed)
+                        }
+                        "ferrule" | "bare_copper" => {
+                            let flen = term_opts.length_mm.clamp(2.0, 50.0);
+                            let ed = nf_opt
+                                .or_else(|| vec_norm(to_mouth))
+                                .unwrap_or([0.0, 0.0, 1.0]);
+                            let tip = vec_sub(tgt.mount_pt, vec_scale(ed, flen));
+                            let w_end = vec_sub(tgt.mount_pt, vec_scale(ed, 0.4));
+                            let straight_d = (9.0 / 0.62_f64).clamp(8.0, 20.0);
+                            (tip, w_end, straight_d, ed)
+                        }
+                        _ => {
+                            let ed = nf_opt
+                                .or_else(|| vec_norm(to_mouth))
+                                .unwrap_or(vec_scale(t_out_bnd, -1.0));
+                            let tip = tgt.mount_pt;
+                            (tip, tip, 10.0, ed)
+                        }
+                    };
+
+                    let mut raw_pts: Vec<[f64; 3]> = Vec::with_capacity(8);
+                    if (s_mouth - s_boundary).abs() > 0.2 {
+                        let (pm, _, um, vm) = eval_curve_frame(samples, cum_s, frames, s_mouth);
+                        raw_pts.push(vec_add(pm, vec_add(vec_scale(um, ox), vec_scale(vm, oy))));
+                    }
+                    raw_pts.push(p_start_m);
+                    let span_c = dist3(p_start_m, p_wire_end);
+                    let eff_lead = lead_dist.min((span_c * 0.48).max(3.0));
+                    let launch_d = (span_c * 0.22).clamp(3.0, 14.0);
+                    if span_c > launch_d + eff_lead + 3.0 {
+                        raw_pts.push(vec_add(p_start_m, vec_scale(t_out_bnd, launch_d)));
+                    }
+                    // 단자 축(exit_dir) 위에 4개 공선 제어점 배치 → 단자 칼라·배럴 입구 100% 직선 동축 진입
+                    if eff_lead >= 3.0 {
+                        let q_lead = vec_add(p_wire_end, vec_scale(exit_dir, eff_lead));
+                        let q_23 = vec_add(p_wire_end, vec_scale(exit_dir, 2.0 * eff_lead / 3.0));
+                        let q_13 = vec_add(p_wire_end, vec_scale(exit_dir, eff_lead / 3.0));
+                        if dist3(*raw_pts.last().unwrap(), q_lead) > 1.5 {
+                            raw_pts.push(q_lead);
+                        }
+                        raw_pts.push(q_23);
+                        raw_pts.push(q_13);
+                    }
+                    raw_pts.push(p_wire_end);
+
+                    let clean_pts = dedup_preserve_endpoints(&raw_pts, min_pt_gap.min(0.6));
+                    if clean_pts.len() >= 2 {
+                        let idx_new = planned.len();
+                        if clean_pts.len() >= 3 && !is_nearly_collinear(&clean_pts, 0.08) {
+                            control_spline_indices.insert(idx_new);
+                        }
+                        planned.push(PlannedCoreWire {
+                            is_start,
+                            is_terminal: false,
+                            is_marker: false,
+                            core_idx: ci,
+                            body_name: format!("Harness_R{run_id}_{end_tag}_C{}_{color_tag}", ci + 1),
+                            od_mm: single_core_od_mm,
+                            color_hex: None,
+                            pts: clean_pts,
+                        });
+                    }
+
+                    let t_out_core = vec_scale(exit_dir, -1.0);
+                    let mut core_opts = term_opts;
+                    if is_start {
+                        core_opts.start_face_normal = nf_opt;
+                        core_opts.start_exit_dir = Some(exit_dir);
+                    } else {
+                        core_opts.end_face_normal = nf_opt;
+                        core_opts.end_exit_dir = Some(exit_dir);
+                    }
+                    if is_jeono_lug {
+                        plan_jeono_terminal_at_tip(
+                            core_fin,
+                            is_start,
+                            end_tag,
+                            ci,
+                            run_id,
+                            p_tip,
+                            t_out_core,
+                            single_core_od_mm,
+                            core_opts,
+                            &mut planned,
+                            &mut planned_lugs,
+                        );
+                    } else if let Some((ttag, tod, hex, _)) = cyl_spec {
+                        let tlen = term_opts.length_mm.clamp(2.0, 50.0);
+                        let p_back = vec_add(p_tip, vec_scale(exit_dir, tlen));
+                        if dist3(p_back, p_tip) >= 0.8 {
+                            planned.push(PlannedCoreWire {
+                                is_start,
+                                is_terminal: true,
+                                is_marker: false,
+                                core_idx: ci,
+                                body_name: format!("Harness_R{run_id}_{end_tag}_C{}_{ttag}", ci + 1),
+                                od_mm: tod,
+                                color_hex: Some(hex),
+                                pts: vec![p_back, p_tip],
+                            });
+                        }
+                    }
+                    continue;
+                }
+
+                // (C) 기본 묶음 탈피 + 심선별 개별 단자(core_fin) 적용
+                let active_cyl = cyl_spec.and_then(|(ttag, tod, hex, trim_insul)| {
+                    if strip_len >= 3.5 {
+                        let tlen = term_opts.length_mm.clamp(2.0, 50.0).min(strip_len * 0.65);
+                        if tlen >= 1.5 {
+                            return Some((ttag, tod, hex, trim_insul, tlen));
+                        }
+                    }
+                    None
+                });
+                let u_term_start = if is_jeono_lug {
+                    let trim_mm = terminal_cable_trim_mm(
+                        core_fin,
+                        term_opts.area_sq,
+                        single_core_od_mm,
+                        term_opts.bolt_size,
+                        if end_has_face { "bolt_center" } else { term_opts.anchor },
+                    );
+                    if trim_mm <= 0.1 {
+                        1.0
+                    } else {
+                        (1.0 - trim_mm / strip_len.max(1.0)).clamp(0.20, 0.92)
+                    }
+                } else {
+                    active_cyl
+                        .map(|(_, _, _, _, tlen)| (1.0 - tlen / strip_len).clamp(0.25, 0.92))
+                        .unwrap_or(1.0)
+                };
+                let u_insul_end = if is_jeono_lug {
+                    u_term_start
+                } else {
+                    match active_cyl {
+                        Some((_, _, _, true, _)) => u_term_start,
+                        _ => 1.0,
+                    }
+                };
+
+                let steps_out = if eff_spread > 0.05 { 4usize } else { 3usize };
+                let r_off = (ox * ox + oy * oy).sqrt();
+                let (rx, ry) = if r_off > 1e-6 {
+                    (ox / r_off, oy / r_off)
+                } else {
+                    (0.0, 0.0)
+                };
+                let eval_offset_pt = |u: f64| -> [f64; 3] {
+                    let s = s_boundary + (s_tip - s_boundary) * u;
+                    let splay = eff_spread * (3.0 * u * u - 2.0 * u * u * u);
+                    let fx = ox + rx * splay;
+                    let fy = oy + ry * splay;
+                    let (pc, _, uc, vc) = eval_curve_frame(samples, cum_s, frames, s);
+                    vec_add(pc, vec_add(vec_scale(uc, fx), vec_scale(vc, fy)))
+                };
+
+                let p_tip_std = eval_offset_pt(1.0);
+                let p_prev_std = eval_offset_pt(0.75);
+                let (_, t_raw_tip, _, _) = eval_curve_frame(samples, cum_s, frames, s_tip);
+                let fallback_t_std = if is_start { vec_scale(t_raw_tip, -1.0) } else { t_raw_tip };
+                let t_out_std_raw = vec_norm(vec_sub(p_tip_std, p_prev_std)).unwrap_or(fallback_t_std);
+                let face_nrm_std = if is_start { term_opts.start_face_normal } else { term_opts.end_face_normal };
+                let forced_exit_std = if is_start { term_opts.start_exit_dir } else { term_opts.end_exit_dir };
+                let has_any_std_term = is_jeono_lug || active_cyl.is_some();
+
+                let mut raw_pts: Vec<[f64; 3]> = Vec::with_capacity(steps_out + 5);
+                if (s_mouth - s_boundary).abs() > 0.2 {
+                    let (pm, _, um, vm) = eval_curve_frame(samples, cum_s, frames, s_mouth);
+                    raw_pts.push(vec_add(pm, vec_add(vec_scale(um, ox), vec_scale(vm, oy))));
+                }
+                let mut use_ctrl_core = false;
+                if has_any_std_term {
+                    let t_term_std = resolve_terminal_axis(core_fin, t_out_std_raw, face_nrm_std, forced_exit_std);
+                    let exit_dir_std = vec_scale(t_term_std, -1.0);
+                    let trim_dist = if is_jeono_lug {
+                        terminal_end_lead_spec(
+                            core_fin,
+                            term_opts.area_sq,
+                            single_core_od_mm,
+                            term_opts.bolt_size,
+                            if end_has_face { "bolt_center" } else { term_opts.anchor },
+                            term_opts.length_mm,
+                        )
+                        .trim_mm
+                        .min(strip_len * 0.78)
+                    } else if let Some((_, _, _, true, tlen)) = active_cyl {
+                        (tlen - 0.4).max(0.5).min(strip_len * 0.75)
+                    } else {
+                        0.4
+                    };
+                    let p_wire_end = vec_add(p_tip_std, vec_scale(exit_dir_std, trim_dist));
+                    let p_bnd_c = eval_offset_pt(0.0);
+                    raw_pts.push(p_bnd_c);
+                    let avail_c = dist3(p_bnd_c, p_wire_end);
+                    let lead_c = (avail_c * 0.46).clamp(2.5, 16.0);
+                    if avail_c > lead_c + 2.0 {
+                        raw_pts.push(eval_offset_pt((u_insul_end * 0.35).clamp(0.12, 0.45)));
+                    }
+                    if avail_c > 3.5 {
+                        let q_lead = vec_add(p_wire_end, vec_scale(exit_dir_std, lead_c));
+                        let q_23 = vec_add(p_wire_end, vec_scale(exit_dir_std, 2.0 * lead_c / 3.0));
+                        let q_13 = vec_add(p_wire_end, vec_scale(exit_dir_std, lead_c / 3.0));
+                        if dist3(*raw_pts.last().unwrap(), q_lead) > 0.8 {
+                            raw_pts.push(q_lead);
+                        }
+                        raw_pts.push(q_23);
+                        raw_pts.push(q_13);
+                    }
+                    raw_pts.push(p_wire_end);
+                    use_ctrl_core = true;
+                } else {
+                    for k in 0..=steps_out {
+                        let u = u_insul_end * (k as f64) / (steps_out as f64);
+                        raw_pts.push(eval_offset_pt(u));
+                    }
+                }
+                let clean_pts = if use_ctrl_core {
+                    dedup_preserve_endpoints(&raw_pts, min_pt_gap.min(0.6))
+                } else {
+                    sanitize_core_curve_pts(
+                        &dedup_preserve_endpoints(&raw_pts, min_pt_gap),
+                        single_core_od_mm,
+                    )
+                };
+                if clean_pts.len() < 2 {
+                    continue;
+                }
+                let idx_new = planned.len();
+                if use_ctrl_core && clean_pts.len() >= 3 && !is_nearly_collinear(&clean_pts, 0.08) {
+                    control_spline_indices.insert(idx_new);
+                }
+                planned.push(PlannedCoreWire {
+                    is_start,
+                    is_terminal: false,
+                    is_marker: false,
+                    core_idx: ci,
+                    body_name: format!("Harness_R{run_id}_{end_tag}_C{}_{color_tag}", ci + 1),
+                    od_mm: single_core_od_mm,
+                    color_hex: None,
+                    pts: clean_pts,
+                });
+
+                if is_jeono_lug {
+                    plan_jeono_terminal_at_tip(
+                        core_fin,
+                        is_start,
+                        end_tag,
+                        ci,
+                        run_id,
+                        p_tip_std,
+                        t_out_std_raw,
+                        single_core_od_mm,
+                        term_opts,
+                        &mut planned,
+                        &mut planned_lugs,
+                    );
+                } else if let Some((ttag, tod, hex, _trim_insul, tlen)) = active_cyl {
+                    let t_term_std = resolve_terminal_axis(core_fin, t_out_std_raw, face_nrm_std, forced_exit_std);
+                    let p_back = vec_sub(p_tip_std, vec_scale(t_term_std, tlen));
+                    if dist3(p_back, p_tip_std) >= 0.8 {
+                        planned.push(PlannedCoreWire {
+                            is_start,
+                            is_terminal: true,
+                            is_marker: false,
+                            core_idx: ci,
+                            body_name: format!("Harness_R{run_id}_{end_tag}_C{}_{ttag}", ci + 1),
+                            od_mm: tod,
+                            color_hex: Some(hex),
+                            pts: vec![p_back, p_tip_std],
+                        });
+                    }
+                }
+            }
+        };
+
+        if s_start > 0.2 {
+            plan_end(true, "S", term_opts.start_finish, s_start + overlap, s_start, 0.0, s_start);
+        }
+        if s_end > 0.2 {
+            let b_end = (total_len - s_end).max(0.0);
+            plan_end(
+                false,
+                "E",
+                term_opts.effective_end(),
+                (b_end - overlap).max(0.0),
+                b_end,
+                total_len,
+                s_end,
+            );
+        }
+
+        // 양단 식별 마커 슬리브 (탈피 직전 외피 위 10mm 황색 라벨 튜브)
+        if add_marker_sleeves && jacket_len >= 16.0 {
+            let m_len = 10.0_f64.min(jacket_len * 0.22);
+            let m_od = jacket_od_mm + 0.55;
+            let b_end = (total_len - s_end).max(0.0);
+            for (is_s, mtag, sa, sb) in [
+                (true, "S", s_start + 2.0, s_start + 2.0 + m_len),
+                (false, "E", b_end - 2.0 - m_len, b_end - 2.0),
+            ] {
+                if sb > sa + 1.5 && sa >= s_start && sb <= b_end {
+                    let mpts = sample_subcurve_points(samples, cum_s, frames, sa, sb);
+                    if mpts.len() >= 2 {
+                        planned.push(PlannedCoreWire {
+                            is_start: is_s,
+                            is_terminal: false,
+                            is_marker: true,
+                            core_idx: 0,
+                            body_name: format!("Harness_R{run_id}_{mtag}_Marker"),
+                            od_mm: m_od,
+                            color_hex: None,
+                            pts: mpts,
+                        });
+                    }
+                }
+            }
+        }
+    } else if total_len > 1.0 {
+        let steps = ((total_len / 18.0).ceil() as usize).clamp(4, 16);
+        let s_fin = term_opts.start_finish;
+        let e_fin = term_opts.effective_end();
+        let trim_for = |fin: &str| -> f64 {
+            if matches!(fin, "ring_terminal" | "fork_terminal" | "pin_terminal") {
+                terminal_cable_trim_mm(
+                    fin,
+                    term_opts.area_sq,
+                    single_core_od_mm,
+                    term_opts.bolt_size,
+                    term_opts.anchor,
+                )
+                .min(total_len * 0.28)
+            } else if let Some((_, _, _, true)) = terminal_finish_spec(fin, single_core_od_mm) {
+                term_opts.length_mm.clamp(2.0, 50.0).min(total_len * 0.22)
+            } else {
+                0.0
+            }
+        };
+        let s_lo = trim_for(s_fin);
+        let s_hi = (total_len - trim_for(e_fin)).max(s_lo + 1.0);
+        for (ci, &[ox, oy]) in offsets.iter().enumerate() {
+            let mut raw_pts = Vec::with_capacity(steps + 1);
+            for k in 0..=steps {
+                let s = s_lo + (s_hi - s_lo) * (k as f64) / (steps as f64);
+                let (pc, _, uc, vc) = eval_curve_frame(samples, cum_s, frames, s);
+                raw_pts.push(vec_add(pc, vec_add(vec_scale(uc, ox), vec_scale(vc, oy))));
+            }
+            let clean_pts = sanitize_core_curve_pts(
+                &dedup_preserve_endpoints(&raw_pts, min_pt_gap),
+                single_core_od_mm,
+            );
+            if clean_pts.len() < 2 {
+                continue;
+            }
+            let (color_tag, _) = CORE_PALETTE[ci % CORE_PALETTE.len()];
+            planned.push(PlannedCoreWire {
+                is_start: true,
+                is_terminal: false,
+                is_marker: false,
+                core_idx: ci,
+                body_name: format!("Harness_R{run_id}_Core{}_{color_tag}", ci + 1),
+                od_mm: single_core_od_mm,
+                color_hex: None,
+                pts: clean_pts,
+            });
+
+            for (is_s, etag, fin, s_pos) in [(true, "S", s_fin, 0.0), (false, "E", e_fin, total_len)] {
+                if fin.is_empty() || fin == "none" {
+                    continue;
+                }
+                let (pc, t_raw, uc, vc) = eval_curve_frame(samples, cum_s, frames, s_pos);
+                let p_tip = vec_add(pc, vec_add(vec_scale(uc, ox), vec_scale(vc, oy)));
+                let t_out = if is_s { vec_scale(t_raw, -1.0) } else { t_raw };
+                if matches!(fin, "ring_terminal" | "fork_terminal" | "pin_terminal") {
+                    plan_jeono_terminal_at_tip(
+                        fin,
+                        is_s,
+                        etag,
+                        ci,
+                        run_id,
+                        p_tip,
+                        t_out,
+                        single_core_od_mm,
+                        term_opts,
+                        &mut planned,
+                        &mut planned_lugs,
+                    );
+                } else if let Some((ttag, tod, hex, _)) = terminal_finish_spec(fin, single_core_od_mm) {
+                    let tlen = term_opts.length_mm.clamp(2.0, 50.0).min(total_len * 0.22);
+                    let a = if is_s { (tlen + 0.4).min(total_len * 0.4) } else { (total_len - tlen - 0.4).max(total_len * 0.6) };
+                    let (pa, _, ua, va) = eval_curve_frame(samples, cum_s, frames, a);
+                    let p_back = vec_add(pa, vec_add(vec_scale(ua, ox), vec_scale(va, oy)));
+                    let pts_t = dedup_preserve_endpoints(&[p_back, p_tip], 0.2);
+                    if pts_t.len() >= 2 {
+                        planned.push(PlannedCoreWire {
+                            is_start: is_s,
+                            is_terminal: true,
+                            is_marker: false,
+                            core_idx: ci,
+                            body_name: format!("Harness_R{run_id}_{etag}_C{}_{ttag}", ci + 1),
+                            od_mm: tod,
+                            color_hex: Some(hex),
+                            pts: pts_t,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut start_core_bodies: Vec<String> = Vec::new();
+    let mut end_core_bodies: Vec<String> = Vec::new();
+    let mut terminal_bodies: Vec<String> = Vec::new();
+    let mut marker_sleeve_bodies: Vec<String> = Vec::new();
+    let mut cores_sketch: Option<Value> = None;
+    let mut extra_sketches: Vec<Value> = Vec::new();
+    let mut created_features: Vec<u64> = Vec::new();
+    let mut color_buckets: Vec<Vec<String>> = vec![Vec::new(); visual_cores];
+    let mut term_color_buckets: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+
+    if !planned.is_empty() {
+        let sk_name = format!("Harness3D_R{run_id}_CoresSk");
+        let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_name }))?;
+        let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
+
+        let draw_res = (|| -> Result<Vec<(usize, Vec<String>)>, PluginError> {
+            let mut curve_map: Vec<(usize, Vec<String>)> = Vec::with_capacity(planned.len());
+            for (idx, item) in planned.iter().enumerate() {
+                let curves = if item.pts.len() == 2 || is_nearly_collinear(&item.pts, 0.08) {
+                    let p0 = item.pts[0];
+                    let p1 = *item.pts.last().unwrap();
+                    let res = run_cmd(
+                        "sketch.line3d",
+                        json!({ "points": [[p0[0], p0[1], p0[2]], [p1[0], p1[1], p1[2]]] }),
+                    )?;
+                    extract_created_curves_3d(&res)
+                } else if control_spline_indices.contains(&idx) && item.pts.len() >= 3 {
+                    let pts_json: Vec<Value> =
+                        item.pts.iter().map(|p| json!([p[0], p[1], p[2]])).collect();
+                    let res = run_cmd("sketch.spline3d.control_point", json!({ "points": pts_json }))?;
+                    extract_created_curves_3d(&res)
+                } else {
+                    let pts_json: Vec<Value> =
+                        item.pts.iter().map(|p| json!([p[0], p[1], p[2]])).collect();
+                    let res = run_cmd("sketch.spline3d", json!({ "points": pts_json }))?;
+                    extract_created_curves_3d(&res)
+                };
+                if !curves.is_empty() {
+                    curve_map.push((idx, curves));
+                }
+            }
+            Ok(curve_map)
+        })();
+        let fin_res = run_cmd("sketch.finish", json!({}));
+        let curve_map = draw_res?;
+        let fin_val = fin_res?;
+        if sk_ref.is_string() {
+            if let Some(fin_id) = extract_scalar_sketch_ref(&fin_val).filter(|v| v.is_number()) {
+                sk_ref = fin_id;
+            }
+        }
+        if let Some(sk_id) = sk_ref.as_u64() {
+            created_features.push(sk_id);
+        }
+        cores_sketch = Some(sk_ref.clone());
+
+        for (idx, curves) in curve_map {
+            let item = &planned[idx];
+            let diam_expr = mm_expr(item.od_mm);
+            let pipe_res = run_cmd(
+                "solid.pipe",
+                json!({
+                    "path_sketch": sk_ref,
+                    "path": curves,
+                    "diameter": diam_expr,
+                    "operation": "new",
+                    "name": format!("{} Pipe", item.body_name),
+                    "body_name": item.body_name
+                }),
+            )?;
+            if let Some(fid) = pipe_res.get("feature").and_then(|v| v.as_u64()) {
+                created_features.push(fid);
+            }
+            let actual = pipe_res
+                .get("created_bodies")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .unwrap_or(&item.body_name)
+                .to_string();
+            if item.is_marker {
+                marker_sleeve_bodies.push(actual);
+            } else if item.is_terminal {
+                terminal_bodies.push(actual.clone());
+                if let Some(hex) = item.color_hex {
+                    term_color_buckets.entry(hex).or_default().push(actual);
+                }
+            } else {
+                if item.core_idx < color_buckets.len() {
+                    color_buckets[item.core_idx].push(actual.clone());
+                }
+                if item.is_start {
+                    start_core_bodies.push(actual);
+                } else {
+                    end_core_bodies.push(actual);
+                }
+            }
+        }
+    }
+
+    if !planned_lugs.is_empty() {
+        execute_planned_lugs(
+            &planned_lugs,
+            &mut terminal_bodies,
+            &mut extra_sketches,
+            &mut created_features,
+            &mut term_color_buckets,
+        )?;
+    }
+
+    if assign_colors {
+        if let Some(jb) = jacket_body {
+            let _ = run_cmd(
+                "appearance.assign",
+                json!({ "bodies": [jb], "color": JACKET_COLOR_HEX }),
+            );
+        }
+        for (ci, bucket) in color_buckets.iter().enumerate() {
+            if !bucket.is_empty() {
+                let (_, hex) = CORE_PALETTE[ci % CORE_PALETTE.len()];
+                let _ = run_cmd("appearance.assign", json!({ "bodies": bucket, "color": hex }));
+            }
+        }
+        for (hex, bodies) in term_color_buckets {
+            if !bodies.is_empty() {
+                let _ = run_cmd("appearance.assign", json!({ "bodies": bodies, "color": hex }));
+            }
+        }
+        if !marker_sleeve_bodies.is_empty() {
+            let _ = run_cmd(
+                "appearance.assign",
+                json!({ "bodies": marker_sleeve_bodies, "color": MARKER_SLEEVE_COLOR_HEX }),
+            );
+        }
+    }
+
+    Ok(StrippedCoresOutput {
+        start_core_bodies,
+        end_core_bodies,
+        terminal_bodies,
+        marker_sleeve_bodies,
+        cores_sketch,
+        extra_sketches,
+        created_features,
+    })
+}

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Protective Sleeve and Grommet</title>
+  <path d="M6 32 L18 32" fill="none" stroke="currentColor" stroke-width="4.4"/>
+  <path d="M46 32 L58 32" fill="none" stroke="currentColor" stroke-width="4.4"/>
+  <path d="M21 20 L43 20 Q46 20 46 23 L46 41 Q46 44 43 44 L21 44 Q18 44 18 41 L18 23 Q18 20 21 20 Z" fill="none" stroke="#236ead" stroke-width="4.4"/>
+  <path d="M27 20 L27 44" fill="none" stroke="#236ead" stroke-width="3.2"/>
+  <path d="M37 20 L37 44" fill="none" stroke="#236ead" stroke-width="3.2"/>
+</svg>

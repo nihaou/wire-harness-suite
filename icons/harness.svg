@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Wire Harness</title>
+  <path d="M10 43 C20 43 20 15 36 15 L52 15 L52 21 L36 21 C26 21 26 49 10 49 Z" fill="currentColor"/>
+  <path d="M27 31 C33 34 39 41 52 41 L52 46 C37 46 31 39 24 35 Z" fill="currentColor"/>
+  <circle cx="10" cy="46" r="6" fill="currentColor"/>
+  <circle cx="54" cy="18" r="6" fill="currentColor"/>
+  <circle cx="54" cy="43.5" r="5" fill="currentColor"/>
+</svg>
