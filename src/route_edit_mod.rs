@@ -71,9 +71,15 @@ struct RouteEditParams {
     fixed_length_mm: f64,
     #[serde(default = "default_nz")]
     sag_dir_mode: String,
-    /// 다중 배선 묶음 합치기 시 클램프 간격(mm, 0=미배치)
+    /// 다중 배선 묶음 합치기·공통 구간 드레싱 시 클램프/타이 간격(mm, 0=미배치)
     #[serde(default = "default_merge_pitch")]
     merge_clamp_pitch_mm: f64,
+    /// 공통 구간 드레싱(`dress_shared_run`) 종류: ties / tape / jacket / braid / spiral_wrap
+    #[serde(default = "default_dress_style")]
+    dress_style: String,
+    /// 공통 구간 드레싱 색상(`x-solidcraft-swatch` 키: auto / black / gray / ...)
+    #[serde(default = "default_auto_str")]
+    dress_color: String,
 }
 
 fn default_action() -> String { "add_and_move".to_string() }
@@ -84,6 +90,8 @@ fn default_wall_clearance() -> f64 { 5.0 }
 fn default_true() -> bool { true }
 fn default_nz() -> String { "nz".to_string() }
 fn default_merge_pitch() -> f64 { 80.0 }
+fn default_dress_style() -> String { "ties".to_string() }
+fn default_auto_str() -> String { "auto".to_string() }
 
 fn sag_vec_from_mode(mode: &str) -> [f64; 3] {
     match mode {
@@ -442,6 +450,691 @@ fn handle_merge_bundles(
         "clamps": clamps,
         "body": main_body,
         "all_bodies": all_bodies
+    })
+    .to_string())
+}
+
+fn vec_cross_re(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn vec_norm_re(v: [f64; 3]) -> Option<[f64; 3]> {
+    let l = vec_len(v);
+    if l > 1e-9 {
+        Some([v[0] / l, v[1] / l, v[2] / l])
+    } else {
+        None
+    }
+}
+
+/// 3D 곡선 번들 주위를 감싸는 실제 나선형 스파이럴 랩(`spiral_wrap`) 솔리드 바디 생성 헬퍼.
+/// Bishop 프레임으로 곡선을 따라 일정 피치의 3D 나선 제어점 스플라인을 만든 뒤 `solid.pipe`로 스윕합니다.
+pub(crate) fn build_helical_spiral_wrap_body(
+    center_pts: &[[f64; 3]],
+    bundle_od: f64,
+    pitch_mm: f64,
+    color_hex: &str,
+    body_name: &str,
+    sk_name: &str,
+) -> Result<(String, Vec<u64>, Vec<Value>), PluginError> {
+    let (samples, cum_s) = sample_centerline_for_kind(center_pts, "auto_spline_3d");
+    let total_len = cum_s.last().copied().unwrap_or(0.0);
+    if samples.len() < 2 || total_len < 6.0 {
+        return Err(invalid_input("spiral_wrap", "스파이럴 랩을 감을 구간 길이가 너무 짧습니다."));
+    }
+    let frames = crate::strip_engine::compute_bishop_frames(&samples);
+    let pitch = pitch_mm.clamp((bundle_od * 0.9).max(7.0), 28.0);
+    let turns = (total_len / pitch).clamp(1.2, 12.0);
+    let n_pts = ((turns * 6.0).ceil() as usize).clamp(12, 84);
+    let r_helix = bundle_od * 0.5 + (bundle_od * 0.12).clamp(0.8, 2.0);
+    let band_od = (bundle_od * 0.16).clamp(1.2, 2.6);
+
+    let mut helix_pts: Vec<[f64; 3]> = Vec::with_capacity(n_pts + 1);
+    for i in 0..=n_pts {
+        let frac = (i as f64) / (n_pts as f64);
+        let s_tgt = total_len * frac;
+        let mut idx = 0usize;
+        while idx + 1 < cum_s.len() && cum_s[idx + 1] < s_tgt {
+            idx += 1;
+        }
+        let next_i = (idx + 1).min(samples.len() - 1);
+        let seg = (cum_s[next_i] - cum_s[idx]).max(1e-6);
+        let lt = ((s_tgt - cum_s[idx]) / seg).clamp(0.0, 1.0);
+        let c = [
+            samples[idx][0] + (samples[next_i][0] - samples[idx][0]) * lt,
+            samples[idx][1] + (samples[next_i][1] - samples[idx][1]) * lt,
+            samples[idx][2] + (samples[next_i][2] - samples[idx][2]) * lt,
+        ];
+        let (_t, n_vec, b_vec) = frames[idx.min(frames.len() - 1)];
+        let theta = 2.0 * std::f64::consts::PI * turns * frac;
+        let off = vec_add(
+            vec_scale(n_vec, r_helix * theta.cos()),
+            vec_scale(b_vec, r_helix * theta.sin()),
+        );
+        helix_pts.push(vec_add(c, off));
+    }
+
+    let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_name }))?;
+    let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
+    let pts_json: Vec<Value> = helix_pts.iter().map(|pt| json!([pt[0], pt[1], pt[2]])).collect();
+    let sp_draw = run_cmd("sketch.spline3d.control_point", json!({ "points": pts_json }));
+    let fin_res = run_cmd("sketch.finish", json!({}));
+    let sp_res = sp_draw?;
+    let curves = extract_created_curves_3d(&sp_res);
+    let fin_val = fin_res?;
+    if sk_ref.is_string() {
+        if let Some(id) = extract_scalar_sketch_ref(&fin_val).filter(|v| v.is_number()) {
+            sk_ref = id;
+        }
+    }
+    let pr = run_cmd(
+        "solid.pipe",
+        json!({
+            "path_sketch": sk_ref,
+            "path": curves,
+            "diameter": crate::harness_mod::mm_expr(band_od),
+            "operation": "new",
+            "name": format!("{body_name} Spiral"),
+            "body_name": body_name
+        }),
+    )?;
+    let actual_body = pr
+        .get("created_bodies")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .unwrap_or(body_name)
+        .to_string();
+    let _ = run_cmd("appearance.assign", json!({ "bodies": [&actual_body], "color": color_hex }));
+    let mut feats = Vec::new();
+    if let Some(sid) = sk_ref.as_u64() {
+        push_unique_u64(&mut feats, sid);
+    }
+    if let Some(fid) = pr.get("feature").and_then(|v| v.as_u64()) {
+        push_unique_u64(&mut feats, fid);
+    }
+    Ok((actual_body, feats, vec![sk_ref]))
+}
+
+/// 다중 배선 나란히 병렬 정렬(`bunch_wires`):
+/// 선택한 2개 이상의 배선을 공통 중앙 구간(18%~82%)에서 단자 순서를 유지한 채 교차 없이
+/// 외경 간격(`od + 0.6mm`)으로 나란히 평행하게 재정렬합니다.
+fn handle_bunch_wires(
+    p: &RouteEditParams,
+    map: &mut serde_json::Map<String, Value>,
+    in_preview: bool,
+) -> Result<String, PluginError> {
+    let targets = resolve_multiple_harnesses(&p.target_harness, &p.harness_id, map);
+    if targets.len() < 2 {
+        return Err(invalid_input(
+            "target_harness",
+            "나란히 정렬(Bunch)할 배선을 뷰포트에서 2개 이상 선택(또는 쉼표로 ID 입력)해 주세요.",
+        ));
+    }
+
+    struct WireItem {
+        hid: String,
+        rec: Value,
+        orig_pts: Vec<[f64; 3]>,
+        samples12: Vec<[f64; 3]>,
+        reversed: bool,
+        od: f64,
+        lat_score: f64,
+    }
+
+    let mut items: Vec<WireItem> = Vec::new();
+    let mut ref_dir: Option<[f64; 3]> = None;
+
+    for (hid, rec) in &targets {
+        let wps = extract_record_waypoints(rec);
+        if wps.len() < 2 {
+            continue;
+        }
+        let kind = rec
+            .get("route_kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("auto_spline_3d");
+        let (samples, cum_s) = sample_centerline_for_kind(&wps, kind);
+        let total = cum_s.last().copied().unwrap_or(0.0);
+        if total < 2.0 {
+            continue;
+        }
+        let mut pts12: Vec<[f64; 3]> = Vec::with_capacity(13);
+        for k in 0..=12 {
+            let s_tgt = total * (k as f64) / 12.0;
+            let mut chosen = *samples.last().unwrap();
+            for i in 0..cum_s.len().saturating_sub(1) {
+                if cum_s[i + 1] >= s_tgt {
+                    let denom = (cum_s[i + 1] - cum_s[i]).max(1e-6);
+                    let frac = ((s_tgt - cum_s[i]) / denom).clamp(0.0, 1.0);
+                    chosen = [
+                        samples[i][0] + (samples[i + 1][0] - samples[i][0]) * frac,
+                        samples[i][1] + (samples[i + 1][1] - samples[i][1]) * frac,
+                        samples[i][2] + (samples[i + 1][2] - samples[i][2]) * frac,
+                    ];
+                    break;
+                }
+            }
+            pts12.push(chosen);
+        }
+        let dir = vec_sub(*pts12.last().unwrap(), pts12[0]);
+        let mut reversed = false;
+        if let Some(rd) = ref_dir {
+            if vec_dot(dir, rd) < 0.0 {
+                pts12.reverse();
+                reversed = true;
+            }
+        } else {
+            ref_dir = Some(dir);
+        }
+        let od = rec
+            .get("bundle_od_mm")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(3.5)
+            .clamp(1.0, 60.0);
+        items.push(WireItem {
+            hid: hid.clone(),
+            rec: rec.clone(),
+            orig_pts: wps,
+            samples12: pts12,
+            reversed,
+            od,
+            lat_score: 0.0,
+        });
+    }
+
+    if items.len() < 2 {
+        return Err(invalid_input("target_harness", "정렬할 유효한 배선이 2개 미만입니다."));
+    }
+
+    // 공통 중앙 트렁크 척추(spine: 인덱스 2,4,6,8,10) 계산
+    let n_f = items.len() as f64;
+    let spine_idxs = [2usize, 4, 6, 8, 10];
+    let mut spine: Vec<[f64; 3]> = Vec::with_capacity(spine_idxs.len());
+    for &k in &spine_idxs {
+        let mut acc = [0.0_f64; 3];
+        for it in &items {
+            acc[0] += it.samples12[k][0];
+            acc[1] += it.samples12[k][1];
+            acc[2] += it.samples12[k][2];
+        }
+        spine.push([acc[0] / n_f, acc[1] / n_f, acc[2] / n_f]);
+    }
+    let spine_mid = spine[spine.len() / 2];
+    let t_fwd = vec_norm_re(vec_sub(*spine.last().unwrap(), spine[0])).unwrap_or([1.0, 0.0, 0.0]);
+    let u_lat = vec_norm_re(vec_cross_re([0.0, 0.0, 1.0], t_fwd))
+        .or_else(|| vec_norm_re(vec_cross_re([0.0, 1.0, 0.0], t_fwd)))
+        .unwrap_or([0.0, 1.0, 0.0]);
+
+    // 양단 단자 위치의 횡방향 투영으로 정렬 -> 전선 교차(crossover) 0!
+    for it in &mut items {
+        let p_a = it.samples12[0];
+        let p_b = *it.samples12.last().unwrap();
+        it.lat_score = 0.5
+            * (vec_dot(vec_sub(p_a, spine_mid), u_lat) + vec_dot(vec_sub(p_b, spine_mid), u_lat));
+    }
+    items.sort_by(|a, b| {
+        a.lat_score
+            .partial_cmp(&b.lat_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // 누적 외경 간격(+0.6mm 여유)으로 중심 대칭 병렬 레인 오프셋 계산
+    let gap = 0.6_f64;
+    let mut raw_offsets: Vec<f64> = Vec::with_capacity(items.len());
+    let mut cursor = 0.0_f64;
+    for (i, it) in items.iter().enumerate() {
+        if i == 0 {
+            raw_offsets.push(0.0);
+        } else {
+            cursor += 0.5 * (items[i - 1].od + it.od) + gap;
+            raw_offsets.push(cursor);
+        }
+    }
+    let mean_off = raw_offsets.iter().sum::<f64>() / (raw_offsets.len() as f64);
+    let lane_offsets: Vec<f64> = raw_offsets.into_iter().map(|o| o - mean_off).collect();
+
+    let mut planned: Vec<(String, Value, Vec<[f64; 3]>, f64)> = Vec::with_capacity(items.len());
+    for (it, &lane_off) in items.iter().zip(lane_offsets.iter()) {
+        let mut new_pts: Vec<[f64; 3]> = Vec::with_capacity(spine.len() + 2);
+        new_pts.push(it.samples12[0]);
+        for &sp in &spine {
+            new_pts.push(vec_add(sp, vec_scale(u_lat, lane_off)));
+        }
+        new_pts.push(*it.samples12.last().unwrap());
+        if it.reversed {
+            new_pts.reverse();
+        }
+        // 원래 시작/끝점(단자/커넥터 앵커) 정확히 보존
+        if it.orig_pts.len() >= 2 && new_pts.len() >= 2 {
+            new_pts[0] = it.orig_pts[0];
+            *new_pts.last_mut().unwrap() = *it.orig_pts.last().unwrap();
+        }
+        new_pts = dedup_preserve_endpoints(&new_pts, 1.0);
+        planned.push((it.hid.clone(), it.rec.clone(), new_pts, lane_off));
+    }
+
+    if in_preview {
+        for (i, (_hid, rec, pts, _off)) in planned.iter().enumerate() {
+            let od = rec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(3.5);
+            if i == 0 {
+                let _ = emit_route_edit_live_preview(pts, "control_spline_3d", None, None, od);
+            } else {
+                let sk_res = run_cmd("sketch.create3d", json!({ "name": format!("Harness3D_BunchPrev_{i}") }));
+                if sk_res.is_ok() {
+                    let pj: Vec<Value> = pts.iter().map(|q| json!([q[0], q[1], q[2]])).collect();
+                    let _ = run_cmd("sketch.spline3d.control_point", json!({ "points": pj }));
+                    let _ = run_cmd("sketch.finish", json!({}));
+                }
+            }
+        }
+        let ids: Vec<String> = planned.iter().map(|(h, _, _, _)| h.clone()).collect();
+        return Ok(json!({
+            "status": "ok",
+            "mode": "bunch_wires_preview",
+            "preview": true,
+            "bunched_ids": ids,
+            "lane_offsets_mm": lane_offsets
+        })
+        .to_string());
+    }
+
+    let doc_snap = run_cmd("document.inspect", json!({ "timeline": "summary", "bodies": "names" })).ok();
+    let mut next_run_id = next_safe_run_id(map);
+    let mut bunched_ids: Vec<String> = Vec::new();
+    let mut all_bodies: Vec<String> = Vec::new();
+
+    for (hid, old_rec, new_pts, _off) in planned {
+        let rid = next_run_id;
+        next_run_id += 1;
+        let res = rebuild_single_harness_route(
+            &hid,
+            &old_rec,
+            &new_pts,
+            "control_spline_3d",
+            map,
+            rid,
+            doc_snap.as_ref(),
+            in_preview,
+        )?;
+        map.insert(hid.clone(), res.new_rec.clone());
+        sync_parent_branch_summary(&hid, &res.new_rec, map, in_preview);
+        bunched_ids.push(hid);
+        all_bodies.extend(res.all_bodies);
+    }
+
+    log_msg(
+        Level::Info,
+        &format!(
+            "[Harness-Bunch] 다중 배선 병렬 정렬 완료({}가닥: {}) | 단자 교차 없음 · 간격 +{gap:.1}mm",
+            bunched_ids.len(),
+            bunched_ids.join(", ")
+        ),
+    );
+    Ok(json!({
+        "status": "ok",
+        "mode": "bunch_wires",
+        "harness_id": bunched_ids.first().cloned().unwrap_or_default(),
+        "bunched_ids": bunched_ids,
+        "lane_offsets_mm": lane_offsets,
+        "all_bodies": all_bodies
+    })
+    .to_string())
+}
+
+/// 다중 배선 공통 주행 구간 자동 감지 & 드레싱(`dress_shared_run`):
+/// 선택한 2개 이상의 배선 중 일정 거리 이내로 함께 주행하는 겹침 구간만 자동 검출해
+/// 케이블타이 / 테이핑 / 외피(자켓) / 편조 / 3D 나선형 스파이럴 랩으로 자동 결속합니다.
+fn handle_dress_shared_run(
+    p: &RouteEditParams,
+    map: &mut serde_json::Map<String, Value>,
+    in_preview: bool,
+) -> Result<String, PluginError> {
+    let targets = resolve_multiple_harnesses(&p.target_harness, &p.harness_id, map);
+    if targets.len() < 2 {
+        return Err(invalid_input(
+            "target_harness",
+            "공통 구간을 자동 결속(Dress)할 배선을 뷰포트에서 2개 이상 선택해 주세요.",
+        ));
+    }
+
+    struct SampledWire {
+        hid: String,
+        od: f64,
+        pts: Vec<[f64; 3]>,
+        total_len: f64,
+    }
+
+    let mut wires: Vec<SampledWire> = Vec::new();
+    for (hid, rec) in &targets {
+        let wps = extract_record_waypoints(rec);
+        if wps.len() < 2 {
+            continue;
+        }
+        let kind = rec
+            .get("route_kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("auto_spline_3d");
+        let (pts, cum) = sample_centerline_for_kind(&wps, kind);
+        let total_len = cum.last().copied().unwrap_or(0.0);
+        if pts.len() < 2 || total_len < 5.0 {
+            continue;
+        }
+        let od = rec
+            .get("bundle_od_mm")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(3.5)
+            .clamp(1.0, 60.0);
+        wires.push(SampledWire {
+            hid: hid.clone(),
+            od,
+            pts,
+            total_len,
+        });
+    }
+    if wires.len() < 2 {
+        return Err(invalid_input("target_harness", "공통 구간을 분석할 유효한 배선이 2개 미만입니다."));
+    }
+
+    // 가장 긴 배선을 기준 척추로 삼아 48등분 샘플링 후 각 지점의 근접 배선 탐색
+    let ref_idx = wires
+        .iter()
+        .enumerate()
+        .max_by(|a, b| {
+            a.1.total_len
+                .partial_cmp(&b.1.total_len)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let ref_wire = &wires[ref_idx];
+    let n_probe = 40usize.min(ref_wire.pts.len().max(12));
+
+    let mut probe_centers: Vec<Option<([f64; 3], f64, usize)>> = Vec::with_capacity(n_probe);
+    for j in 0..n_probe {
+        let src_i = (j * (ref_wire.pts.len() - 1)) / (n_probe - 1).max(1);
+        let rp = ref_wire.pts[src_i];
+        let mut acc = rp;
+        let mut sum_d2 = ref_wire.od * ref_wire.od;
+        let mut members = 1usize;
+
+        for (wi, other) in wires.iter().enumerate() {
+            if wi == ref_idx {
+                continue;
+            }
+            let thresh = (ref_wire.od + other.od + 16.0).max(20.0);
+            let mut best_d = f64::INFINITY;
+            let mut best_pt = rp;
+            for &op in &other.pts {
+                let d = dist3(rp, op);
+                if d < best_d {
+                    best_d = d;
+                    best_pt = op;
+                }
+            }
+            if best_d <= thresh {
+                acc = vec_add(acc, best_pt);
+                sum_d2 += other.od * other.od;
+                members += 1;
+            }
+        }
+        if members >= 2 {
+            let m_f = members as f64;
+            probe_centers.push(Some(([acc[0] / m_f, acc[1] / m_f, acc[2] / m_f], sum_d2, members)));
+        } else {
+            probe_centers.push(None);
+        }
+    }
+
+    // 연속된 공통 주행 구간(최소 길이 12mm 이상) 추출
+    let mut intervals: Vec<(Vec<[f64; 3]>, f64)> = Vec::new();
+    let mut cur_pts: Vec<[f64; 3]> = Vec::new();
+    let mut max_sum_d2 = 0.0_f64;
+    for slot in probe_centers.into_iter().chain(std::iter::once(None)) {
+        if let Some((pt, sd2, _cnt)) = slot {
+            cur_pts.push(pt);
+            if sd2 > max_sum_d2 {
+                max_sum_d2 = sd2;
+            }
+        } else if cur_pts.len() >= 2 {
+            let clean = dedup_preserve_endpoints(&cur_pts, 1.5);
+            let seg_len: f64 = clean.windows(2).map(|w| dist3(w[0], w[1])).sum();
+            if clean.len() >= 2 && seg_len >= 12.0 {
+                // 최대 10개 대표점으로 다운샘플링해 부드러운 스플라인 보장
+                let reduced: Vec<[f64; 3]> = if clean.len() > 10 {
+                    (0..10)
+                        .map(|k| clean[(k * (clean.len() - 1)) / 9])
+                        .collect()
+                } else {
+                    clean
+                };
+                let env_od = (max_sum_d2.sqrt() * 1.12 + 2.0).clamp(4.0, 90.0);
+                intervals.push((reduced, env_od));
+            }
+            cur_pts.clear();
+            max_sum_d2 = 0.0;
+        } else {
+            cur_pts.clear();
+            max_sum_d2 = 0.0;
+        }
+    }
+
+    if intervals.is_empty() {
+        return Err(invalid_input(
+            "target_harness",
+            "선택한 배선들 사이에 함께 주행하는 공통 근접 구간(거리 ≤ 외경합+16mm, 길이 ≥ 12mm)이 감지되지 않았습니다. 먼저 '나란히 병렬 정렬(Bunch)'을 실행한 뒤 시도해 보세요.",
+        ));
+    }
+
+    let style = p.dress_style.as_str();
+    let default_hex = match style {
+        "braid" => "#3c4043",
+        "ties" => "#d8dde2",
+        "tape" => "#202124",
+        "spiral_wrap" => "#1f2328",
+        _ => "#232830",
+    };
+    let color_hex = crate::specs::resolve_swatch_color_hex(&p.dress_color).unwrap_or(default_hex);
+    let member_ids: Vec<String> = wires.iter().map(|w| w.hid.clone()).collect();
+
+    if in_preview {
+        for (idx, (ipts, env_od)) in intervals.iter().enumerate() {
+            if idx == 0 {
+                let _ = emit_route_edit_live_preview(ipts, "auto_spline_3d", None, None, *env_od);
+            }
+        }
+        return Ok(json!({
+            "status": "ok",
+            "mode": "dress_shared_run_preview",
+            "preview": true,
+            "dress_style": style,
+            "members": member_ids,
+            "shared_intervals": intervals.len()
+        })
+        .to_string());
+    }
+
+    let run_id = next_safe_run_id(map);
+    let mut created_bodies: Vec<String> = Vec::new();
+    let mut created_feats: Vec<u64> = Vec::new();
+    let mut created_sks: Vec<Value> = Vec::new();
+    let pitch_mm = p.merge_clamp_pitch_mm.clamp(15.0, 300.0);
+
+    for (iv_i, (ipts, env_od)) in intervals.iter().enumerate() {
+        let iv_len: f64 = ipts.windows(2).map(|w| dist3(w[0], w[1])).sum();
+        if style == "spiral_wrap" {
+            let bname = format!("Harness_Dress_R{run_id}_Spiral{}", iv_i + 1);
+            let sname = format!("Harness3D_Dress_R{run_id}_Spiral{}", iv_i + 1);
+            let (sb, sf, ss) = build_helical_spiral_wrap_body(
+                ipts,
+                *env_od,
+                (env_od * 1.15).clamp(9.0, 22.0),
+                color_hex,
+                &bname,
+                &sname,
+            )?;
+            created_bodies.push(sb);
+            for f in sf { push_unique_u64(&mut created_feats, f); }
+            for s in ss { push_unique_val(&mut created_sks, &s); }
+            continue;
+        }
+
+        let sk_name = format!("Harness3D_Dress_R{run_id}_Iv{}", iv_i + 1);
+        let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_name }))?;
+        let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
+        let pts_json: Vec<Value> = ipts.iter().map(|q| json!([q[0], q[1], q[2]])).collect();
+        let draw_res = if ipts.len() == 2 {
+            run_cmd("sketch.line3d", json!({ "points": pts_json }))
+        } else {
+            run_cmd("sketch.spline3d", json!({ "points": pts_json }))
+        };
+        let fin_res = run_cmd("sketch.finish", json!({}));
+        let sp_res = draw_res?;
+        let curves = extract_created_curves_3d(&sp_res);
+        let fin_val = fin_res?;
+        if sk_ref.is_string() {
+            if let Some(id) = extract_scalar_sketch_ref(&fin_val).filter(|v| v.is_number()) {
+                sk_ref = id;
+            }
+        }
+        if let Some(sid) = sk_ref.as_u64() {
+            push_unique_u64(&mut created_feats, sid);
+        }
+        push_unique_val(&mut created_sks, &sk_ref);
+
+        if matches!(style, "ties" | "tape") {
+            let (w_mm, t_mm, lbl) = if style == "tape" {
+                (12.0, 1.0, "Tape")
+            } else {
+                (4.8, 1.6, "Tie")
+            };
+            let n_col = ((iv_len / pitch_mm).floor() as usize + 1).clamp(2, 8);
+            for ci in 0..n_col {
+                let frac = 0.06 + 0.88 * (ci as f64) / ((n_col - 1) as f64);
+                let scaled = frac * (curves.len() as f64);
+                let c_idx = (scaled.floor() as usize).min(curves.len().saturating_sub(1));
+                let lt = (scaled - (c_idx as f64)).clamp(0.05, 0.95);
+                if let Some(cname) = curves.get(c_idx) {
+                    if let Ok((cb, cf, cs)) = crate::harness_mod::attach_collar_tracked(
+                        json!({ "sketch": sk_ref, "curve": cname }),
+                        lt,
+                        *env_od,
+                        w_mm,
+                        t_mm,
+                        &format!("Harness_Dress_R{run_id}_{lbl}{}_{}", iv_i + 1, ci + 1),
+                    ) {
+                        let _ = run_cmd("appearance.assign", json!({ "bodies": [&cb], "color": color_hex }));
+                        created_bodies.push(cb);
+                        for f in cf { push_unique_u64(&mut created_feats, f); }
+                        for s in cs { push_unique_val(&mut created_sks, &s); }
+                    }
+                }
+            }
+        } else {
+            // jacket / braid
+            let tag = if style == "braid" { "Braid" } else { "Jacket" };
+            let req_b = format!("Harness_Dress_R{run_id}_{tag}{}", iv_i + 1);
+            let pr = run_cmd(
+                "solid.pipe",
+                json!({
+                    "path_sketch": sk_ref,
+                    "path": curves,
+                    "diameter": crate::harness_mod::mm_expr(*env_od),
+                    "operation": "new",
+                    "name": format!("{req_b} Pipe"),
+                    "body_name": req_b
+                }),
+            )?;
+            let actual = pr
+                .get("created_bodies")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .unwrap_or(&req_b)
+                .to_string();
+            let _ = run_cmd("appearance.assign", json!({ "bodies": [&actual], "color": color_hex }));
+            created_bodies.push(actual);
+            if let Some(fid) = pr.get("feature").and_then(|v| v.as_u64()) {
+                push_unique_u64(&mut created_feats, fid);
+            }
+        }
+    }
+
+    // 생성된 공통 드레싱 바디/피처를 대표 하네스 레코드의 sleeves에 등록해 일괄 삭제·관리 지원
+    let owner_hid = ref_wire.hid.clone();
+    if let Some(mut orec) = map.get(&owner_hid).cloned() {
+        let mut all_b: Vec<String> = orec
+            .get("all_bodies")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        for b in &created_bodies {
+            if !all_b.contains(b) {
+                all_b.push(b.clone());
+            }
+        }
+        let mut own_f: Vec<u64> = orec
+            .get("owned_features")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
+            .unwrap_or_default();
+        for &f in &created_feats {
+            push_unique_u64(&mut own_f, f);
+        }
+        let mut own_s: Vec<Value> = orec
+            .get("owned_sketches")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for s in &created_sks {
+            push_unique_val(&mut own_s, s);
+        }
+        let mut slvs: Vec<Value> = orec
+            .get("sleeves")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        slvs.push(json!({
+            "kind": format!("shared_{style}"),
+            "label": format!("공통구간 {style} ({}가닥)", member_ids.len()),
+            "color": p.dress_color,
+            "members": member_ids,
+            "body": created_bodies.first().cloned().unwrap_or_default(),
+            "bodies": created_bodies,
+            "features": created_feats,
+            "sketches": created_sks
+        }));
+        orec["all_bodies"] = json!(all_b);
+        orec["owned_features"] = json!(own_f);
+        orec["owned_sketches"] = json!(own_s);
+        orec["sleeves"] = json!(slvs);
+        save_harness_record_inner(&owner_hid, orec.clone(), in_preview);
+        map.insert(owner_hid.clone(), orec);
+    }
+
+    log_msg(
+        Level::Info,
+        &format!(
+            "[Harness-Dress] 공통 주행 구간 {}곳 자동 결속 완료({}) | 방식={style} | 대상={} | 생성 바디 {}개",
+            intervals.len(),
+            owner_hid,
+            member_ids.join(" + "),
+            created_bodies.len()
+        ),
+    );
+    Ok(json!({
+        "status": "ok",
+        "mode": "dress_shared_run",
+        "harness_id": owner_hid,
+        "dress_style": style,
+        "dress_color": p.dress_color,
+        "members": member_ids,
+        "shared_intervals": intervals.len(),
+        "bodies": created_bodies
     })
     .to_string())
 }
@@ -874,6 +1567,29 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
 
     let map = load_harness_records();
     let mut patch = serde_json::Map::new();
+    let wall_mode = vals
+        .get("wall_clearance_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("half_od");
+    let show_pick = matches!(action, "add_and_move" | "move_point" | "delete_point" | "insert_by_pick");
+    let show_delta = matches!(action, "add_and_move" | "move_point" | "insert_by_pick" | "split_segment");
+    let show_pt_idx = matches!(action, "move_point" | "delete_point");
+    patch.insert("pick_target".to_string(), json!({ "visible": show_pick }));
+    patch.insert("point_index".to_string(), json!({ "visible": show_pt_idx }));
+    for dk in ["dx_mm", "dy_mm", "dz_mm"] {
+        patch.insert(dk.to_string(), json!({ "visible": show_delta }));
+    }
+    patch.insert("fixed_length_mm".to_string(), json!({ "visible": action == "fit_fixed_length" }));
+    patch.insert("sag_dir_mode".to_string(), json!({ "visible": action == "fit_fixed_length" }));
+    patch.insert("merge_clamp_pitch_mm".to_string(), json!({ "visible": matches!(action, "merge_bundles" | "dress_shared_run") }));
+    patch.insert("dress_style".to_string(), json!({ "visible": action == "dress_shared_run" }));
+    patch.insert("dress_color".to_string(), json!({ "visible": action == "dress_shared_run" }));
+    patch.insert("hide_while_editing".to_string(), json!({ "visible": action == "show_edit_sketch" }));
+    patch.insert("split_pct".to_string(), json!({ "visible": matches!(action, "add_and_move" | "split_segment") }));
+    patch.insert("segment_index".to_string(), json!({ "visible": matches!(action, "add_and_move" | "split_segment") }));
+    patch.insert("wall_clearance_mode".to_string(), json!({ "visible": show_delta }));
+    patch.insert("wall_clearance_mm".to_string(), json!({ "visible": show_delta && wall_mode == "custom" }));
+
     let pick_count = vals
         .get("pick_target")
         .and_then(|v| v.as_array())
@@ -916,15 +1632,20 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
     }
 
     let multi = resolve_multiple_harnesses(&target_harness, manual_id, &map);
-    if action == "merge_bundles" {
+    if matches!(action, "merge_bundles" | "bunch_wires" | "dress_shared_run") {
         let ids: Vec<String> = multi.iter().map(|(id, _)| id.clone()).collect();
         if !ids.is_empty() {
             patch.insert("harness_id".to_string(), json!({ "value": ids.join(", ") }));
         }
+        let desc = match action {
+            "bunch_wires" => "나란히 병렬 정렬(교차 없음)",
+            "dress_shared_run" => "공통 주행 구간 자동 피복·타이·스파이럴랩",
+            _ => "공통 구간 통합 메인 번들 생성",
+        };
         let msg = if ids.len() >= 2 {
-            format!("묶음 통합 준비 ({}개: {}) → [확인] 시 공통 구간이 한 묶음으로 합쳐집니다!", ids.len(), ids.join(", "))
+            format!("다중 배선 준비 ({}개: {}) → [확인] 시 {desc} 실행!", ids.len(), ids.join(", "))
         } else {
-            format!("① 뷰포트에서 합칠 배선을 2개 이상 선택(Ctrl+클릭)하세요 (현재 {}개 선택)", ids.len())
+            format!("① 뷰포트에서 대상 배선을 2개 이상 선택(Ctrl+클릭)하세요 (현재 {}개 선택)", ids.len())
         };
         patch.insert("selected_info".to_string(), json!({ "value": sanitize_dialog_text(&msg, 260) }));
         patch.insert("waypoints_summary".to_string(), json!({ "value": if ids.is_empty() { "2개 이상 선택 필요".to_string() } else { ids.join(", ") } }));
@@ -1545,12 +2266,25 @@ fn rebuild_single_harness_route(
         }
     };
 
-    // 단심 인출선 고유 색상 유지
+    // 단심 인출선 고유 색상 및 사용자 지정 외피 색상(jacket_color) 유지
     if wire_count <= 1 && assign_colors {
         if let Some(ref hex) = core_color_hex {
             let _ = run_cmd("appearance.assign", json!({ "bodies": [&built.primary_body], "color": hex }));
             est_calls += 1;
         }
+    }
+    let jacket_color_tag = old_rec
+        .get("jacket_color")
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto")
+        .to_string();
+    if let Some(jhex) = crate::specs::resolve_swatch_color_hex(&jacket_color_tag) {
+        let target_b = built
+            .jacket_body
+            .as_deref()
+            .unwrap_or(built.primary_body.as_str());
+        let _ = run_cmd("appearance.assign", json!({ "bodies": [target_b], "color": jhex }));
+        est_calls += 1;
     }
 
     // 소묶음 전환 부트(`TransBoot`) / Y-부트 재생성
@@ -1756,6 +2490,9 @@ fn rebuild_single_harness_route(
         "core_index": old_rec.get("core_index").cloned().unwrap_or(Value::Null),
         "core_color": core_color_tag,
         "core_color_hex": core_color_hex,
+        "jacket_color": jacket_color_tag,
+        "own_component": old_rec.get("own_component").cloned().unwrap_or(json!(false)),
+        "component_id": old_rec.get("component_id").cloned().unwrap_or(Value::Null),
         "add_y_boot": had_boot,
         "breakout_mm": old_rec.get("breakout_mm").cloned().unwrap_or(Value::Null),
         "breakout_pct": old_rec.get("breakout_pct").cloned().unwrap_or(Value::Null),
@@ -1958,6 +2695,7 @@ fn handle_show_edit_sketch(
     let mut opened_sketches: Vec<Value> = Vec::new();
     let mut last_pts: Vec<[f64; 3]> = Vec::new();
     let mut hidden_bodies_all: Vec<String> = Vec::new();
+    let mut locked_lead_points_all: Vec<String> = Vec::new();
 
     for (hid, mut old_rec) in targets {
         let pts = extract_record_waypoints(&old_rec);
@@ -2004,6 +2742,58 @@ fn handle_show_edit_sketch(
                 "sketch.spline3d.control_point",
                 json!({ "points": pts_json }),
             );
+            // v1.1.0: 양단 접속부(링/핀 단자·VG95234·부모 분기)가 있을 때 `sketch.constraint.fix`로
+            // 끝점 및 직진 리드 제어점(w1.0, w1.1 / w1.(n-2), w1.(n-1))을 물리 잠금해 드래그 시 동축 정렬 보호!
+            if p.lock_ends {
+                if let Ok(ref dv) = draw_res {
+                    let wire_id = extract_created_curves_3d(dv)
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| "w1".to_string());
+                    let n_cp = ctrl_pts.len();
+                    let s_fin = old_rec
+                        .get("terminal_finish")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("none");
+                    let e_fin_raw = old_rec
+                        .get("terminal_end_finish")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("same");
+                    let e_fin = if e_fin_raw == "same" { s_fin } else { e_fin_raw };
+                    let lock_s = has_locked_start_anchor(&old_rec) || s_fin != "none";
+                    let lock_e = has_locked_end_anchor(&old_rec) || e_fin != "none";
+                    let mut fix_refs: Vec<String> = Vec::new();
+                    if lock_s {
+                        fix_refs.push(format!("{wire_id}.0"));
+                        if n_cp >= 4 && dist3(ctrl_pts[0], ctrl_pts[1]) <= 40.0 {
+                            fix_refs.push(format!("{wire_id}.1"));
+                        }
+                    }
+                    if lock_e && n_cp >= 2 {
+                        let last = n_cp - 1;
+                        if n_cp >= 4 && dist3(ctrl_pts[last - 1], ctrl_pts[last]) <= 40.0 {
+                            let r_pre = format!("{wire_id}.{}", last - 1);
+                            if !fix_refs.contains(&r_pre) {
+                                fix_refs.push(r_pre);
+                            }
+                        }
+                        let r_last = format!("{wire_id}.{last}");
+                        if !fix_refs.contains(&r_last) {
+                            fix_refs.push(r_last);
+                        }
+                    }
+                    if !fix_refs.is_empty() {
+                        if run_cmd(
+                            "sketch.constraint.fix",
+                            json!({ "entities": fix_refs, "fixed": true }),
+                        )
+                        .is_ok()
+                        {
+                            locked_lead_points_all.extend(fix_refs);
+                        }
+                    }
+                }
+            }
             let fin_res = run_cmd("sketch.finish", json!({}));
             let _ = draw_res?;
             let fin_val = fin_res?;
@@ -2064,9 +2854,10 @@ fn handle_show_edit_sketch(
     log_msg(
         Level::Info,
         &format!(
-            "[Harness-RouteEdit] 3D 드래그 제어점 스케치 {}개 표시 완료({}) | 케이블 임시숨김={} | 스케치 편집으로 제어점을 드래그한 뒤 '드래그 스케치 전체 동기화'를 실행하세요.",
+            "[Harness-RouteEdit] 3D 드래그 제어점 스케치 {}개 표시 완료({}) | 직진리드 고정={}점 | 케이블 임시숨김={} | 스케치 편집으로 제어점을 드래그한 뒤 '드래그 스케치 전체 동기화'를 실행하세요.",
             opened_ids.len(),
             opened_ids.join(", "),
+            locked_lead_points_all.len(),
             p.hide_while_editing
         ),
     );
@@ -2077,6 +2868,7 @@ fn handle_show_edit_sketch(
         "harness_ids": opened_ids,
         "edit_sketch": first_sk,
         "edit_sketches": opened_sketches,
+        "locked_lead_points": locked_lead_points_all,
         "hidden_bodies_count": hidden_bodies_all.len(),
         "waypoint_count": last_pts.len(),
         "waypoints": last_pts
@@ -2335,7 +3127,7 @@ pub(crate) fn execute_route_edit(params: &str) -> Result<String, PluginError> {
     let in_preview = is_preview_mode();
     let mut map = load_harness_records();
 
-    // 3D 드래그 표시, 일괄 동기화, 다중 배선 묶음 합치기는 다중 하네스 지원
+    // 3D 드래그 표시, 일괄 동기화, 다중 배선 묶음 합치기·병렬 정렬(Bunch)·공통구간 드레싱(Dress)은 다중 하네스 지원
     if p.action == "show_edit_sketch" {
         return handle_show_edit_sketch(&p, &mut map, in_preview);
     }
@@ -2344,6 +3136,12 @@ pub(crate) fn execute_route_edit(params: &str) -> Result<String, PluginError> {
     }
     if p.action == "merge_bundles" {
         return handle_merge_bundles(&p, &mut map, in_preview);
+    }
+    if p.action == "bunch_wires" {
+        return handle_bunch_wires(&p, &mut map, in_preview);
+    }
+    if p.action == "dress_shared_run" {
+        return handle_dress_shared_run(&p, &mut map, in_preview);
     }
 
     let (hid, old_rec) = resolve_harness_selection(&p.target_harness, &p.harness_id, &map)

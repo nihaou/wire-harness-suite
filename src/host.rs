@@ -1,14 +1,76 @@
 //! SolidCraft WIT host adapter (real WASM component bindings on wasm32, mockable host on native tests)
 
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)]
+pub enum UiValue {
+    None,
+    Flag(bool),
+    Integer(i64),
+    Number(f64),
+    Text(String),
+    GeometryRef(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiDatum {
+    pub path: String,
+    pub value: UiValue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum UiEventKind {
+    Press,
+    Select,
+    Edit,
+    Change,
+    Enter,
+    Exit,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)]
+pub struct HostUiEvent {
+    pub panel: String,
+    pub event: UiEventKind,
+    pub path: String,
+    pub row: Option<String>,
+    pub value: Option<UiValue>,
+}
+
 #[cfg(target_arch = "wasm32")]
 mod imp {
+    use super::{HostUiEvent, UiDatum, UiEventKind, UiValue};
+
     wit_bindgen::generate!({
-        world: "command-plugin",
+        world: "panel-dialog-plugin",
         path: "wit/plugin.wit",
     });
 
     pub use craft::plugin::log::Level;
     pub use craft::plugin::types::{CommandFailure, FieldFailure, PluginError};
+
+    fn to_wit_value(v: &UiValue) -> craft::plugin::types::Value {
+        match v {
+            UiValue::None => craft::plugin::types::Value::None,
+            UiValue::Flag(b) => craft::plugin::types::Value::Flag(*b),
+            UiValue::Integer(i) => craft::plugin::types::Value::Integer(*i),
+            UiValue::Number(f) => craft::plugin::types::Value::Number(*f),
+            UiValue::Text(s) => craft::plugin::types::Value::Text(s.clone()),
+            UiValue::GeometryRef(g) => craft::plugin::types::Value::GeometryRef(g.clone()),
+        }
+    }
+
+    fn from_wit_value(v: craft::plugin::types::Value) -> UiValue {
+        match v {
+            craft::plugin::types::Value::None => UiValue::None,
+            craft::plugin::types::Value::Flag(b) => UiValue::Flag(b),
+            craft::plugin::types::Value::Integer(i) => UiValue::Integer(i),
+            craft::plugin::types::Value::Number(f) => UiValue::Number(f),
+            craft::plugin::types::Value::Text(s) => UiValue::Text(s),
+            craft::plugin::types::Value::GeometryRef(g) => UiValue::GeometryRef(g),
+        }
+    }
 
     pub fn run_command(cmd: &str, args: &str) -> Result<String, PluginError> {
         let args_str = args.to_string();
@@ -45,6 +107,127 @@ mod imp {
         craft::plugin::user_storage::remove(key)
     }
 
+    pub fn forms_open(entry: &str, params: &str) -> Result<(), PluginError> {
+        let params_str = params.to_string();
+        craft::plugin::forms::open(entry, &params_str)
+    }
+
+    #[allow(dead_code)]
+    pub fn design_get_token() -> Result<String, PluginError> {
+        craft::plugin::design_state::get_token()
+    }
+
+    pub fn ui_set_data(panel: &str, updates: &[UiDatum]) -> Result<(), PluginError> {
+        let wit_updates: Vec<craft::plugin::types::Datum> = updates
+            .iter()
+            .map(|d| craft::plugin::types::Datum {
+                path: d.path.clone(),
+                value: to_wit_value(&d.value),
+            })
+            .collect();
+        craft::plugin::ui::set_data(panel, &wit_updates)
+    }
+
+    pub fn ui_clear_data(panel: &str) -> Result<(), PluginError> {
+        craft::plugin::ui::clear_data(panel)
+    }
+
+    pub fn ui_show_panel(panel: &str, visible: bool) -> Result<(), PluginError> {
+        craft::plugin::ui::show_panel(panel, visible)
+    }
+
+    fn build_wit_declarations() -> craft::plugin::ui::Declarations {
+        use craft::plugin::ui as w;
+        let desc = crate::panel_mod::panel_declaration();
+        let panels = desc
+            .panels
+            .into_iter()
+            .map(|p| w::PanelSpec {
+                id: p.id,
+                title: p.title,
+                zones: p
+                    .zones
+                    .into_iter()
+                    .map(|z| match z {
+                        crate::panel_mod::DockZone::Left => w::DockZone::Left,
+                        crate::panel_mod::DockZone::Right => w::DockZone::Right,
+                        crate::panel_mod::DockZone::Bottom => w::DockZone::Bottom,
+                    })
+                    .collect(),
+                layout: w::Layout {
+                    root: p.layout.root,
+                    nodes: p
+                        .layout
+                        .nodes
+                        .into_iter()
+                        .map(|n| w::Node {
+                            widget: match n.widget {
+                                crate::panel_mod::PanelWidget::Group(children) => w::Widget::Group(children),
+                                crate::panel_mod::PanelWidget::Toolbar(btns) => w::Widget::Toolbar(
+                                    btns.into_iter()
+                                        .map(|b| w::ButtonSpec {
+                                            label: b.label,
+                                            icon: b.icon,
+                                            entry: b.entry,
+                                        })
+                                        .collect(),
+                                ),
+                                crate::panel_mod::PanelWidget::Form(f) => w::Widget::Form(w::FormSpec {
+                                    bind: f.bind,
+                                    fields: f
+                                        .fields
+                                        .into_iter()
+                                        .map(|fld| w::Field {
+                                            key: fld.key,
+                                            label: fld.label,
+                                            kind: match fld.kind {
+                                                crate::panel_mod::PanelFieldKind::Number => w::FieldKind::Number,
+                                                crate::panel_mod::PanelFieldKind::Length => w::FieldKind::Length,
+                                                crate::panel_mod::PanelFieldKind::Angle => w::FieldKind::Angle,
+                                                crate::panel_mod::PanelFieldKind::Text => w::FieldKind::Text,
+                                                crate::panel_mod::PanelFieldKind::Toggle => w::FieldKind::Toggle,
+                                                crate::panel_mod::PanelFieldKind::Choice => w::FieldKind::Choice,
+                                                crate::panel_mod::PanelFieldKind::Selection => w::FieldKind::Selection,
+                                            },
+                                            choices: fld.choices,
+                                            on_change: fld.on_change,
+                                        })
+                                        .collect(),
+                                }),
+                                crate::panel_mod::PanelWidget::Table(t) => w::Widget::Table(w::TableSpec {
+                                    bind: t.bind,
+                                    row_id: t.row_id,
+                                    columns: t
+                                        .columns
+                                        .into_iter()
+                                        .map(|c| w::Column {
+                                            key: c.key,
+                                            label: c.label,
+                                            unit: c.unit,
+                                        })
+                                        .collect(),
+                                    select: match t.select {
+                                        crate::panel_mod::PanelSelectionMode::None => w::SelectionMode::None,
+                                        crate::panel_mod::PanelSelectionMode::Single => w::SelectionMode::Single,
+                                        crate::panel_mod::PanelSelectionMode::Multi => w::SelectionMode::Multi,
+                                    },
+                                    on_select: t.on_select,
+                                    on_edit: t.on_edit,
+                                }),
+                                crate::panel_mod::PanelWidget::Text(s) => w::Widget::Text(s),
+                            },
+                        })
+                        .collect(),
+                },
+            })
+            .collect();
+        w::Declarations {
+            ui_version: desc.ui_version,
+            panels,
+            workspaces: Vec::new(),
+        }
+    }
+
     struct WasmHarnessPlugin;
 
     impl exports::craft::plugin::entry::Guest for WasmHarnessPlugin {
@@ -59,11 +242,45 @@ mod imp {
         }
     }
 
+    impl exports::craft::plugin::ui_provider::Guest for WasmHarnessPlugin {
+        fn describe() -> craft::plugin::ui::Declarations {
+            build_wit_declarations()
+        }
+
+        fn on_event(event: craft::plugin::ui::UiEvent) -> Result<(), PluginError> {
+            use craft::plugin::ui::EventKind as WK;
+            let host_ev = HostUiEvent {
+                panel: event.panel,
+                event: match event.event {
+                    WK::Press => UiEventKind::Press,
+                    WK::Select => UiEventKind::Select,
+                    WK::Edit => UiEventKind::Edit,
+                    WK::Change => UiEventKind::Change,
+                    WK::Enter => UiEventKind::Enter,
+                    WK::Exit => UiEventKind::Exit,
+                },
+                path: event.path,
+                row: event.row,
+                value: event.value.map(from_wit_value),
+            };
+            crate::panel_mod::on_ui_event(host_ev)
+        }
+
+        fn on_enter(_workspace: String) -> Result<(), PluginError> {
+            Ok(())
+        }
+
+        fn on_exit(_workspace: String) -> Result<(), PluginError> {
+            Ok(())
+        }
+    }
+
     export!(WasmHarnessPlugin);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
+    use super::UiDatum;
     use std::cell::RefCell;
     use std::collections::HashMap;
 
@@ -110,6 +327,10 @@ mod imp {
         static MOCK_READ_FILES: RefCell<HashMap<(String, String), Vec<u8>>> = RefCell::new(HashMap::new());
         static MOCK_BLOBS: RefCell<Vec<(String, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
         static MOCK_USER_STORE: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+        static MOCK_FORMS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+        static MOCK_UI_DATA: RefCell<Vec<(String, Vec<UiDatum>)>> = const { RefCell::new(Vec::new()) };
+        static MOCK_UI_CLEARS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static MOCK_PANEL_VIS: RefCell<Vec<(String, bool)>> = const { RefCell::new(Vec::new()) };
     }
 
     #[cfg(test)]
@@ -125,6 +346,11 @@ mod imp {
         MOCK_READ_FILES.with(|rf| rf.borrow_mut().clear());
         MOCK_BLOBS.with(|blobs| blobs.borrow_mut().clear());
         MOCK_USER_STORE.with(|us| us.borrow_mut().clear());
+        MOCK_FORMS.with(|fm| fm.borrow_mut().clear());
+        MOCK_UI_DATA.with(|ud| ud.borrow_mut().clear());
+        MOCK_UI_CLEARS.with(|uc| uc.borrow_mut().clear());
+        MOCK_PANEL_VIS.with(|pv| pv.borrow_mut().clear());
+        crate::panel_mod::reset_last_event_for_test();
         MOCK_HANDLER.with(|h| *h.borrow_mut() = Some(Box::new(handler)));
         let res = f();
         MOCK_HANDLER.with(|h| *h.borrow_mut() = None);
@@ -147,6 +373,21 @@ mod imp {
     #[cfg(test)]
     pub fn take_mock_blobs() -> Vec<(String, Vec<u8>)> {
         MOCK_BLOBS.with(|b| std::mem::take(&mut *b.borrow_mut()))
+    }
+
+    #[cfg(test)]
+    pub fn take_mock_forms_opened() -> Vec<(String, String)> {
+        MOCK_FORMS.with(|f| std::mem::take(&mut *f.borrow_mut()))
+    }
+
+    #[cfg(test)]
+    pub fn take_mock_ui_data() -> Vec<(String, Vec<UiDatum>)> {
+        MOCK_UI_DATA.with(|d| std::mem::take(&mut *d.borrow_mut()))
+    }
+
+    #[cfg(test)]
+    pub fn take_mock_panel_vis() -> Vec<(String, bool)> {
+        MOCK_PANEL_VIS.with(|v| std::mem::take(&mut *v.borrow_mut()))
     }
 
     pub fn run_command(cmd: &str, args: &str) -> Result<String, PluginError> {
@@ -208,12 +449,49 @@ mod imp {
     pub fn user_storage_remove(key: &str) -> Result<bool, PluginError> {
         Ok(MOCK_USER_STORE.with(|us| us.borrow_mut().remove(key).is_some()))
     }
+
+    pub fn forms_open(entry: &str, params: &str) -> Result<(), PluginError> {
+        MOCK_FORMS.with(|fm| {
+            fm.borrow_mut().push((entry.to_string(), params.to_string()));
+        });
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn design_get_token() -> Result<String, PluginError> {
+        Ok(r#"{"document_id":"test-doc","revision":"1"}"#.to_string())
+    }
+
+    pub fn ui_set_data(panel: &str, updates: &[UiDatum]) -> Result<(), PluginError> {
+        MOCK_UI_DATA.with(|ud| {
+            ud.borrow_mut().push((panel.to_string(), updates.to_vec()));
+        });
+        Ok(())
+    }
+
+    pub fn ui_clear_data(panel: &str) -> Result<(), PluginError> {
+        MOCK_UI_CLEARS.with(|uc| {
+            uc.borrow_mut().push(panel.to_string());
+        });
+        Ok(())
+    }
+
+    pub fn ui_show_panel(panel: &str, visible: bool) -> Result<(), PluginError> {
+        MOCK_PANEL_VIS.with(|pv| {
+            pv.borrow_mut().push((panel.to_string(), visible));
+        });
+        Ok(())
+    }
 }
 
 pub use imp::{
-    log, put_blob, read_file, run_command, user_storage_get, user_storage_set, write_file,
-    CommandFailure, FieldFailure, Level, PluginError,
+    forms_open, log, put_blob, read_file, run_command, ui_clear_data, ui_set_data, ui_show_panel,
+    user_storage_get, user_storage_set, write_file, CommandFailure, FieldFailure, Level,
+    PluginError,
 };
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-pub use imp::{seed_mock_read_file, take_mock_blobs, take_mock_files, with_mock_host};
+pub use imp::{
+    seed_mock_read_file, take_mock_blobs, take_mock_files, take_mock_forms_opened,
+    take_mock_panel_vis, take_mock_ui_data, with_mock_host,
+};

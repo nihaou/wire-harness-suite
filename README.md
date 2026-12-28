@@ -1,16 +1,31 @@
-# SolidCraft 와이어 하네스 통합 스위트 (v1.0.8)
+# SolidCraft 와이어 하네스 통합 스위트 (v1.1.0)
 
-상용 와이어 하네스 전문 CAD(SOLIDWORKS Electrical 3D · Siemens Capital/NX · Creo Cabling · Zuken E3 · EPLAN Harness proD) 수준의 핵심 워크플로우를 **단일 SolidCraft 플러그인(`wire-harness-suite`)**으로 통합했습니다. **Model 리본의 4개 한글 드롭다운 그룹(`ribbon_groups`)**에서 총 23개 엔트리(리본 22개 + 구형 호환 1개)를 실행할 수 있습니다.
+상용 와이어 하네스 전문 CAD(SOLIDWORKS Electrical 3D · Siemens Capital/NX · Creo Cabling · Zuken E3 · EPLAN Harness proD) 수준의 핵심 워크플로우를 **단일 SolidCraft 플러그인(`wire-harness-suite`)**으로 통합했습니다. **Model 리본의 전용 도킹 패널 버튼 + 4개 한글 드롭다운 그룹(`ribbon_groups`)**에서 총 29개 엔트리를 실행할 수 있습니다.
 
 ## 설치 방법
 - **GitHub URL 설치 (권장 · 자동 업데이트 지원):** SolidCraft `Preferences > Plugins > Install from URL…` → `nihaou/wire-harness-suite`
-- **ZIP 수동 설치:** [Releases](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 `wire-harness-suite-1.0.8.zip` 다운로드 후 `Preferences > Plugins > Install plugin…`
+- **ZIP 수동 설치:** [Releases](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 `wire-harness-suite-1.1.0.zip` 다운로드 후 `Preferences > Plugins > Install plugin…`
 
-## 포함된 엔트리 (4개 리본 그룹)
+## 포함된 엔트리 (도킹 패널 + 4개 리본 그룹)
+- **하네스 관리 패널 (`open-harness-panel`)**: 리본 1-클릭 도킹 패널 열기 (`ui@0.1` + `forms@0.1` + `design@0.1`)
 1. **1. 배선 라우팅** (6): `auto-spline-harness`, `branch-harness`, `edit-route-points`, `route-between-ports`, `route-harness`, `connect-points`
 2. **2. 편집·피복·DRC** (6): `edit-harness`, `add-sleeve-cover`, `check-harness-drc`, `route-split-cores`, `add-branch-core`, `delete-harness`
 3. **3. BOM·전개도** (5): `create-formboard`, `export-harness-bom`, `inspect-harness`, `import-wire-netlist`, `manage-wire-specs`
 4. **4. 커넥터·클립** (5): `create-vg95234`, `register-port`, `mate-connectors`, `unmate-connectors`, `list-ports`
+
+## v1.1.0 도킹 관리 패널 · 3D 직진 리드 잠금 · 실제 색상 스워치 · 3D 장애물 회피 · Bunch/Dress · 독립 컴포넌트
+- **① 하네스 통합 관리 도킹 패널 (`ui@0.1` + `forms@0.1` + `design@0.1`)**:
+  - 리본의 **`하네스 관리 패널`** 버튼으로 좌·우·하단에 도킹 가능한 실시간 하네스 관리 테이블(`ID · 규격 · 길이 · 피복 · 상태`)과 선택 요약 폼을 엽니다.
+  - 테이블 행을 클릭하면 3D 뷰포트에서 해당 하네스 바디가 즉시 강조 선택(`select.set`)되며, 상단 툴바(`[규격·단자] [경로 편집] [피복·타이] [삭제] [새로고침]`) 또는 행 더블클릭으로 `forms.open`을 통해 해당 다이얼로그가 선택 하네스 기준으로 바로 열립니다.
+  - 읽기 전용 `design.changed` 리스너(`sync-harness-panel`)로 설계 변경·Undo/Redo 시에도 패널 목록이 자동 동기화됩니다.
+- **② 3D 마우스 드래그 직진 리드 물리 잠금 (`sketch.constraint.fix`) & 실제 색상 스워치 (`x-solidcraft-swatch`)**:
+  - `경로 편집 → ② 3D 드래그 시작(1단계)` 실행 시 링/핀 단자·VG95234 커넥터·부모 접속부가 연결된 끝점과 직진 리드 제어점(`w1.0`, `w1.1`, `w1.(n-2)`, `w1.(n-1)`)을 `sketch.constraint.fix`로 자동 잠금해 중간점을 마우스로 드래그해도 단자 동축 직진성이 유지됩니다.
+  - 외피 색상(`jacket_color`), 분기 단심 색상(`core_color`), 피복 색상(`sleeve_color`), 공통 결속 색상(`dress_color`) 드롭다운에 13종 PNG 컬러 스워치 칩(`icons/swatch-*.png`)을 제공합니다.
+- **③ 3D 장애물 자동 회피 (`inspect.classify_points`) · 다중 배선 `Bunch / Dress` · 나선형 스파이럴 랩 · 독립 컴포넌트 (`component.create`)**:
+  - `원클릭 3D 스플라인`의 **`장애물 자동 회피`** 옵션을 켜면 씬의 솔리드 바디에 대해 `inspect.classify_points` 정밀 판정을 수행하고 간섭 구간을 외경 반경+여유만큼 자동 우회합니다.
+  - `경로 편집`에 **`⑧ 나란히 정렬(Bunch)`**(선택한 2개 이상 배선을 단자 순서대로 교차 없이 외경 간격 병렬 정렬)과 **`⑨ 공통구간 결속(Dress)`**(함께 주행하는 겹침 구간만 자동 검출해 케이블타이·테이핑·외피·편조·**3D 나선형 스파이럴 랩** 자동 적용)을 추가했습니다.
+  - `보호피복·그로밋·타이`에서도 단일 하네스에 **3D 나선형 스파이럴 랩(`spiral_wrap`)** 및 사용자 색상 스워치를 바로 적용할 수 있습니다.
+  - 주요 배선 생성 도구에 **`독립 컴포넌트`** 옵션(`component.create` / 완료·오류 시 `component.activate(0)` 자동 복원)을 추가해 어셈블리 트리 및 BOM 정리가 더욱 깔끔해집니다.
 
 ## v1.0.8 전체 기능 수정/삭제 완비 & 직관적 단계별 경로 편집 UX 전면 개편
 - **보호 피복·그로밋·타이/테이핑 수정/삭제 (`add-sleeve-cover`)**:

@@ -1365,6 +1365,26 @@ pub(crate) fn update_create_vg95234_dialog(values_str: &str) -> Result<String, P
     let manual_cid = vals.get("connector_id").and_then(|v| v.as_str()).unwrap_or("");
 
     let mut patch = serde_json::Map::new();
+    let fam_cur = vals.get("hardware_family").and_then(|v| v.as_str()).unwrap_or("vg95234");
+    let bstyle_cur = vals.get("backshell_style").and_then(|v| v.as_str()).unwrap_or("straight");
+    let preset_cur = vals.get("boot_orient_preset").and_then(|v| v.as_str()).unwrap_or("0");
+    let is_del = action == "delete";
+    patch.insert("target_component".to_string(), json!({ "visible": matches!(action, "replace" | "delete") }));
+    if !is_del {
+        let is_vg = fam_cur == "vg95234";
+        let is_dt = fam_cur == "deutsch_dt";
+        let is_gland = fam_cur == "cable_gland";
+        let is_tb = fam_cur == "din_terminal_block";
+        patch.insert("connector_type".to_string(), json!({ "visible": is_vg || is_dt }));
+        patch.insert("backshell_style".to_string(), json!({ "visible": is_vg }));
+        patch.insert("boot_orient_preset".to_string(), json!({ "visible": is_vg && bstyle_cur == "angle90" }));
+        patch.insert("elbow_angle_deg".to_string(), json!({ "visible": is_vg && bstyle_cur == "angle90" && preset_cur == "custom" }));
+        patch.insert("boot_bend_deg".to_string(), json!({ "visible": is_vg && bstyle_cur == "angle90" }));
+        patch.insert("shell_size".to_string(), json!({ "visible": is_vg }));
+        patch.insert("gland_size".to_string(), json!({ "visible": is_gland }));
+        patch.insert("tb_pitch_mm".to_string(), json!({ "visible": is_tb }));
+        patch.insert("contact_gender".to_string(), json!({ "visible": is_vg || is_dt }));
+    }
 
     if action == "delete" || action == "replace" {
         if action == "delete" {

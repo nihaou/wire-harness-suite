@@ -1,7 +1,8 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.0.8)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.1.0)
 #![recursion_limit = "512"]
 
 mod host;
+mod panel_mod;
 mod specs;
 mod strip_engine;
 mod harness_mod;
@@ -53,6 +54,13 @@ pub fn execute_entry(entry: &str, params: &str) -> Result<String, PluginError> {
         | "mate-connectors"
         | "unmate-connectors"
         | "list-ports" => vg95234_mod::execute_vg95234_entry(entry, params),
+
+        "open-harness-panel"
+        | "sync-harness-panel"
+        | "panel-open-edit"
+        | "panel-open-route"
+        | "panel-open-sleeve"
+        | "panel-open-delete" => panel_mod::execute_panel_entry(entry, params),
 
         other => Err(invalid_input("entry", format!("알 수 없는 엔트리: {other}"))),
     }
@@ -108,7 +116,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.0.8");
+        assert_eq!(manifest["version"], "1.1.0");
         assert_eq!(manifest["$defs"]["z"]["default"], json!(1), "wire_count default must be 1");
         assert_eq!(manifest["$defs"]["n"]["default"], json!("none"), "terminal_finish default must be none");
         // v1.0.5: routing_duty offers fixed / flexible / custom, bend_mult_override visible only when custom, tube_wall_mm visible only when tube
@@ -126,8 +134,29 @@ mod tests {
         );
         assert_eq!(
             manifest["capabilities"],
-            json!(["commands@0.2", "storage@0.1", "dialog@0.1", "user-storage@0.1"])
+            json!(["commands@0.2", "storage@0.1", "dialog@0.1", "user-storage@0.1", "ui@0.1", "forms@0.1", "design@0.1"])
         );
+        // v1.1.0: ui-provider.describe() MUST match plugin.json["runtime"]["ui"] field-for-field!
+        assert_eq!(
+            manifest["runtime"]["ui"],
+            panel_mod::panel_declaration_json(),
+            "panel_mod::panel_declaration() must match plugin.json runtime.ui identically"
+        );
+        assert_eq!(
+            manifest["runtime"]["listeners"],
+            json!([{ "entry": "sync-harness-panel", "on": ["design.changed"] }]),
+            "design.changed listener must point to read-only sync-harness-panel"
+        );
+        // v1.1.0: All PNG swatches referenced by $defs.sw must exist and be valid PNGs <= 64 KiB
+        let sw_opts = manifest["$defs"]["sw"]["oneOf"].as_array().expect("$defs.sw must exist");
+        assert_eq!(sw_opts.len(), 13);
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for opt in sw_opts {
+            let rel = opt["x-solidcraft-swatch"].as_str().expect("swatch path");
+            let full = manifest_dir.join(rel);
+            let bytes = std::fs::read(&full).unwrap_or_else(|e| panic!("missing swatch {rel}: {e}"));
+            assert!(bytes.len() <= 64 * 1024 && bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "invalid PNG swatch: {rel}");
+        }
         let cmds: Vec<&str> = manifest["runtime"]["commands"]
             .as_array()
             .unwrap()
@@ -143,8 +172,13 @@ mod tests {
             "browser.ungroup",
             "browser.find",
             "inspect.clearance",
+            "inspect.classify_points",
             "sketch.line",
             "sketch.text",
+            "sketch.constraint.fix",
+            "select.set",
+            "component.create",
+            "component.activate",
             "solid.revolve",
         ] {
             assert!(cmds.contains(&req_cmd), "missing required command in plugin.json: {req_cmd}");
@@ -177,7 +211,7 @@ mod tests {
             "runtime.module must be a lowercase .wasm filename without underscores: {module}"
         );
         let entries = manifest["runtime"]["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 23);
+        assert_eq!(entries.len(), 29);
         let erp = entries.iter().find(|e| e["name"] == "edit-route-points").expect("edit-route-points must exist");
         assert_eq!(erp["dialog_hook"], json!(true));
         // SolidCraft enables live preview by default when `x-solidcraft-preview` is omitted,
@@ -2850,6 +2884,7 @@ mod tests {
                     "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" | "sketch.circle.center" | "sketch.line" => {
                         Ok(json!({ "curves": ["w1"] }).to_string())
                     }
+                    "sketch.constraint.fix" => Ok(json!({ "result": { "fixed": true, "changed": 2 } }).to_string()),
                     "sketch.finish" => Ok(json!({ "profiles": 2 }).to_string()),
                     "solid.pipe" | "solid.extrude" => Ok(json!({ "feature": 600, "created_bodies": [v["body_name"]] }).to_string()),
                     "appearance.assign" => Ok(json!({ "ok": true }).to_string()),
@@ -2950,6 +2985,7 @@ mod tests {
                     "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" | "sketch.circle.center" | "sketch.line" => {
                         Ok(json!({ "curves": ["w1"] }).to_string())
                     }
+                    "sketch.constraint.fix" => Ok(json!({ "result": { "fixed": true, "changed": 2 } }).to_string()),
                     "sketch.finish" => Ok(json!({ "profiles": 2 }).to_string()),
                     "solid.pipe" | "solid.extrude" => Ok(json!({ "feature": 750, "created_bodies": [v["body_name"]] }).to_string()),
                     "appearance.assign" => Ok(json!({ "ok": true }).to_string()),
@@ -3058,6 +3094,7 @@ mod tests {
                     "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" | "sketch.circle.center" | "sketch.line" => {
                         Ok(json!({ "curves": ["w1"] }).to_string())
                     }
+                    "sketch.constraint.fix" => Ok(json!({ "result": { "fixed": true, "changed": 2 } }).to_string()),
                     "sketch.finish" => Ok(json!({ "profiles": 2 }).to_string()),
                     "sketch.inspect" => {
                         let pts = drag_ref.borrow().clone();
@@ -4569,6 +4606,7 @@ mod tests {
                     "storage.get" => Ok(saved_ref.borrow().to_string()),
                     "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
                     "inspect.measure" => Ok(json!({ "length": 180.0 }).to_string()),
+                    "sketch.constraint.fix" => Ok(json!({ "result": { "fixed": true, "changed": 2 } }).to_string()),
                     "blob.put" => Ok(json!({ "ok": true }).to_string()),
                     other => panic!("unexpected cmd: {other}"),
                 }
@@ -6443,12 +6481,529 @@ mod tests {
         res.expect("v1.0.8 route edit UX test must pass");
         assert!(colors.borrow().iter().any(|c| c == "#d93025"), "delete_point preview must spawn crimson #d93025 marker: {:?}", *colors.borrow());
 
-        // 3) Verify fixed_length_mm is hidden outside fit_fixed_length
-        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
-        let erp = manifest["runtime"]["entries"].as_array().unwrap().iter().find(|e| e["name"] == "edit-route-points").unwrap();
-        assert_eq!(
-            erp["input_schema"]["properties"]["fixed_length_mm"]["x-solidcraft-visible-when"],
-            json!({ "field": "action", "eq": "fit_fixed_length" })
+        // 3) Verify fixed_length_mm is hidden outside fit_fixed_length via dialog_hook
+        let (dlg_add_res, _) = host::with_mock_host(
+            |cmd, _args| match cmd {
+                "storage.get" => Ok(json!({ "document": { "harnesses": {} } }).to_string()),
+                _ => Ok(json!({}).to_string()),
+            },
+            || {
+                let d1: Value = serde_json::from_str(&update_dialog_fields(
+                    "edit-route-points",
+                    &json!({ "action": "add_and_move" }).to_string(),
+                )?).unwrap();
+                let d2: Value = serde_json::from_str(&update_dialog_fields(
+                    "edit-route-points",
+                    &json!({ "action": "fit_fixed_length" }).to_string(),
+                )?).unwrap();
+                assert_eq!(d1["fixed_length_mm"]["visible"], json!(false));
+                assert_eq!(d2["fixed_length_mm"]["visible"], json!(true));
+                Ok::<(), PluginError>(())
+            },
         );
+        dlg_add_res.expect("dynamic fixed_length_mm visibility check must pass");
+    }
+
+    #[test]
+    fn test_v110_docking_panel_refresh_select_forms_open_and_design_listener() {
+        let select_calls: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
+        let sel_ref = select_calls.clone();
+        let saved = json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 4,
+                        "bundle_od_mm": 6.9,
+                        "measured_length_mm": 250.4,
+                        "estimated_cut_length_mm": 350.4,
+                        "overall_status": "PASS",
+                        "terminal_finish": "ring_terminal",
+                        "terminal_end_finish": "none",
+                        "all_bodies": ["Harness_R1_Body", "Harness_R1_RingS"],
+                        "sleeves": [{ "kind": "braided_mesh", "body": "H_R1_Braid" }]
+                    },
+                    "H_R2": {
+                        "harness_id": "H_R2",
+                        "wire_spec": "kiv_16sq",
+                        "wire_count": 1,
+                        "bundle_od_mm": 7.8,
+                        "measured_length_mm": 120.0,
+                        "estimated_cut_length_mm": 220.0,
+                        "overall_status": "WARN",
+                        "terminal_finish": "vg95234_angle90",
+                        "terminal_end_finish": "pin_terminal",
+                        "all_bodies": ["Harness_R2_Body"],
+                        "sleeves": []
+                    }
+                }
+            }
+        });
+        let saved_ref = Rc::new(RefCell::new(saved));
+        let sr = saved_ref.clone();
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "storage.get" => Ok(sr.borrow().to_string()),
+                    "select.set" => {
+                        sel_ref.borrow_mut().push(v);
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    other => panic!("unexpected panel cmd: {other}"),
+                }
+            },
+            || {
+                // 1) Open panel from ribbon -> shows panel + pushes table rows
+                let r_open: Value = serde_json::from_str(&execute_entry("open-harness-panel", "{}")?).unwrap();
+                assert_eq!(r_open["ok"], json!(true));
+                assert_eq!(r_open["count"], json!(2));
+                assert_eq!(r_open["selected"], json!("H_R1"));
+                let vis = host::take_mock_panel_vis();
+                assert_eq!(vis, vec![("harness-manager".to_string(), true)]);
+                let ui_updates = host::take_mock_ui_data();
+                assert!(!ui_updates.is_empty());
+                let last_data = &ui_updates.last().unwrap().1;
+                assert!(last_data.iter().any(|d| d.path == "/harnesses/0/id" && d.value == host::UiValue::Text("H_R1".into())));
+                assert!(last_data.iter().any(|d| d.path == "/harnesses/1/id" && d.value == host::UiValue::Text("H_R2".into())));
+                assert!(last_data.iter().any(|d| d.path == "/sel/total_len" && d.value == host::UiValue::Number(370.4)));
+
+                // 2) Click row H_R2 in panel table -> select.set highlights Harness_R2_Body + updates pick marker
+                panel_mod::on_ui_event(host::HostUiEvent {
+                    panel: "harness-manager".to_string(),
+                    event: host::UiEventKind::Select,
+                    path: "/harnesses".to_string(),
+                    row: Some("H_R2".to_string()),
+                    value: None,
+                })?;
+                let r_sel: Value = serde_json::from_str(&execute_entry("open-harness-panel", "{}")?).unwrap();
+                assert_eq!(r_sel["selected"], json!("H_R2"));
+
+                // 3) Click all 4 toolbar action buttons -> forms::open pre-populated with H_R2!
+                for (btn_entry, expected_form) in [
+                    ("panel-open-edit", "edit-harness"),
+                    ("panel-open-route", "edit-route-points"),
+                    ("panel-open-sleeve", "add-sleeve-cover"),
+                    ("panel-open-delete", "delete-harness"),
+                ] {
+                    let r_btn: Value = serde_json::from_str(&execute_entry(btn_entry, "{}")?).unwrap();
+                    assert_eq!(r_btn["ok"], json!(true));
+                    assert_eq!(r_btn["selected"], json!("H_R2"));
+                    assert_eq!(r_btn["target_entry"], json!(expected_form));
+                    assert_eq!(r_btn["form_opened"], json!(true));
+                }
+                let forms = host::take_mock_forms_opened();
+                assert_eq!(forms.len(), 4);
+                assert_eq!(forms[0].0, "edit-harness");
+                assert!(forms[0].1.contains("\"H_R2\""));
+                assert_eq!(forms[1].0, "edit-route-points");
+                assert_eq!(forms[2].0, "add-sleeve-cover");
+                assert_eq!(forms[3].0, "delete-harness");
+
+                // 4) Read-only design.changed listener refreshes panel without select.set or show_panel
+                let _ = host::take_mock_panel_vis();
+                let _ = host::take_mock_ui_data();
+                let r_sync: Value = serde_json::from_str(&execute_entry("sync-harness-panel", r#"{"design":{"document_id":"d1","revision":"2"}}"#)?).unwrap();
+                assert_eq!(r_sync["ok"], json!(true));
+                assert_eq!(r_sync["count"], json!(2));
+                assert!(host::take_mock_panel_vis().is_empty(), "read listener must not force panel visibility");
+                assert!(!host::take_mock_ui_data().is_empty(), "read listener must refresh table data");
+
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("v1.1.0 docking panel lifecycle test must pass");
+        let sels = select_calls.borrow();
+        assert!(!sels.is_empty(), "clicking row in panel must call select.set");
+        assert_eq!(sels[0]["items"][0]["name"], json!("Harness_R2_Body"));
+    }
+
+    #[test]
+    fn test_v110_3d_drag_straight_lead_fix_swatches_and_spiral_wrap() {
+        let fixed_entities: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let fix_ref = fixed_entities.clone();
+        let assigned_colors: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let col_ref = assigned_colors.clone();
+        let saved: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({ "document": { "harnesses": {} } })));
+        let sr = saved.clone();
+        let next_sk = Rc::new(RefCell::new(10u64));
+        let sk_ref = next_sk.clone();
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(sr.borrow().to_string()),
+                    "storage.patch" => {
+                        if let Some(hm) = v.pointer("/patch/harnesses").and_then(|x| x.as_object()) {
+                            let mut d = sr.borrow_mut();
+                            for (k, val) in hm {
+                                d["document"]["harnesses"][k] = val.clone();
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = { let mut n = sk_ref.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id }).to_string())
+                    }
+                    "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" | "sketch.circle.center" | "sketch.line" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.constraint.fix" => {
+                        let ents: Vec<String> = v["entities"].as_array().unwrap()
+                            .iter().filter_map(|x| x.as_str().map(String::from)).collect();
+                        fix_ref.borrow_mut().push(ents);
+                        Ok(json!({ "result": { "fixed": true, "changed": 4 } }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 2 }).to_string()),
+                    "solid.pipe" | "solid.extrude" => Ok(json!({ "feature": 500, "created_bodies": [v["body_name"]] }).to_string()),
+                    "appearance.assign" => {
+                        if let Some(c) = v.get("color").and_then(|x| x.as_str()) {
+                            if let Some(bs) = v.get("bodies").and_then(|x| x.as_array()) {
+                                for b in bs.iter().filter_map(|x| x.as_str()) {
+                                    col_ref.borrow_mut().push((b.to_string(), c.to_string()));
+                                }
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "browser.visibility" => Ok(json!({ "ok": true }).to_string()),
+                    "construct.plane.offset" | "construct.plane.three_points" | "construct.plane.along_path" => {
+                        Ok(json!({ "plane": "P1" }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                let r0: Value = serde_json::from_str(&execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "type": "vertex", "body": "Frame", "point": [0.0, 0.0, 10.0] },
+                            { "type": "vertex", "body": "Frame", "point": [200.0, 0.0, 10.0] }
+                        ],
+                        "wire_spec": "kiv_2.5sq",
+                        "wire_count": 1,
+                        "jacket_color": "blue",
+                        "terminal_finish": "ring_terminal"
+                    }).to_string(),
+                )?).unwrap();
+                let hid = r0["harness_id"].as_str().unwrap().to_string();
+                assert_eq!(r0["jacket_color"], json!("blue"));
+
+                // Open 3D drag edit sketch -> must call sketch.constraint.fix on w1.0 / w1.end!
+                let r_show: Value = serde_json::from_str(&execute_entry(
+                    "edit-route-points",
+                    &json!({ "harness_id": hid, "action": "show_edit_sketch", "lock_ends": true }).to_string(),
+                )?).unwrap();
+                assert!(!r_show["locked_lead_points"].as_array().unwrap().is_empty());
+
+                // Apply 3D helical spiral wrap sleeve in orange swatch
+                let r_sw: Value = serde_json::from_str(&execute_entry(
+                    "add-sleeve-cover",
+                    &json!({
+                        "harness_id": hid,
+                        "sleeve_kind": "spiral_wrap",
+                        "sleeve_color": "orange",
+                        "start_pct": 15.0,
+                        "end_pct": 85.0
+                    }).to_string(),
+                )?).unwrap();
+                assert_eq!(r_sw["sleeve_kind"], json!("spiral_wrap"));
+                assert_eq!(r_sw["sleeve_color"], json!("orange"));
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("v1.1.0 lead fix + swatch + spiral wrap test must pass");
+        let fixes = fixed_entities.borrow();
+        assert!(!fixes.is_empty(), "sketch.constraint.fix must be invoked on show_edit_sketch");
+        assert!(fixes[0].iter().any(|e| e == "w1.0"), "must fix start control point w1.0 with dot syntax: {:?}", fixes[0]);
+        let cols = assigned_colors.borrow();
+        assert!(cols.iter().any(|(_, c)| c == "#1a73e8"), "jacket_color=blue must apply #1a73e8");
+        assert!(cols.iter().any(|(_, c)| c == "#f97316"), "sleeve_color=orange must apply #f97316");
+    }
+
+    #[test]
+    fn test_v110_obstacle_auto_avoidance_via_classify_points() {
+        let classify_calls: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+        let cc_ref = classify_calls.clone();
+        let final_spline_pts: Rc<RefCell<Vec<[f64; 3]>>> = Rc::new(RefCell::new(Vec::new()));
+        let fsp_ref = final_spline_pts.clone();
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": ["ObstacleBox", "Harness_R1_Old"] }).to_string()),
+                    "inspect.classify_points" => {
+                        *cc_ref.borrow_mut() += 1;
+                        assert_eq!(v["body"], json!("ObstacleBox"));
+                        // Box obstacle: x in [40..80], y in [-15..15], z in [0..30]
+                        let pts = v["points"].as_array().unwrap();
+                        let results: Vec<Value> = pts.iter().map(|pt| {
+                            let x = pt[0].as_f64().unwrap();
+                            let y = pt[1].as_f64().unwrap();
+                            let z = pt[2].as_f64().unwrap();
+                            if (40.0..=80.0).contains(&x) && (-15.0..=15.0).contains(&y) && (0.0..=30.0).contains(&z) {
+                                json!({ "class": "inside" })
+                            } else {
+                                json!({ "class": "outside" })
+                            }
+                        }).collect();
+                        Ok(json!({ "body": "ObstacleBox", "results": results }).to_string())
+                    }
+                    "sketch.create3d" => Ok(json!({ "sketch": 42 }).to_string()),
+                    "sketch.spline3d" | "sketch.spline3d.control_point" => {
+                        let pts: Vec<[f64; 3]> = v["points"].as_array().unwrap()
+                            .iter().map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap(), p[2].as_f64().unwrap()]).collect();
+                        *fsp_ref.borrow_mut() = pts;
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 0 }).to_string()),
+                    "solid.pipe" => Ok(json!({ "feature": 43, "created_bodies": [v["body_name"]] }).to_string()),
+                    "appearance.assign" | "storage.patch" => Ok(json!({ "ok": true }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                let r: Value = serde_json::from_str(&execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "type": "vertex", "body": "Base", "point": [0.0, 0.0, 15.0] },
+                            { "type": "vertex", "body": "Base", "point": [120.0, 0.0, 15.0] }
+                        ],
+                        "start_stub_mm": 0.0,
+                        "end_stub_mm": 0.0,
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "avoid_obstacles": true
+                    }).to_string(),
+                )?).unwrap();
+                assert_eq!(r["avoid_obstacles"], json!(true));
+                assert_eq!(r["obstacles_checked"], json!(1));
+                assert!(r["obstacles_avoided"].as_u64().unwrap() >= 1, "must deflect around ObstacleBox");
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("v1.1.0 obstacle auto-avoidance test must pass");
+        assert!(*classify_calls.borrow() >= 2, "must query inspect.classify_points");
+        let pts = final_spline_pts.borrow();
+        assert!(pts.len() >= 3, "detour waypoint must be inserted: {:?}", *pts);
+        // At least one interior detour point must clear the box (z > 30 or |y| > 15)
+        assert!(
+            pts[1..pts.len() - 1].iter().any(|p| p[2] > 30.0 || p[1].abs() > 15.0),
+            "detour point must escape ObstacleBox boundary: {:?}", *pts
+        );
+    }
+
+    #[test]
+    fn test_v110_multi_wire_bunch_and_dress_shared_run_with_spiral_wrap() {
+        let saved: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({ "document": { "harnesses": {} } })));
+        let sr = saved.clone();
+        let live_bodies: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let lb = live_bodies.clone();
+        let next_id = Rc::new(RefCell::new(100u64));
+        let nid = next_id.clone();
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": *lb.borrow(), "timeline": [] }).to_string()),
+                    "storage.get" => Ok(sr.borrow().to_string()),
+                    "storage.patch" => {
+                        if let Some(hm) = v.pointer("/patch/harnesses").and_then(|x| x.as_object()) {
+                            let mut d = sr.borrow_mut();
+                            for (k, val) in hm {
+                                d["document"]["harnesses"][k] = val.clone();
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "sketch.create3d" => {
+                        let id = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id }).to_string())
+                    }
+                    "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 0 }).to_string()),
+                    "solid.pipe" => {
+                        let id = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        if let Some(bn) = v["body_name"].as_str() {
+                            lb.borrow_mut().push(bn.to_string());
+                        }
+                        Ok(json!({ "feature": id, "created_bodies": [v["body_name"]] }).to_string())
+                    }
+                    "appearance.assign" | "timeline.delete" | "body.remove" | "browser.visibility" => {
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                let w1: Value = serde_json::from_str(&execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "type": "vertex", "body": "P", "point": [0.0, -10.0, 10.0] },
+                            { "type": "vertex", "body": "P", "point": [160.0, -10.0, 10.0] }
+                        ],
+                        "start_stub_mm": 0.0, "end_stub_mm": 0.0,
+                        "wire_spec": "kiv_1.5sq", "wire_count": 1
+                    }).to_string(),
+                )?).unwrap();
+                let w2: Value = serde_json::from_str(&execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "type": "vertex", "body": "P", "point": [0.0, 10.0, 10.0] },
+                            { "type": "vertex", "body": "P", "point": [160.0, 10.0, 10.0] }
+                        ],
+                        "start_stub_mm": 0.0, "end_stub_mm": 0.0,
+                        "wire_spec": "kiv_1.5sq", "wire_count": 1
+                    }).to_string(),
+                )?).unwrap();
+                let id1 = w1["harness_id"].as_str().unwrap().to_string();
+                let id2 = w2["harness_id"].as_str().unwrap().to_string();
+                let pair = format!("{id1}, {id2}");
+
+                // 1) Bunch both wires side-by-side in parallel lanes
+                let rb: Value = serde_json::from_str(&execute_entry(
+                    "edit-route-points",
+                    &json!({ "harness_id": pair, "action": "bunch_wires" }).to_string(),
+                )?).unwrap();
+                assert_eq!(rb["mode"], json!("bunch_wires"));
+                assert_eq!(rb["bunched_ids"].as_array().unwrap().len(), 2);
+                let lanes = rb["lane_offsets_mm"].as_array().unwrap();
+                assert!((lanes[0].as_f64().unwrap() + lanes[1].as_f64().unwrap()).abs() < 1e-6);
+                assert!((lanes[1].as_f64().unwrap() - lanes[0].as_f64().unwrap() - 3.6).abs() < 0.2);
+
+                // 2) Dress the detected shared parallel run with 3D helical spiral wrap in yellow!
+                let rd: Value = serde_json::from_str(&execute_entry(
+                    "edit-route-points",
+                    &json!({
+                        "harness_id": pair,
+                        "action": "dress_shared_run",
+                        "dress_style": "spiral_wrap",
+                        "dress_color": "yellow"
+                    }).to_string(),
+                )?).unwrap();
+                assert_eq!(rd["mode"], json!("dress_shared_run"));
+                assert_eq!(rd["dress_style"], json!("spiral_wrap"));
+                assert!(rd["shared_intervals"].as_u64().unwrap() >= 1);
+                assert!(!rd["bodies"].as_array().unwrap().is_empty());
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("v1.1.0 multi-wire bunch & dress_shared_run test must pass");
+    }
+
+    #[test]
+    fn test_v110_own_component_lifecycle_and_guaranteed_error_restore() {
+        let comp_events: Rc<RefCell<Vec<(String, Value)>>> = Rc::new(RefCell::new(Vec::new()));
+        let ce1 = comp_events.clone();
+
+        // 1) Normal success path: component.create -> build -> component.activate(0)
+        let (ok_res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "component.create" => {
+                        ce1.borrow_mut().push(("create".into(), v));
+                        Ok(json!({ "component": 77 }).to_string())
+                    }
+                    "component.activate" => {
+                        ce1.borrow_mut().push(("activate".into(), v));
+                        Ok(json!({ "active": 0 }).to_string())
+                    }
+                    "sketch.create3d" => Ok(json!({ "sketch": 10 }).to_string()),
+                    "sketch.spline3d" => Ok(json!({ "curves": ["w1"] }).to_string()),
+                    "sketch.finish" => Ok(json!({ "profiles": 0 }).to_string()),
+                    "solid.pipe" => Ok(json!({ "feature": 11, "created_bodies": [v["body_name"]] }).to_string()),
+                    "appearance.assign" | "storage.patch" => Ok(json!({ "ok": true }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                let r: Value = serde_json::from_str(&execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "type": "vertex", "body": "P", "point": [0.0, 0.0, 0.0] },
+                            { "type": "vertex", "body": "P", "point": [100.0, 0.0, 0.0] }
+                        ],
+                        "start_stub_mm": 0.0, "end_stub_mm": 0.0,
+                        "own_component": true
+                    }).to_string(),
+                )?).unwrap();
+                assert_eq!(r["own_component"], json!(true));
+                assert_eq!(r["component_id"], json!(77));
+                Ok::<(), PluginError>(())
+            },
+        );
+        ok_res.expect("own_component success path must pass");
+        {
+            let evs = comp_events.borrow();
+            assert_eq!(evs.len(), 2);
+            assert_eq!(evs[0].0, "create");
+            assert_eq!(evs[0].1["activate"], json!(true));
+            assert_eq!(evs[1].0, "activate");
+            assert_eq!(evs[1].1["component"], json!(0));
+        }
+
+        // 2) Error path: solid.pipe fails -> RAII Drop MUST still restore component.activate(0)!
+        let err_events: Rc<RefCell<Vec<(String, Value)>>> = Rc::new(RefCell::new(Vec::new()));
+        let ce2 = err_events.clone();
+        let (err_res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "component.create" => {
+                        ce2.borrow_mut().push(("create".into(), v));
+                        Ok(json!({ "component": 88 }).to_string())
+                    }
+                    "component.activate" => {
+                        ce2.borrow_mut().push(("activate".into(), v));
+                        Ok(json!({ "active": 0 }).to_string())
+                    }
+                    "sketch.create3d" => Ok(json!({ "sketch": 10 }).to_string()),
+                    "sketch.spline3d" => Ok(json!({ "curves": ["w1"] }).to_string()),
+                    "sketch.finish" => Ok(json!({ "profiles": 0 }).to_string()),
+                    "solid.pipe" => Err(PluginError::CommandFailed(CommandFailure {
+                        command: "solid.pipe".into(),
+                        reason: "simulated sweep error".into(),
+                    })),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "type": "vertex", "body": "P", "point": [0.0, 0.0, 0.0] },
+                            { "type": "vertex", "body": "P", "point": [100.0, 0.0, 0.0] }
+                        ],
+                        "start_stub_mm": 0.0, "end_stub_mm": 0.0,
+                        "own_component": true
+                    }).to_string(),
+                )
+            },
+        );
+        assert!(err_res.is_err(), "simulated pipe error must propagate");
+        let evs2 = err_events.borrow();
+        assert_eq!(evs2.len(), 2, "Drop guard must still restore root component on error");
+        assert_eq!(evs2[1].0, "activate");
+        assert_eq!(evs2[1].1["component"], json!(0));
     }
 }

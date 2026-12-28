@@ -97,6 +97,8 @@ struct HarnessParams {
     group_bodies: bool,
     #[serde(default)]
     group_timeline: bool,
+    #[serde(default)]
+    own_component: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -337,6 +339,12 @@ struct AutoSplineParams {
     core_terminals_spec: String,
     #[serde(default)]
     custom_wire_spec_id: String,
+    #[serde(default = "default_auto")]
+    jacket_color: String,
+    #[serde(default)]
+    avoid_obstacles: bool,
+    #[serde(default)]
+    own_component: bool,
     #[serde(default)]
     hide_helper_sketches: bool,
     #[serde(default)]
@@ -453,6 +461,10 @@ struct EditHarnessParams {
     clamp_pitch_mm: f64,
     #[serde(default = "default_true")]
     delete_old_body: bool,
+    #[serde(default = "default_auto")]
+    jacket_color: String,
+    #[serde(default)]
+    own_component: bool,
     #[serde(default)]
     hide_helper_sketches: bool,
     #[serde(default)]
@@ -5476,6 +5488,302 @@ pub(crate) fn resolve_end_termination_mount(
     Ok(out)
 }
 
+/// v1.1.0 독립 컴포넌트(`own_component`) RAII 스코프 가드:
+/// 활성화 시 `component.create`로 전용 컴포넌트를 만들고 활성화하며,
+/// 정상 완료 또는 에러 조기 반환 시 `Drop`에서 반드시 루트 컴포넌트(`0`)를 복원합니다.
+pub(crate) struct ComponentScope {
+    pub component_id: Option<Value>,
+    active: bool,
+}
+
+impl ComponentScope {
+    pub fn enter(enabled: bool, name: &str, in_preview: bool) -> Self {
+        if !enabled || in_preview {
+            return Self {
+                component_id: None,
+                active: false,
+            };
+        }
+        match run_cmd(
+            "component.create",
+            json!({ "name": name, "parent": "root", "activate": true }),
+        ) {
+            Ok(res) => {
+                let cid = res
+                    .get("component")
+                    .or_else(|| res.get("id"))
+                    .cloned();
+                log_msg(
+                    Level::Info,
+                    &format!("[Harness-Component] 독립 컴포넌트 생성·활성화: {name}"),
+                );
+                Self {
+                    component_id: cid,
+                    active: true,
+                }
+            }
+            Err(e) => {
+                log_msg(
+                    Level::Warn,
+                    &format!("[Harness-Component] 독립 컴포넌트 생성 건너뜀({name}): {e:?}"),
+                );
+                Self {
+                    component_id: None,
+                    active: false,
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ComponentScope {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = run_cmd("component.activate", json!({ "component": 0 }));
+            self.active = false;
+        }
+    }
+}
+
+fn is_harness_or_helper_body_name(name: &str) -> bool {
+    name.starts_with("Harness_")
+        || name.starts_with("WH_")
+        || name.starts_with("VG95234_")
+        || name.starts_with("Flat_")
+        || name.starts_with("H_R")
+}
+
+/// v1.1.0 `inspect.classify_points` 기반 3D 장애물 자동 회피:
+/// 씬의 솔리드 바디(하네스/커넥터 제외, 최대 12개)에 대해 경로 내부 샘플점을 정밀 판정하고,
+/// `inside`/`on` 충돌 구간이 발견되면 법선/외곽 방향(+Z 우선)으로 외경 반경+여유(3.5mm)만큼 우회 경유점을 삽입합니다.
+fn avoid_scene_obstacles(
+    spline_pts: &mut Vec<[f64; 3]>,
+    use_control: bool,
+    bundle_od: f64,
+) -> (usize, usize) {
+    if spline_pts.len() < 2 {
+        return (0, 0);
+    }
+    let Ok(doc) = run_cmd("document.inspect", json!({ "bodies": "names" })) else {
+        return (0, 0);
+    };
+    let mut obstacle_bodies: Vec<String> = Vec::new();
+    if let Some(arr) = doc.get("bodies").and_then(|v| v.as_array()) {
+        for item in arr {
+            let bname = item
+                .as_str()
+                .or_else(|| item.get("name").and_then(|v| v.as_str()));
+            if let Some(bn) = bname.filter(|s| !s.is_empty() && !is_harness_or_helper_body_name(s)) {
+                if !obstacle_bodies.iter().any(|x| x == bn) {
+                    obstacle_bodies.push(bn.to_string());
+                    if obstacle_bodies.len() >= 12 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if obstacle_bodies.is_empty() {
+        return (0, 0);
+    }
+
+    let clearance = (bundle_od * 0.5 + 3.5).clamp(4.0, 35.0);
+    let mut total_hits = 0usize;
+    let mut mesh_skip: HashSet<String> = HashSet::new();
+
+    for _pass in 0..3 {
+        let kind = if use_control && spline_pts.len() >= 3 {
+            "control_spline_3d"
+        } else {
+            "auto_spline_3d"
+        };
+        let (samples, cum_s) = sample_centerline_for_kind(spline_pts, kind);
+        let total_len = cum_s.last().copied().unwrap_or(0.0);
+        if samples.len() < 2 || total_len < 6.0 {
+            break;
+        }
+        // 시작/끝 단자 진입부(각 10%)를 제외한 중앙 80% 구간을 24등분 샘플링
+        let n_probe = 24usize;
+        let mut probe_pts: Vec<[f64; 3]> = Vec::with_capacity(n_probe);
+        for k in 0..n_probe {
+            let frac = 0.10 + 0.80 * (k as f64) / ((n_probe - 1) as f64);
+            let s_tgt = total_len * frac;
+            let mut idx = 0usize;
+            while idx + 1 < cum_s.len() && cum_s[idx + 1] < s_tgt {
+                idx += 1;
+            }
+            let ni = (idx + 1).min(samples.len() - 1);
+            let den = (cum_s[ni] - cum_s[idx]).max(1e-6);
+            let lt = ((s_tgt - cum_s[idx]) / den).clamp(0.0, 1.0);
+            probe_pts.push([
+                samples[idx][0] + (samples[ni][0] - samples[idx][0]) * lt,
+                samples[idx][1] + (samples[ni][1] - samples[idx][1]) * lt,
+                samples[idx][2] + (samples[ni][2] - samples[idx][2]) * lt,
+            ]);
+        }
+
+        let probe_json: Vec<Value> = probe_pts
+            .iter()
+            .map(|q| json!([q[0], q[1], q[2]]))
+            .collect();
+        let mut detours: Vec<(f64, [f64; 3])> = Vec::new();
+
+        for bname in &obstacle_bodies {
+            if mesh_skip.contains(bname) {
+                continue;
+            }
+            let res = match run_cmd(
+                "inspect.classify_points",
+                json!({ "body": bname, "points": probe_json }),
+            ) {
+                Ok(v) => v,
+                Err(_) => {
+                    mesh_skip.insert(bname.clone());
+                    continue;
+                }
+            };
+            let Some(results) = res.get("results").and_then(|v| v.as_array()) else {
+                continue;
+            };
+
+            let mut i = 0usize;
+            while i < results.len().min(probe_pts.len()) {
+                let cls = results[i].get("class").and_then(|v| v.as_str()).unwrap_or("outside");
+                if cls == "outside" {
+                    i += 1;
+                    continue;
+                }
+                let run_start = i;
+                let mut hint_normal: Option<[f64; 3]> = None;
+                while i < results.len().min(probe_pts.len()) {
+                    let c = results[i].get("class").and_then(|v| v.as_str()).unwrap_or("outside");
+                    if c == "outside" {
+                        break;
+                    }
+                    if c == "on" && hint_normal.is_none() {
+                        hint_normal = results[i].get("normal").and_then(parse_vec3);
+                    }
+                    i += 1;
+                }
+                let run_end = i - 1;
+                let mid_idx = (run_start + run_end) / 2;
+                let p_mid = probe_pts[mid_idx];
+                let prev_p = probe_pts[run_start.saturating_sub(1)];
+                let next_p = probe_pts[(run_end + 1).min(probe_pts.len() - 1)];
+                let t_hat = vec_norm(vec_sub(next_p, prev_p)).unwrap_or([1.0, 0.0, 0.0]);
+
+                // 6개 직교 탈출 후보 방향 (+Z / 면법선 우선) × 4단계 거리 배치 검사
+                let mut dirs: Vec<[f64; 3]> = Vec::new();
+                if let Some(hn) = hint_normal.and_then(vec_norm) {
+                    dirs.push(hn);
+                }
+                let up_ref = if t_hat[2].abs() < 0.85 {
+                    [0.0, 0.0, 1.0]
+                } else {
+                    [0.0, 1.0, 0.0]
+                };
+                if let Some(side) = vec_norm(vec_cross(t_hat, up_ref)) {
+                    let up = vec_norm(vec_cross(side, t_hat)).unwrap_or(up_ref);
+                    dirs.push(up);
+                    dirs.push(side);
+                    dirs.push(vec_scale(side, -1.0));
+                    dirs.push(vec_scale(up, -1.0));
+                }
+                if !dirs.iter().any(|d| d[2] > 0.9) {
+                    dirs.push([0.0, 0.0, 1.0]);
+                }
+
+                let radii = [clearance, clearance * 2.0, clearance * 3.5, clearance * 6.0];
+                let mut cand_pts: Vec<[f64; 3]> = Vec::with_capacity(dirs.len() * radii.len());
+                for &r in &radii {
+                    for &d in &dirs {
+                        cand_pts.push(vec_add(p_mid, vec_scale(d, r)));
+                    }
+                }
+                let cand_json: Vec<Value> = cand_pts
+                    .iter()
+                    .map(|q| json!([q[0], q[1], q[2]]))
+                    .collect();
+
+                let mut chosen_pt = vec_add(p_mid, vec_scale(dirs[0], clearance * 2.0));
+                if let Ok(cres) = run_cmd(
+                    "inspect.classify_points",
+                    json!({ "body": bname, "points": cand_json }),
+                ) {
+                    if let Some(carr) = cres.get("results").and_then(|v| v.as_array()) {
+                        for (ci, item) in carr.iter().enumerate() {
+                            if item.get("class").and_then(|v| v.as_str()) == Some("outside") {
+                                if let Some(&q) = cand_pts.get(ci) {
+                                    // 탈출 경계에서 외경 여유(clearance)만큼 한 걸음 더 밖으로 확보
+                                    let dir_idx = ci % dirs.len();
+                                    chosen_pt = vec_add(q, vec_scale(dirs[dir_idx], bundle_od * 0.5 + 1.5));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let run_frac = 0.10 + 0.80 * (mid_idx as f64) / ((n_probe - 1) as f64);
+                detours.push((run_frac, chosen_pt));
+                total_hits += 1;
+            }
+        }
+
+        if detours.is_empty() {
+            break;
+        }
+        // 진행 순서대로 정렬해 기존 경유점에 우회점 삽입 (기존 내부점이 가까우면 이동)
+        detours.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        for (_frac, q) in detours {
+            // 가장 가까운 세그먼트에 삽입
+            let mut best_seg = 0usize;
+            let mut best_d2 = f64::INFINITY;
+            for si in 0..spline_pts.len().saturating_sub(1) {
+                let a = spline_pts[si];
+                let b = spline_pts[si + 1];
+                let ab = vec_sub(b, a);
+                let l2 = vec_dot(ab, ab).max(1e-9);
+                let t = (vec_dot(vec_sub(q, a), ab) / l2).clamp(0.0, 1.0);
+                let proj = vec_add(a, vec_scale(ab, t));
+                let diff = vec_sub(q, proj);
+                let d2 = vec_dot(diff, diff);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_seg = si;
+                }
+            }
+            if best_seg + 1 < spline_pts.len()
+                && spline_pts.len() > 2
+                && best_seg > 0
+                && dist3(spline_pts[best_seg], q) < clearance * 1.1
+            {
+                spline_pts[best_seg] = q;
+            } else {
+                spline_pts.insert(best_seg + 1, q);
+            }
+        }
+        *spline_pts = dedup_preserve_endpoints(spline_pts, 1.5);
+    }
+
+    let checked_count = obstacle_bodies.len().saturating_sub(mesh_skip.len());
+    if total_hits > 0 {
+        log_msg(
+            Level::Info,
+            &format!(
+                "[Harness-Auto] 3D 장애물 자동 회피(inspect.classify_points): {checked_count}개 바디 검사 → 충돌 {total_hits}곳 우회 완료 (여유 {clearance:.1}mm)"
+            ),
+        );
+    } else {
+        log_msg(
+            Level::Info,
+            &format!(
+                "[Harness-Auto] 3D 장애물 자동 회피(inspect.classify_points): {checked_count}개 바디 검사 → 경로 간섭 없음"
+            ),
+        );
+    }
+    (checked_count, total_hits)
+}
+
 fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
     let in_preview = is_preview_mode();
     let allow_single_preview = in_preview && p.preview_markers;
@@ -6350,6 +6658,25 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         }
     }
 
+    // v1.1.0: `inspect.classify_points` 기반 3D 장애물 자동 회피 (`avoid_obstacles`)
+    let mut obstacles_avoided_hits = 0usize;
+    let mut obstacles_checked_bodies = 0usize;
+    if p.avoid_obstacles && p.create_pipe && spline_pts.len() >= 2 {
+        let (checked, hits) = avoid_scene_obstacles(&mut spline_pts, use_control, bundle_od);
+        obstacles_checked_bodies = checked;
+        obstacles_avoided_hits = hits;
+        if hits > 0 && spline_pts.len() >= 3 {
+            use_control = true;
+        }
+    }
+
+    // v1.1.0: 독립 컴포넌트 모드(`own_component`): RAII 가드로 종료/에러 시 루트 컴포넌트(0) 복원 보장
+    let comp_scope = ComponentScope::enter(
+        p.own_component,
+        &format!("H_R{run_id} · {tag}"),
+        in_preview,
+    );
+
     // 1) 발급된 run_id로 3D 스케치 및 스플라인 작성
     let sk_name = format!("Harness3D_R{run_id}_{tag}");
     let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_name }))?;
@@ -6671,6 +6998,18 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         hide_sketches_in_browser(&built.owned_sketches);
     }
 
+    // v1.1.0: 사용자 지정 외피 색상(`jacket_color`, x-solidcraft-swatch) 적용
+    if let Some(jhex) = crate::specs::resolve_swatch_color_hex(&p.jacket_color) {
+        let tgt_b = built
+            .jacket_body
+            .as_deref()
+            .unwrap_or(built.primary_body.as_str());
+        let _ = run_cmd("appearance.assign", json!({ "bodies": [tgt_b], "color": jhex }));
+    }
+
+    let created_component_id = comp_scope.component_id.clone();
+    drop(comp_scope);
+
     let actual_body = built.primary_body.clone();
     let hollowed = built.hollowed;
     let clamps_created = built.clamps.clone();
@@ -6742,7 +7081,13 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         "bend_status": bend_status,
         "overall_status": overall_status,
         "hollowed": hollowed,
-        "clamps": clamps_created
+        "clamps": clamps_created,
+        "jacket_color": p.jacket_color,
+        "avoid_obstacles": p.avoid_obstacles,
+        "obstacles_checked": obstacles_checked_bodies,
+        "obstacles_avoided": obstacles_avoided_hits,
+        "own_component": p.own_component,
+        "component_id": created_component_id
     });
     let base_wp_json: Vec<Value> = resolved.iter().map(|r| json!(r.point)).collect();
     save_harness_record_inner(
@@ -6792,6 +7137,10 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             "jacket_wall_mm": p.jacket_wall_mm,
             "strip_spread_mm": p.strip_spread_mm,
             "assign_colors": p.assign_colors,
+            "jacket_color": p.jacket_color,
+            "avoid_obstacles": p.avoid_obstacles,
+            "own_component": p.own_component,
+            "component_id": created_component_id,
             "terminal_finish": p.terminal_finish,
             "terminal_end_finish": p.terminal_end_finish,
             "multi_core_end_mode": p.multi_core_end_mode,
@@ -7346,6 +7695,7 @@ fn route_harness(p: &HarnessParams) -> Result<String, PluginError> {
             let run_id = next_harness_run_id();
             let req_body = format!("Harness_R{run_id}_{tag}_Edge");
             let hid = format!("H_R{run_id}");
+            let _comp_scope = ComponentScope::enter(p.own_component, &format!("{hid} · {tag}"), in_preview);
             let term_opts = TerminalOptions {
                 start_finish: &p.terminal_finish,
                 end_finish: &p.terminal_end_finish,
@@ -7593,6 +7943,7 @@ fn route_harness(p: &HarnessParams) -> Result<String, PluginError> {
             let run_id = next_harness_run_id();
             let req_body = format!("Harness_R{run_id}_{tag}_Sk{sk_label}");
             let hid = format!("H_R{run_id}");
+            let _comp_scope = ComponentScope::enter(p.own_component, &format!("{hid} · {tag}"), in_preview);
             let term_opts = TerminalOptions {
                 start_finish: &p.terminal_finish,
                 end_finish: &p.terminal_end_finish,
@@ -9187,6 +9538,11 @@ pub(crate) fn update_harness_dialog_fields(
                     patch.insert("strip_spread_mm".to_string(), json!({ "default": sp.clamp(0.0, 50.0) }));
                 }
             }
+            if let Some(jc) = rec.get("jacket_color").and_then(|v| v.as_str()) {
+                if !jc.is_empty() {
+                    patch.insert("jacket_color".to_string(), json!({ "default": jc }));
+                }
+            }
             if let Some(ac) = rec.get("assign_colors").and_then(|v| v.as_bool()) {
                 patch.insert("assign_colors".to_string(), json!({ "default": ac }));
             }
@@ -9965,11 +10321,23 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         b
     };
 
-    // 단심 인출선 고유 색상 유지
+    // 단심 인출선 고유 색상 및 사용자 지정 외피 색상(`jacket_color`) 적용
     if p.wire_count == 1 && p.assign_colors {
         if let Some(hex) = old_rec.get("core_color_hex").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
             let _ = run_cmd("appearance.assign", json!({ "bodies": [&built.primary_body], "color": hex }));
         }
+    }
+    let eff_jacket_color = if p.jacket_color != "auto" {
+        p.jacket_color.as_str()
+    } else {
+        old_rec.get("jacket_color").and_then(|v| v.as_str()).unwrap_or("auto")
+    };
+    if let Some(jhex) = crate::specs::resolve_swatch_color_hex(eff_jacket_color) {
+        let tgt_b = built
+            .jacket_body
+            .as_deref()
+            .unwrap_or(built.primary_body.as_str());
+        let _ = run_cmd("appearance.assign", json!({ "bodies": [tgt_b], "color": jhex }));
     }
 
     // 기존 보호 피복/슬리브가 있었다면 새 규격(외경)·경로에 맞춰 자동 재생성 (기존 삭제 시 피복 유실 방지)
@@ -10125,6 +10493,9 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "jacket_wall_mm": p.jacket_wall_mm,
         "strip_spread_mm": p.strip_spread_mm,
         "assign_colors": p.assign_colors,
+        "jacket_color": eff_jacket_color,
+        "own_component": p.own_component || old_rec.get("own_component").and_then(|v| v.as_bool()).unwrap_or(false),
+        "component_id": old_rec.get("component_id").cloned().unwrap_or(Value::Null),
         "terminal_finish": p.terminal_finish,
         "terminal_end_finish": p.terminal_end_finish,
         "multi_core_end_mode": saved_multi_mode,

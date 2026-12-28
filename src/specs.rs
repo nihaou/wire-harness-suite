@@ -560,6 +560,25 @@ pub fn evaluate_feasibility(
     (length_status, bend_status, overall_status)
 }
 
+/// `x-solidcraft-swatch` 색상 키를 표준 RGB Hex로 변환합니다 (`auto`/미지정은 `None`).
+pub fn resolve_swatch_color_hex(color_name: &str) -> Option<&'static str> {
+    match color_name.trim().to_ascii_lowercase().as_str() {
+        "black" | "bk" => Some("#232830"),
+        "gray" | "grey" | "gy" => Some("#7a828c"),
+        "white" | "wh" => Some("#f1f3f4"),
+        "red" | "rd" => Some("#d93025"),
+        "orange" | "og" => Some("#f97316"),
+        "yellow" | "yl" => Some("#f4b400"),
+        "green" | "gn" => Some("#1e8e3e"),
+        "blue" | "bl" => Some("#1a73e8"),
+        "purple" | "violet" | "pu" => Some("#8430ce"),
+        "brown" | "br" => Some("#795548"),
+        "pink" | "pk" => Some("#e91e63"),
+        "sky" | "sb" => Some("#03a9f4"),
+        _ => None,
+    }
+}
+
 // ============================================================================
 // 사용자 커스텀 전선 규격 관리 엔트리 (`manage-wire-specs`, user-storage@0.1)
 // ============================================================================
@@ -593,7 +612,9 @@ fn default_flex_m() -> f64 { 8.0 }
 fn default_weight() -> f64 { 18.0 }
 fn default_amp() -> f64 { 15.0 }
 
-pub(crate) fn update_manage_specs_dialog(_values_str: &str) -> Result<String, PluginError> {
+pub(crate) fn update_manage_specs_dialog(values_str: &str) -> Result<String, PluginError> {
+    let vals: Value = serde_json::from_str(values_str).unwrap_or_else(|_| json!({}));
+    let action = vals.get("action").and_then(|v| v.as_str()).unwrap_or("add_or_update");
     let custom = load_custom_wire_specs();
     let msg = if custom.is_empty() {
         format!("기본 규격 {}종 내장(0.5~240SQ) | 커스텀 없음", WIRE_TABLE.len())
@@ -609,7 +630,15 @@ pub(crate) fn update_manage_specs_dialog(_values_str: &str) -> Result<String, Pl
             names.join(", ")
         )
     };
-    Ok(json!({ "saved_specs_info": { "value": sanitize_dialog_text(&msg, 280) } }).to_string())
+    let is_add = action == "add_or_update";
+    let show_id = matches!(action, "add_or_update" | "delete");
+    let mut patch = serde_json::Map::new();
+    patch.insert("saved_specs_info".to_string(), json!({ "value": sanitize_dialog_text(&msg, 280) }));
+    patch.insert("spec_id".to_string(), json!({ "visible": show_id }));
+    for k in ["label", "od_mm", "fixed_bend_mult", "flexible_bend_mult", "weight_g_per_m", "ampacity_a", "shielded"] {
+        patch.insert(k.to_string(), json!({ "visible": is_add }));
+    }
+    Ok(Value::Object(patch).to_string())
 }
 
 pub(crate) fn execute_manage_specs(params: &str) -> Result<String, PluginError> {

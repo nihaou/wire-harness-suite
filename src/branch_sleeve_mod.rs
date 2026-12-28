@@ -49,6 +49,8 @@ struct AddSleeveParams {
     wall_thickness_mm: f64,
     #[serde(default)]
     add_ties_pitch_mm: f64,
+    #[serde(default = "default_auto")]
+    sleeve_color: String,
     #[serde(default)]
     hide_helper_sketches: bool,
 }
@@ -69,6 +71,7 @@ fn sleeve_style(kind: &str) -> (&'static str, &'static str, &'static str) {
         "panel_grommet" => ("Grommet", "#181b20", "패널 관통 그로밋"),
         "spot_tape_pitch" => ("SpotTape", "#1c1f24", "스팟 테이핑"),
         "ties_only" => ("CableTie", "#1a1c1e", "케이블타이"),
+        "spiral_wrap" => ("SpiralWrap", "#1f2328", "스파이럴 랩(나선)"),
         _ => ("Shrink", "#1f2328", "열수축 튜브"),
     }
 }
@@ -408,7 +411,7 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
     let map = load_harness_records();
     let mut patch = serde_json::Map::new();
     if matches!(action, "delete" | "delete_all") {
-        for fk in ["sleeve_kind", "start_pct", "end_pct", "wall_thickness_mm", "add_ties_pitch_mm", "hide_helper_sketches"] {
+        for fk in ["sleeve_kind", "sleeve_color", "start_pct", "end_pct", "wall_thickness_mm", "add_ties_pitch_mm", "hide_helper_sketches"] {
             patch.insert(fk.to_string(), json!({ "visible": false }));
         }
     }
@@ -720,9 +723,95 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
     let base_od = rec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(8.0);
     let wall = p.wall_thickness_mm.clamp(0.2, 10.0);
     let sleeve_od = base_od + 2.0 * wall;
-    let (tag, color_hex, label_ko) = sleeve_style(&p.sleeve_kind);
+    let (tag, default_color_hex, label_ko) = sleeve_style(&p.sleeve_kind);
+    let color_hex = crate::specs::resolve_swatch_color_hex(&p.sleeve_color).unwrap_or(default_color_hex);
     let run_id = next_harness_run_id();
     let sk_name = format!("Harness3D_R{run_id}_{tag}_SleeveSk");
+
+    if p.sleeve_kind == "spiral_wrap" {
+        let req_body = format!("{hid}_{tag}_R{run_id}");
+        let (spiral_body, mut new_feats, new_sketches) =
+            crate::route_edit_mod::build_helical_spiral_wrap_body(
+                &span_pts,
+                base_od,
+                (base_od * 1.15).clamp(8.0, 22.0),
+                color_hex,
+                &req_body,
+                &sk_name,
+            )?;
+        if p.hide_helper_sketches {
+            hide_sketches_in_browser(&new_sketches);
+        }
+        let new_bodies = vec![spiral_body.clone()];
+        let mut sleeves: Vec<Value> = rec
+            .get("sleeves")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let entry_val = json!({
+            "kind": p.sleeve_kind,
+            "label": label_ko,
+            "color": p.sleeve_color,
+            "start_pct": lo_pct,
+            "end_pct": hi_pct,
+            "wall_mm": wall,
+            "sleeve_od_mm": sleeve_od,
+            "body": spiral_body,
+            "bodies": new_bodies,
+            "features": new_feats,
+            "sketches": new_sketches
+        });
+        sleeves.push(entry_val);
+        let mut all_b: Vec<String> = rec
+            .get("all_bodies")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        if !all_b.contains(&spiral_body) {
+            all_b.push(spiral_body.clone());
+        }
+        let mut owned_f: Vec<u64> = rec
+            .get("owned_features")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
+            .unwrap_or_default();
+        for f in new_feats.drain(..) {
+            push_unique_u64(&mut owned_f, f);
+        }
+        let mut owned_s: Vec<Value> = rec
+            .get("owned_sketches")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for s in &new_sketches {
+            push_unique_val(&mut owned_s, s);
+        }
+        if !in_preview {
+            rec["all_bodies"] = json!(all_b);
+            rec["owned_features"] = json!(owned_f);
+            rec["owned_sketches"] = json!(owned_s);
+            rec["sleeves"] = json!(sleeves);
+            save_harness_record_inner(&hid, rec, in_preview);
+        }
+        log_msg(
+            Level::Info,
+            &format!(
+                "[Harness-Sleeve] {hid} 3D 나선형 스파이럴 랩 적용 완료: {spiral_body} ({lo_pct:.0}%~{hi_pct:.0}%)"
+            ),
+        );
+        return Ok(json!({
+            "status": "ok",
+            "mode": "add_sleeve_cover",
+            "harness_id": hid,
+            "sleeve_kind": p.sleeve_kind,
+            "sleeve_color": p.sleeve_color,
+            "body": spiral_body,
+            "bodies": [spiral_body],
+            "replaced_index": replaced_idx_1based,
+            "replaced_features_deleted": replaced_feats_deleted
+        })
+        .to_string());
+    }
 
     let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_name }))?;
     let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
@@ -1072,6 +1161,8 @@ struct BranchHarnessParams {
     #[serde(default)]
     group_timeline: bool,
     #[serde(default)]
+    own_component: bool,
+    #[serde(default)]
     to_port: String,
 }
 
@@ -1103,10 +1194,34 @@ fn count_used_branch_cores(parent_rec: &Value) -> u32 {
 }
 
 fn resolve_branch_core_color(core_color: &str, core_idx: usize) -> (&'static str, &'static str) {
-    let key = core_color.trim().to_ascii_uppercase();
-    if !key.is_empty() && key != "AUTO" {
-        if let Some(&(tag, hex)) = CORE_PALETTE.iter().find(|&&(t, _)| t == key) {
+    let raw = core_color.trim();
+    if !raw.is_empty() && !raw.eq_ignore_ascii_case("auto") {
+        let up = raw.to_ascii_uppercase();
+        if let Some(&(tag, hex)) = CORE_PALETTE.iter().find(|&&(t, _)| t == up) {
             return (tag, hex);
+        }
+        let mapped_tag = match raw.to_ascii_lowercase().as_str() {
+            "red" => Some("RED"),
+            "black" => Some("BLK"),
+            "green" => Some("GRN"),
+            "white" => Some("WHT"),
+            "yellow" => Some("YEL"),
+            "blue" => Some("BLU"),
+            "orange" => Some("ORN"),
+            "brown" => Some("BRN"),
+            "purple" => Some("VIO"),
+            "gray" | "grey" => Some("GRY"),
+            "pink" => Some("PNK"),
+            "sky" => Some("SKY"),
+            _ => None,
+        };
+        if let Some(t) = mapped_tag {
+            if let Some(&(tag, hex)) = CORE_PALETTE.iter().find(|&&(pt, _)| pt == t) {
+                return (tag, hex);
+            }
+            if let Some(hex) = crate::specs::resolve_swatch_color_hex(raw) {
+                return (t, hex);
+            }
         }
     }
     CORE_PALETTE[core_idx % CORE_PALETTE.len()]
@@ -1127,6 +1242,19 @@ pub(crate) fn update_branch_dialog_fields(values_str: &str) -> Result<String, Pl
     let pct = vals.get("branch_at_pct").and_then(|v| v.as_f64()).unwrap_or(50.0).clamp(5.0, 95.0);
     let map = load_harness_records();
     let mut patch = serde_json::Map::new();
+    let wc_val = vals.get("wire_count").and_then(|v| v.as_u64()).unwrap_or(1);
+    let tfin = vals.get("terminal_finish").and_then(|v| v.as_str()).unwrap_or("none");
+    let eorient = vals.get("end_term_orient").and_then(|v| v.as_str()).unwrap_or("auto");
+    let show_orient = matches!(tfin, "ring_terminal" | "fork_terminal" | "vg95234_angle90");
+    let is_vg = is_vg95234_finish(tfin);
+    patch.insert("branch_at_pct".to_string(), json!({ "visible": matches!(attach_mode, "mid_branch" | "splice_1_to_n") }));
+    patch.insert("core_color".to_string(), json!({ "visible": wc_val == 1 }));
+    patch.insert("end_term_orient".to_string(), json!({ "visible": show_orient }));
+    patch.insert("end_term_angle_deg".to_string(), json!({ "visible": show_orient && eorient == "custom" }));
+    patch.insert("ring_bolt_size".to_string(), json!({ "visible": matches!(tfin, "ring_terminal" | "fork_terminal") }));
+    patch.insert("vg_conn_kind".to_string(), json!({ "visible": is_vg }));
+    patch.insert("vg_shell_size".to_string(), json!({ "visible": is_vg }));
+    patch.insert("strip_end".to_string(), json!({ "visible": wc_val >= 2 }));
     if let Some((hid, rec)) = resolve_harness_selection(&parent_sel, manual_id, &map) {
         let len = rec.get("measured_length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let wc = rec.get("wire_count").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
@@ -1250,6 +1378,12 @@ pub(crate) fn execute_branch_harness(params: &str) -> Result<String, PluginError
     let req_r = find_wire_resolved(&p.wire_spec)
         .map(|w| w.req_radius_mm(branch_od, "fixed", 0.0))
         .unwrap_or(branch_od * 4.0);
+
+    let _comp_scope = crate::harness_mod::ComponentScope::enter(
+        p.own_component,
+        &format!("H_R{run_id} · Branch"),
+        in_preview,
+    );
 
     // 도착 끝단 단자/커넥터 장착면 자동 감지 + 링/핀/VG95234 정밀 정렬
     let n_dest = dest_wps.len();
