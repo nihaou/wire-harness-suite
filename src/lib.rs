@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.2.1, SolidCraft 0.76.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.2.2, SolidCraft 0.76.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -119,7 +119,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.2.1");
+        assert_eq!(manifest["version"], "1.2.2");
         assert_eq!(manifest["min_host_version"], "0.76.0");
         assert_eq!(manifest["$defs"]["z"]["default"], json!(1), "wire_count default must be 1");
         assert_eq!(manifest["$defs"]["n"]["default"], json!("none"), "terminal_finish default must be none");
@@ -7635,5 +7635,119 @@ mod tests {
             },
         );
         res.expect("v1.2.1 vertical pin terminal bend radius & edit rebuild test must pass");
+    }
+
+    #[test]
+    fn test_v122_compact_35mm_6hole_flange_pin_to_ring_no_kink() {
+        use crate::strip_engine::{compute_min_curvature_radius, sample_centerline_for_kind};
+
+        let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({ "document": { "harnesses": {}, "connectors": {} } })));
+        let sr = saved_doc.clone();
+        let next_sk = Rc::new(RefCell::new(900u64));
+        let nsk = next_sk.clone();
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "model.faces" => Ok(json!({
+                        "body": "Flange",
+                        "faces": [{ "index": 0, "surface_type": "plane", "centroid": [0.0, 0.0, 10.0], "plane_normal": [0.0, 0.0, 1.0] }]
+                    }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": ["Flange"], "timeline": [], "sketches": [] }).to_string()),
+                    "storage.get" => Ok(sr.borrow().to_string()),
+                    "storage.patch" => {
+                        if let Some(hm) = v.pointer("/patch/harnesses").and_then(|x| x.as_object()) {
+                            let mut d = sr.borrow_mut();
+                            for (k, val) in hm {
+                                d["document"]["harnesses"][k] = val.clone();
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = { let mut n = nsk.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d.control_point" | "sketch.spline3d" | "sketch.line3d" | "sketch.circle.center" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" => Ok(json!({ "feature": 950, "created_bodies": [v["body_name"]] }).to_string()),
+                    "construct.plane.offset" | "construct.plane.three_points" | "construct.plane.along_path" => {
+                        Ok(json!({ "plane": "P1" }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                // Exact 35mm bolt-circle 6-hole flange from user's screenshot:
+                // WP1 (front hole, red pin_terminal +Z) -> WP2 (35mm away) -> WP3 (35mm away) -> WP4 (back-left ring_terminal)
+                let r: Value = serde_json::from_str(&execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "type": "vertex", "body": "Flange", "point": [0.0, -35.0, 10.0] },
+                            { "type": "vertex", "body": "Flange", "point": [30.31, -17.5, 10.0] },
+                            { "type": "vertex", "body": "Flange", "point": [30.31, 17.5, 10.0] },
+                            { "type": "vertex", "body": "Flange", "point": [-30.31, 17.5, 10.0] }
+                        ],
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "routing_duty": "radius_mm",
+                        "bend_radius_mm": 20.0,
+                        "terminal_finish": "pin_terminal",
+                        "terminal_end_finish": "ring_terminal",
+                        "auto_bend_radius": true
+                    }).to_string(),
+                )?).unwrap();
+                let hid = r["harness_id"].as_str().unwrap().to_string();
+                let cpts: Vec<[f64; 3]> = saved_doc.borrow()["document"]["harnesses"][&hid]["cable_points"]
+                    .as_array().unwrap().iter()
+                    .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap(), p[2].as_f64().unwrap()]).collect();
+                let (samples, _) = sample_centerline_for_kind(&cpts, "control_spline_3d");
+                let (r_min, worst_pt) = compute_min_curvature_radius(&samples).expect("must have finite curvature");
+                assert!(
+                    r_min >= 10.0,
+                    "35mm 6-hole flange pin->ring route must smoothly arch over pin exit (no 3mm kink!), got R_min={r_min:.2}mm at {worst_pt:?}, cpts={cpts:?}"
+                );
+                // Also test edit-harness changing radius from 20mm -> 10mm -> 25mm
+                let r_sm: Value = serde_json::from_str(&execute_entry(
+                    "edit-harness",
+                    &json!({
+                        "harness_id": hid,
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "routing_duty": "radius_mm",
+                        "bend_radius_mm": 8.0,
+                        "terminal_finish": "pin_terminal",
+                        "terminal_end_finish": "ring_terminal",
+                        "mid_bulge_mode": "keep"
+                    }).to_string(),
+                )?).unwrap();
+                let r_sm_min = r_sm["est_min_r_mm"].as_f64().unwrap();
+                let r_lg: Value = serde_json::from_str(&execute_entry(
+                    "edit-harness",
+                    &json!({
+                        "harness_id": hid,
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "routing_duty": "radius_mm",
+                        "bend_radius_mm": 25.0,
+                        "terminal_finish": "pin_terminal",
+                        "terminal_end_finish": "ring_terminal",
+                        "mid_bulge_mode": "keep"
+                    }).to_string(),
+                )?).unwrap();
+                let r_lg_min = r_lg["est_min_r_mm"].as_f64().unwrap();
+                assert!(
+                    r_lg_min > r_sm_min + 2.0 && r_lg_min >= 10.0,
+                    "edit-harness on 35mm flange must widen pin exit bend: 8mm->{r_sm_min:.2}mm vs 25mm->{r_lg_min:.2}mm"
+                );
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("v1.2.2 compact 35mm 6-hole flange pin-to-ring test must pass");
     }
 }

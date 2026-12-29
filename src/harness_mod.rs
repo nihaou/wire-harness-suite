@@ -3192,14 +3192,16 @@ fn build_bend_aware_lead_points(
         }
     }
 
-    // 직선 리드 길이(eff): 단자·커넥터 강제 진출 시 최소 직선 구간(min_stub)을 확보하되
-    // 불필요한 상단 돌출을 만들지 않고 곧바로 req_r_mm 접선 원호로 진입합니다.
+    // 직선 리드 길이(eff): 단자·커넥터 강제 진출 시 최소 직선 구간(min_stub == Q3)을 확보하되
+    // 수직 핀단자처럼 다음 경유점과 수직·반대 방향(dot <= 0.35)으로 진출할 때는
+    // 수평 스팬(span*0.44)으로 수직 리드를 잘라 T1과 Q3가 어긋나는 문제를 원천 방지합니다.
     let desired = if is_forced {
         min_stub.max(base_stub.min(min_stub * 1.15))
     } else {
         base_stub
     };
-    let eff = if auto_clamp_stub {
+    let forward_align = vec_dot(exit_dir, to_nbr);
+    let eff = if auto_clamp_stub && (!is_forced || forward_align > 0.35) {
         let max_safe = (span * 0.44).max(min_stub.min(span * 0.48));
         desired.min(max_safe)
     } else {
@@ -4698,7 +4700,7 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                     e_lead,
                     dir_s,
                     dir_e,
-                    if auto_bend_radius { min_bend_r } else { 0.0 },
+                    min_bend_r,
                 );
                 let (jpts, use_ctrl) = match aligned {
                     Some(v) => v,
@@ -6474,8 +6476,10 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             let span2 = dist3(resolved[0].point, resolved[1].point);
             let eff_s = if sforc { smin.max(start_stub.min(smin * 1.15)) } else { start_stub };
             let eff_e = if eforc { emin.max(end_stub.min(emin * 1.15)) } else { end_stub };
-            let eff_s = if p.auto_clamp_stub { eff_s.min((span2 * 0.44).max(smin.min(span2 * 0.48))) } else { eff_s };
-            let eff_e = if p.auto_clamp_stub { eff_e.min((span2 * 0.44).max(emin.min(span2 * 0.48))) } else { eff_e };
+            let s_fwd = vec_norm(vec_sub(resolved[1].point, resolved[0].point)).map(|u| vec_dot(sdir, u)).unwrap_or(0.0);
+            let e_fwd = vec_norm(vec_sub(resolved[0].point, resolved[1].point)).map(|u| vec_dot(edir, u)).unwrap_or(0.0);
+            let eff_s = if p.auto_clamp_stub && (!sforc || s_fwd > 0.35) { eff_s.min((span2 * 0.44).max(smin.min(span2 * 0.48))) } else { eff_s };
+            let eff_e = if p.auto_clamp_stub && (!eforc || e_fwd > 0.35) { eff_e.min((span2 * 0.44).max(emin.min(span2 * 0.48))) } else { eff_e };
             let t1_s = vec_add(resolved[0].point, vec_scale(sdir, eff_s));
             let t1_e = vec_add(resolved[1].point, vec_scale(edir, eff_e));
             let d_t1 = dist3(t1_s, t1_e);
@@ -7160,7 +7164,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             route_kind_eff,
             false,
             false,
-            req_r_mm,
+            if p.auto_bend_radius { req_r_mm } else { 0.0 },
             true,
             &req_body,
             run_id,
@@ -10513,8 +10517,10 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                 let span2 = dist3(base_pts[0], base_pts[1]);
                 let es = if s_forced { s_min.max(saved_start_stub_mm.min(s_min * 1.15)) } else { saved_start_stub_mm };
                 let ee = if e_forced { e_min.max(saved_end_stub_mm.min(e_min * 1.15)) } else { saved_end_stub_mm };
-                let es = es.min((span2 * 0.44).max(s_min.min(span2 * 0.48)));
-                let ee = ee.min((span2 * 0.44).max(e_min.min(span2 * 0.48)));
+                let s_fwd = vec_norm(vec_sub(base_pts[1], base_pts[0])).map(|u| vec_dot(sd, u)).unwrap_or(0.0);
+                let e_fwd = vec_norm(vec_sub(base_pts[0], base_pts[1])).map(|u| vec_dot(ed, u)).unwrap_or(0.0);
+                let es = if !s_forced || s_fwd > 0.35 { es.min((span2 * 0.44).max(s_min.min(span2 * 0.48))) } else { es };
+                let ee = if !e_forced || e_fwd > 0.35 { ee.min((span2 * 0.44).max(e_min.min(span2 * 0.48))) } else { ee };
                 let t1_s = vec_add(base_pts[0], vec_scale(sd, es));
                 let t1_e = vec_add(base_pts[1], vec_scale(ed, ee));
                 let d_t1 = dist3(t1_s, t1_e);
@@ -10842,7 +10848,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
             edit_route_kind_for_sample,
             false,
             false,
-            req_r_mm,
+            if saved_auto_bend { req_r_mm } else { 0.0 },
             true,
             &req_body,
             run_id,

@@ -384,31 +384,59 @@ pub(crate) fn build_tangent_circle_arc_3d(
         return Vec::new();
     };
 
-    // 목표점이 원(중심 O = t1 + R*w, 반경 R) 바깥(D >= 1.12*R)에 있도록 정확한 물리 최대 반경 r_max 산출:
-    // a^2 + (b - R)^2 = (1.12 R)^2  =>  0.2544 R^2 + 2 b R - (a^2 + b^2) = 0
-    let k = 1.12_f64 * 1.12 - 1.0; // 0.2544
-    let r_max = (-b + (b * b + k * (a * a + b * b)).sqrt()) / k;
-    if !r_max.is_finite() || r_max < 1.2 {
+    // 목표점이 원(중심 O = t1 + R*w, 반경 R) 바깥에 있으면서
+    // 이탈 접선이 목표점 방향으로 전진(phi_t2 >= 0.18 rad, sweep <= 2.96 rad)하도록
+    // 물리적으로 가능한 최대 반경 r_arc(<= req_r_mm * 1.05)를 이진 탐색으로 산출합니다.
+    // (35mm 인접 6홀 플랜지처럼 아래쪽 근거리 경유점으로 수직 핀단자에서 내려갈 때도 절대 빈 배열로 포기하지 않음!)
+    let k = 1.10_f64 * 1.10 - 1.0; // 0.21
+    let r_geom_max = (-b + (b * b + k * (a * a + b * b)).sqrt()) / k;
+    if !r_geom_max.is_finite() || r_geom_max < 1.2 {
         return Vec::new();
     }
-    let r_floor = (pipe_r_mm * 1.15).max(1.2);
-    let r_eff = req_r_mm.min(r_max).max(r_floor.min(r_max));
-    // 3차 균일 B-스플라인의 내접 반경 수축(~5%)을 보정
-    let r_arc = (r_eff * 1.05).min(r_max);
+    let eval_sweep = |r: f64| -> Option<(f64, f64)> {
+        if r <= 0.5 {
+            return None;
+        }
+        let dx = b - r;
+        let dy = a;
+        let d_oc = (dx * dx + dy * dy).sqrt();
+        if d_oc <= r * 1.04 {
+            return None;
+        }
+        let phi_p = dy.atan2(dx);
+        let alpha = (r / d_oc).clamp(-1.0, 1.0).acos();
+        let phi_t2 = phi_p + alpha;
+        let sweep = std::f64::consts::PI - phi_t2;
+        if (0.15..=2.96).contains(&sweep) {
+            Some((phi_t2, sweep))
+        } else {
+            None
+        }
+    };
 
-    let dx = b - r_arc;
-    let dy = a;
-    let d_oc = (dx * dx + dy * dy).sqrt();
-    if d_oc <= r_arc * 1.03 {
-        return Vec::new();
-    }
-    let phi_p = dy.atan2(dx);
-    let alpha = (r_arc / d_oc).clamp(-1.0, 1.0).acos();
-    let phi_t2 = phi_p + alpha;
-    let sweep = std::f64::consts::PI - phi_t2;
-    if !(0.15..=2.98).contains(&sweep) {
-        return Vec::new();
-    }
+    let r_floor = (pipe_r_mm * 1.15).max(1.2);
+    let r_upper = (req_r_mm * 1.05).min(r_geom_max);
+    let (r_arc, phi_t2, sweep) = if let Some((pt2, sw)) = eval_sweep(r_upper) {
+        (r_upper, pt2, sw)
+    } else {
+        // r_upper에서 sweep > 2.96(원이 목표점보다 넓음)인 경우, 전진 접선을 만족하는 최대 반경을 이진 탐색
+        let mut lo = r_floor.min(b * 0.44).max(1.2);
+        let mut hi = r_upper;
+        let mut best: Option<(f64, f64, f64)> = eval_sweep(lo).map(|(p, s)| (lo, p, s));
+        for _ in 0..16 {
+            let mid = 0.5 * (lo + hi);
+            if let Some((p, s)) = eval_sweep(mid) {
+                best = Some((mid, p, s));
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        match best {
+            Some(v) => v,
+            None => return Vec::new(),
+        }
+    };
 
     let o_ctr = vec_add(t1, vec_scale(w, r_arc));
     let n_arc = ((sweep.to_degrees() / 22.0).ceil() as usize).clamp(3, 8);
@@ -592,11 +620,11 @@ pub(crate) fn build_terminal_aligned_control_points_with_bend(
         let (p_near, _, _, _) = eval_curve_frame(samples, cum_s, frames, mid_s0);
         let to_near = vec_sub(p_near, q_lead_s);
         let sharp_exit = vec_norm(to_near)
-            .map(|u| vec_dot(dir_s, u).clamp(-1.0, 1.0).acos().to_degrees() > 20.0)
+            .map(|u| vec_dot(dir_s, u).clamp(-1.0, 1.0).acos().to_degrees() > 26.0)
             .unwrap_or(false)
-            || dist3(q_lead_s, p_near) > (lead_s * 0.38).max(7.0);
+            || dist3(q_lead_s, p_near) > (lead_s * 0.45).max(9.0);
         if sharp_exit {
-            let s_aim = (mid_s0 + (eff_r * 1.45).clamp(12.0, 55.0)).min(0.5 * (mid_s0 + mid_s1).max(mid_s0));
+            let s_aim = (mid_s0 + (eff_r * 1.25).clamp(10.0, 42.0)).min(0.5 * (mid_s0 + mid_s1).max(mid_s0));
             let (p_aim, _, _, _) = eval_curve_frame(samples, cum_s, frames, s_aim);
             let probe_arc = build_tangent_circle_arc_3d(q_lead_s, dir_s, p_aim, eff_r, 1.5);
             if let Some(&first_a) = probe_arc.first() {
@@ -632,11 +660,11 @@ pub(crate) fn build_terminal_aligned_control_points_with_bend(
         let (p_near_e, _, _, _) = eval_curve_frame(samples, cum_s, frames, mid_s1);
         let to_near_e = vec_sub(p_near_e, q_lead_e);
         let sharp_exit_e = vec_norm(to_near_e)
-            .map(|u| vec_dot(dir_e, u).clamp(-1.0, 1.0).acos().to_degrees() > 20.0)
+            .map(|u| vec_dot(dir_e, u).clamp(-1.0, 1.0).acos().to_degrees() > 26.0)
             .unwrap_or(false)
-            || dist3(q_lead_e, p_near_e) > (lead_e * 0.38).max(7.0);
+            || dist3(q_lead_e, p_near_e) > (lead_e * 0.45).max(9.0);
         if sharp_exit_e {
-            let s_aim_e = (mid_s1 - (eff_r * 1.45).clamp(12.0, 55.0)).max(0.5 * (mid_s0 + mid_s1));
+            let s_aim_e = (mid_s1 - (eff_r * 1.25).clamp(10.0, 42.0)).max(0.5 * (mid_s0 + mid_s1));
             let (p_aim_e, _, _, _) = eval_curve_frame(samples, cum_s, frames, s_aim_e);
             let probe_e = build_tangent_circle_arc_3d(q_lead_e, dir_e, p_aim_e, eff_r, 1.5);
             if let Some(&first_ae) = probe_e.first() {
