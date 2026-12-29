@@ -1,10 +1,10 @@
-# SolidCraft 와이어 하네스 통합 스위트 (v1.2.4 · SolidCraft 0.76.0+)
+# SolidCraft 와이어 하네스 통합 스위트 (v1.2.5 · SolidCraft 0.76.0+)
 
 상용 와이어 하네스 전문 CAD(SOLIDWORKS Electrical 3D · Siemens Capital/NX · Creo Cabling · Zuken E3 · EPLAN Harness proD) 수준의 핵심 워크플로우를 **단일 SolidCraft 플러그인(`wire-harness-suite`)**으로 통합했습니다. **Model 리본의 1-클릭 원스톱 도킹 패널 버튼 + 4개 한글 드롭다운 그룹(`ribbon_groups`)**에서 총 32개 엔트리를 실행할 수 있습니다. *(최소 지원 호스트: **SolidCraft 0.76.0+**)*
 
 ## 설치 방법
 - **GitHub URL 설치 (권장 · 자동 업데이트 지원):** SolidCraft `Preferences > Plugins > Install from URL…` → `nihaou/wire-harness-suite`
-- **ZIP 수동 설치:** [Releases](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 `wire-harness-suite-1.2.4.zip` 다운로드 후 `Preferences > Plugins > Install plugin…`
+- **ZIP 수동 설치:** [Releases](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 `wire-harness-suite-1.2.5.zip` 다운로드 후 `Preferences > Plugins > Install plugin…`
 
 ## 포함된 엔트리 (원스톱 도킹 패널 + 4개 리본 그룹)
 - **하네스 관리 패널 (`open-harness-panel`)**: 팝업 없이 리본 1-클릭 즉시 열기 (`x-solidcraft-dialog: false`, `ui-v2` + `forms@0.1` + `design@0.1`)
@@ -12,6 +12,14 @@
 2. **2. 편집·피복·DRC** (6): `edit-harness`, `add-sleeve-cover`, `check-harness-drc`, `route-split-cores`, `add-branch-core`, `delete-harness`
 3. **3. BOM·전개도** (5): `create-formboard`, `export-harness-bom`, `inspect-harness`, `import-wire-netlist`, `manage-wire-specs`
 4. **4. 커넥터·클립** (5): `create-vg95234`, `register-port`, `mate-connectors`, `unmate-connectors`, `list-ports`
+
+## v1.2.5 중력 자연 안착(바닥 밀착 0.0mm) 물리 시뮬레이션 & 2단계 `전선 종류 → 선 굵기` 선택 (18종 · 181규격)
+- **중력 자연 안착 · 바닥 밀착 물리 엔진 (`drape_cable_with_gravity`)**:
+  - `안착·회피 방식` 기본값을 **`중력 자연 안착 (바닥 밀착 · 추천)`**으로, `바닥·장애물 이격 (mm)` 최소/기본값을 **`0.0 mm` (완전 밀착)**로 확장했습니다(`0~30 mm` 자유 설정, `중력 방향` `-Z/+Z/-Y/+Y/-X/+X` 선택).
+  - 탄성 굽힘 강성(`R_min`) + 중력 + `inspect.distance_to_body` 정밀 표면 접촉 투영 + 바닥 접선 평활화를 결합해, 수직 핀단자에서 자연스럽게 꺾여 내려온 전선이 **들뜸·S자 물결 없이 바닥면에 딱 밀착**하고 보스 외곽을 매끄럽게 감싸 돌아 링단자로 수평 진입합니다.
+- **2단계 `전선 종류` → `선 굵기` 동적 선택 (`x-solidcraft-choices: "hook"`) & 18종 181규격 대폭 확장**:
+  - 모든 배선·수정·분기·포트배선 다이얼로그에서 **`전선 종류` (`wire_family`)**를 먼저 고르면 **`선 굵기` (`wire_spec`)** 목록이 해당 종류의 규격으로 즉시 필터링되며, 종류를 바꿀 때 단면적(`mm²`)이 가장 비슷한 굵기로 자동 매칭됩니다.
+  - **18개 산업/자동차/항공/로봇/RF 전선 종류 (181규격 + Custom)**: `KIV(0.3~240SQ)`, `HIV(1.5~95SQ)`, `VCTF(0.5~5.5SQ)`, `TFR-CV/CV(1.5~120SQ)`, `CVV`, `CVVS(차폐)`, `UL1007(AWG30~16)`, `UL1015(AWG26~8)`, `UL1061(박육)`, `AWG(28~2/0)`, `AVSS(자동차 JIS)`, `FLRY(유럽 자동차 DIN)`, `Silicone(200℃ 초유연)`, `Teflon PTFE/FEP(260℃)`, `MIL-W-22759(군용·항공 경량)`, `LIYCY(편조 차폐)`, `Robot PUR(고굴곡 드래그체인)`, `Coax RG(RG316~213)`, `사용자 등록 규격(Custom)`.
 
 ## v1.2.4 데이텀 평면 생성 완전 제거 & 선택형 장애물 회피 (`회피할 장애물 선택` · 바닥 밀착/모서리 스침 자동 이격)
 - **데이텀(구성 평면) 생성 0건 달성**:

@@ -1276,6 +1276,7 @@ pub(crate) fn update_branch_dialog_fields(values_str: &str) -> Result<String, Pl
     patch.insert("vg_conn_kind".to_string(), json!({ "visible": is_vg }));
     patch.insert("vg_shell_size".to_string(), json!({ "visible": is_vg }));
     patch.insert("strip_end".to_string(), json!({ "visible": wc_val >= 2 }));
+    let mut rec_wire_spec: Option<String> = None;
     if let Some((hid, rec)) = resolve_harness_selection(&parent_sel, manual_id, &map) {
         let len = rec.get("measured_length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let wc = rec.get("wire_count").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
@@ -1285,7 +1286,7 @@ pub(crate) fn update_branch_dialog_fields(values_str: &str) -> Result<String, Pl
         let wspec = rec.get("wire_spec").and_then(|v| v.as_str()).unwrap_or("");
         patch.insert("parent_harness_id".to_string(), json!({ "value": hid }));
         if !wspec.is_empty() && find_wire_resolved(wspec).is_some() {
-            patch.insert("wire_spec".to_string(), json!({ "default": wspec }));
+            rec_wire_spec = Some(wspec.to_string());
         }
         let info = match attach_mode {
             "end_continue" => format!(
@@ -1315,6 +1316,7 @@ pub(crate) fn update_branch_dialog_fields(values_str: &str) -> Result<String, Pl
     }
     let p_choices = crate::harness_mod::build_harness_dropdown_choices(&map, None, manual_id, 80);
     crate::harness_mod::merge_field_choices(&mut patch, "parent_harness_id", p_choices, 80);
+    crate::specs::apply_wire_family_dialog_patch(&mut patch, &vals, rec_wire_spec.as_deref());
     Ok(Value::Object(patch).to_string())
 }
 
@@ -2425,6 +2427,7 @@ pub(crate) fn update_port_route_dialog_fields(values_str: &str) -> Result<String
     let t_choices = crate::harness_mod::build_port_dropdown_choices(&ports, None, t_man, 80);
     crate::harness_mod::merge_field_choices(&mut patch, "from_port_id", f_choices, 80);
     crate::harness_mod::merge_field_choices(&mut patch, "to_port_id", t_choices, 80);
+    crate::specs::apply_wire_family_dialog_patch(&mut patch, &vals, None);
     Ok(Value::Object(patch).to_string())
 }
 

@@ -350,6 +350,10 @@ struct AutoSplineParams {
     avoid_obstacles: bool,
     #[serde(default)]
     obstacle_targets: Vec<Value>,
+    #[serde(default = "default_obstacle_mode")]
+    obstacle_mode: String,
+    #[serde(default = "default_nz")]
+    gravity_dir: String,
     #[serde(default = "default_obstacle_clearance")]
     obstacle_clearance_mm: f64,
     #[serde(default)]
@@ -480,6 +484,10 @@ struct EditHarnessParams {
     avoid_obstacles: bool,
     #[serde(default)]
     obstacle_targets: Vec<Value>,
+    #[serde(default = "default_obstacle_mode")]
+    obstacle_mode: String,
+    #[serde(default = "default_nz")]
+    gravity_dir: String,
     #[serde(default = "default_obstacle_clearance")]
     obstacle_clearance_mm: f64,
     #[serde(default)]
@@ -521,6 +529,7 @@ fn default_strip_spread() -> f64 { 1.5 }
 fn default_terminal_len() -> f64 { 8.0 }
 fn default_terminal_straight_mm() -> f64 { 2.0 }
 fn default_obstacle_clearance() -> f64 { 2.5 }
+fn default_obstacle_mode() -> String { "avoid_only".to_string() }
 fn default_clamp_pitch() -> f64 { 80.0 }
 fn default_solid() -> String { "solid".to_string() }
 fn default_wire_mode() -> String { "wire".to_string() }
@@ -6124,9 +6133,9 @@ fn avoid_scene_obstacles(
         return (0, 0, Vec::new());
     }
 
-    let eff_clear = clearance_mm.clamp(0.5, 30.0);
-    let safe_margin = (bundle_od * 0.5 + eff_clear).clamp(1.2, 45.0);
-    let lift_base = safe_margin + 0.8;
+    let eff_clear = clearance_mm.clamp(0.0, 30.0);
+    let safe_margin = (bundle_od * 0.5 + eff_clear + 0.05).clamp(0.4, 45.0);
+    let lift_base = safe_margin + if eff_clear < 0.1 { 0.05 } else { 0.5 };
     let p_start_anchor = spline_pts[0];
     let p_end_anchor = *spline_pts.last().unwrap();
     let mut total_hits = 0usize;
@@ -6368,6 +6377,459 @@ fn avoid_scene_obstacles(
         );
     }
     (checked_count, total_hits, checked_bodies)
+}
+
+fn gravity_dir_vector(mode: &str) -> [f64; 3] {
+    match mode {
+        "pz" => [0.0, 0.0, 1.0],
+        "ny" => [0.0, -1.0, 0.0],
+        "py" => [0.0, 1.0, 0.0],
+        "nx" => [-1.0, 0.0, 0.0],
+        "px" => [1.0, 0.0, 0.0],
+        _ => [0.0, 0.0, -1.0],
+    }
+}
+
+fn resample_polyline_uniform(pts: &[[f64; 3]], count: usize) -> Vec<[f64; 3]> {
+    if pts.len() < 2 || count < 2 {
+        return pts.to_vec();
+    }
+    let mut cum: Vec<f64> = Vec::with_capacity(pts.len());
+    cum.push(0.0);
+    for w in pts.windows(2) {
+        cum.push(cum.last().copied().unwrap_or(0.0) + dist3(w[0], w[1]));
+    }
+    let total = *cum.last().unwrap_or(&0.0);
+    if total < 1e-6 {
+        return vec![pts[0], *pts.last().unwrap()];
+    }
+    let mut out = Vec::with_capacity(count);
+    for k in 0..count {
+        let s_tgt = total * (k as f64) / ((count - 1) as f64);
+        let mut idx = 0usize;
+        while idx + 1 < cum.len() && cum[idx + 1] < s_tgt {
+            idx += 1;
+        }
+        let ni = (idx + 1).min(pts.len() - 1);
+        let den = (cum[ni] - cum[idx]).max(1e-9);
+        let lt = ((s_tgt - cum[idx]) / den).clamp(0.0, 1.0);
+        out.push([
+            pts[idx][0] + (pts[ni][0] - pts[idx][0]) * lt,
+            pts[idx][1] + (pts[ni][1] - pts[idx][1]) * lt,
+            pts[idx][2] + (pts[ni][2] - pts[idx][2]) * lt,
+        ]);
+    }
+    out
+}
+
+/// v1.2.5 중력 자연 안착 + 바닥 밀착 물리 시뮬레이션(Discrete Elastic Rod + Gravity + Exact SDF Contact):
+/// - 양단 단자 직선 진출부(`start_stem_mm`, `end_stem_mm`)와 접선 방향을 100% 유지하면서,
+/// - 중력(`gravity_dir`)으로 전선을 바닥면까지 자연스럽게 내려 `OD/2 + clearance_mm (+ 0.05mm)` 위치에
+///   들뜸·물결(S-wave) 없이 완전 밀착시키고, 보스·벽면 외곽을 매끄럽게 감싸 돌아갑니다.
+/// - `inspect.distance_to_body`를 지원하지 않는 구버전 바디에서는 `None`을 반환해 기존 회피 엔진으로 폴백합니다.
+#[allow(clippy::too_many_arguments)]
+fn drape_cable_with_gravity(
+    guide_waypoints: &[[f64; 3]],
+    start_exit_dir: Option<[f64; 3]>,
+    start_stem_mm: f64,
+    end_exit_dir: Option<[f64; 3]>,
+    end_stem_mm: f64,
+    bundle_od: f64,
+    req_r_mm: f64,
+    explicit_bodies: &[String],
+    exclude_bodies: &HashSet<&str>,
+    clearance_mm: f64,
+    gravity_mode: &str,
+) -> Option<(Vec<[f64; 3]>, usize, usize, Vec<String>)> {
+    if guide_waypoints.len() < 2 {
+        return None;
+    }
+    let selective_mode = !explicit_bodies.is_empty();
+    let mut obstacle_bodies: Vec<String> = Vec::new();
+    if selective_mode {
+        for bn in explicit_bodies {
+            if !bn.is_empty() && !exclude_bodies.contains(bn.as_str()) && !obstacle_bodies.contains(bn) {
+                obstacle_bodies.push(bn.clone());
+            }
+        }
+    } else {
+        let doc = run_cmd("document.inspect", json!({ "bodies": "names" })).ok()?;
+        if let Some(arr) = doc.get("bodies").and_then(|v| v.as_array()) {
+            for item in arr {
+                let bname = item
+                    .as_str()
+                    .or_else(|| item.get("name").and_then(|v| v.as_str()));
+                if let Some(bn) = bname.filter(|s| {
+                    !s.is_empty()
+                        && !exclude_bodies.contains(*s)
+                        && !is_harness_or_helper_body_name(s)
+                }) {
+                    if !obstacle_bodies.iter().any(|x| x == bn) {
+                        obstacle_bodies.push(bn.to_string());
+                        if obstacle_bodies.len() >= 8 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if obstacle_bodies.is_empty() {
+        return None;
+    }
+
+    let eff_clear = clearance_mm.clamp(0.0, 30.0);
+    // 0.05mm 미세 커널 여유: 시각적으로 100% 바닥 밀착되면서 SMLib 접촉 자가간섭을 방지
+    let contact_r = (bundle_od * 0.5 + eff_clear + 0.05).max(0.35);
+    let g_hat = gravity_dir_vector(gravity_mode);
+    let start_tip = guide_waypoints[0];
+    let end_tip = *guide_waypoints.last().unwrap();
+    let s_dir = start_exit_dir.and_then(vec_norm);
+    let e_dir = end_exit_dir.and_then(vec_norm);
+    let has_s_stem = start_stem_mm > 1.0 && s_dir.is_some();
+    let has_e_stem = end_stem_mm > 1.0 && e_dir.is_some();
+
+    let p_s_exit = if has_s_stem {
+        vec_add(start_tip, vec_scale(s_dir.unwrap(), start_stem_mm))
+    } else {
+        start_tip
+    };
+    let p_e_exit = if has_e_stem {
+        vec_add(end_tip, vec_scale(e_dir.unwrap(), end_stem_mm))
+    } else {
+        end_tip
+    };
+
+    let mut init_poly: Vec<[f64; 3]> = Vec::with_capacity(guide_waypoints.len() + 2);
+    init_poly.push(p_s_exit);
+    for &wp in &guide_waypoints[1..guide_waypoints.len().saturating_sub(1)] {
+        if dist3(wp, start_tip) > (start_stem_mm * 0.65).max(2.0)
+            && dist3(wp, end_tip) > (end_stem_mm * 0.65).max(2.0)
+            && dist3(*init_poly.last().unwrap(), wp) > 1.0
+        {
+            init_poly.push(wp);
+        }
+    }
+    if dist3(*init_poly.last().unwrap(), p_e_exit) > 1.0 {
+        init_poly.push(p_e_exit);
+    }
+    if init_poly.len() < 2 {
+        return None;
+    }
+
+    let n_nodes = 22usize;
+    let mut nodes = resample_polyline_uniform(&init_poly, n_nodes);
+    if nodes.len() < 4 {
+        return None;
+    }
+
+    let mut dist_unsupported: HashSet<String> = HashSet::new();
+    let mut mesh_skip: HashSet<String> = HashSet::new();
+
+    // 1) 거리 API 지원 확인 + 보스/벽 내부 깊숙이 관통한 초기 노드 선행 탈출
+    let (init_hits, any_dist_api) = query_min_distance_across_bodies(
+        &obstacle_bodies,
+        &nodes[1..(n_nodes - 1)],
+        &mut dist_unsupported,
+        &mut mesh_skip,
+        contact_r,
+    );
+    if !any_dist_api {
+        return None;
+    }
+
+    let mut contact_events = 0usize;
+    for k in 0..(n_nodes - 2) {
+        let i = k + 1;
+        let hit = &init_hits[k];
+        if hit.min_dist.is_finite() && hit.min_dist < -0.5 {
+            let t_hat = vec_norm(vec_sub(nodes[i + 1], nodes[i - 1])).unwrap_or([1.0, 0.0, 0.0]);
+            nodes[i] = find_best_obstacle_escape_point(
+                nodes[i],
+                hit.closest,
+                hit.min_dist,
+                hit.exact_distance,
+                t_hat,
+                &obstacle_bodies,
+                &mut dist_unsupported,
+                &mut mesh_skip,
+                contact_r,
+                contact_r + 0.6,
+            );
+            contact_events += 1;
+        }
+    }
+
+    let init_chain_len: f64 = nodes.windows(2).map(|w| dist3(w[0], w[1])).sum();
+    let base_ds = (init_chain_len / ((n_nodes - 1) as f64)).max(2.0);
+    let min_ds = (base_ds * 0.55).max(1.5);
+    let max_ds = (base_ds * 1.45).max(min_ds + 1.5);
+    let eff_req_r = req_r_mm.clamp(bundle_od * 1.2, 80.0);
+
+    let mut on_contact: Vec<Option<[f64; 3]>> = vec![None; n_nodes];
+    let n_iters = if obstacle_bodies.len() <= 2 { 22usize } else { 16usize };
+
+    // 2) 중력 + 탄성 굽힘 강성 + 바닥 접선 평활화 + 정밀 SDF 접촉 투영 반복
+    for iter in 0..n_iters {
+        let frac = (iter as f64) / (n_iters as f64);
+        let step_g = 2.6 * (1.0 - 0.55 * frac);
+
+        for i in 1..(n_nodes - 1) {
+            let ws = if has_s_stem { ((i as f64) / 3.0).min(1.0) } else { 1.0 };
+            let we = if has_e_stem { (((n_nodes - 1 - i) as f64) / 3.0).min(1.0) } else { 1.0 };
+            nodes[i] = vec_add(nodes[i], vec_scale(g_hat, step_g * ws * we));
+        }
+
+        let mut next_nodes = nodes.clone();
+        for i in 1..(n_nodes - 1) {
+            let prev = nodes[i - 1];
+            let cur = nodes[i];
+            let next = nodes[i + 1];
+            let mut m_target = [
+                0.5 * (prev[0] + next[0]),
+                0.5 * (prev[1] + next[1]),
+                0.5 * (prev[2] + next[2]),
+            ];
+
+            if i == 1 && has_s_stem {
+                let ds0 = dist3(nodes[0], cur).max(min_ds);
+                let p_tan = vec_add(nodes[0], vec_scale(s_dir.unwrap(), ds0));
+                let w_tan = if vec_dot(s_dir.unwrap(), g_hat) < -0.5 { 0.42 } else { 0.55 };
+                m_target = [
+                    p_tan[0] * w_tan + m_target[0] * (1.0 - w_tan),
+                    p_tan[1] * w_tan + m_target[1] * (1.0 - w_tan),
+                    p_tan[2] * w_tan + m_target[2] * (1.0 - w_tan),
+                ];
+            } else if i == n_nodes - 2 && has_e_stem {
+                let dse = dist3(nodes[n_nodes - 1], cur).max(min_ds);
+                let p_tan = vec_add(nodes[n_nodes - 1], vec_scale(e_dir.unwrap(), dse));
+                let w_tan = if vec_dot(e_dir.unwrap(), g_hat) < -0.5 { 0.42 } else { 0.55 };
+                m_target = [
+                    p_tan[0] * w_tan + m_target[0] * (1.0 - w_tan),
+                    p_tan[1] * w_tan + m_target[1] * (1.0 - w_tan),
+                    p_tan[2] * w_tan + m_target[2] * (1.0 - w_tan),
+                ];
+            }
+
+            let r_loc = circumradius_3pts(prev, cur, next);
+            let tight_bend = r_loc.map(|r| r < eff_req_r).unwrap_or(false);
+            let alpha = if tight_bend { 0.44 } else { 0.28 };
+            let mut delta = vec_scale(vec_sub(m_target, cur), alpha);
+
+            // 바닥에 안착된 노드는 평활화가 위로 띄우지 못하도록 접선 평면으로 투영
+            if let Some(n_out) = on_contact[i] {
+                let vn = vec_dot(delta, n_out);
+                if vn > 0.0 && !r_loc.map(|r| r < eff_req_r * 0.55).unwrap_or(false) {
+                    delta = vec_sub(delta, vec_scale(n_out, vn));
+                }
+            }
+            next_nodes[i] = vec_add(cur, delta);
+        }
+        nodes = next_nodes;
+
+        for _ in 0..2 {
+            for i in 0..(n_nodes - 1) {
+                let diff = vec_sub(nodes[i + 1], nodes[i]);
+                let d = vec_len(diff);
+                if d < 1e-6 {
+                    continue;
+                }
+                let tgt = d.clamp(min_ds, max_ds);
+                if (d - tgt).abs() < 1e-4 {
+                    continue;
+                }
+                let corr = vec_scale(diff, (d - tgt) / d);
+                if i == 0 {
+                    nodes[i + 1] = vec_sub(nodes[i + 1], corr);
+                } else if i + 1 == n_nodes - 1 {
+                    nodes[i] = vec_add(nodes[i], corr);
+                } else {
+                    nodes[i] = vec_add(nodes[i], vec_scale(corr, 0.5));
+                    nodes[i + 1] = vec_sub(nodes[i + 1], vec_scale(corr, 0.5));
+                }
+            }
+        }
+
+        let (hits, _) = query_min_distance_across_bodies(
+            &obstacle_bodies,
+            &nodes[1..(n_nodes - 1)],
+            &mut dist_unsupported,
+            &mut mesh_skip,
+            contact_r,
+        );
+        for k in 0..(n_nodes - 2) {
+            let i = k + 1;
+            let hit = &hits[k];
+            if !hit.min_dist.is_finite() {
+                on_contact[i] = None;
+                continue;
+            }
+            if hit.min_dist < contact_r {
+                let n_out = if hit.exact_distance && hit.min_dist > 1e-4 {
+                    vec_norm(vec_sub(nodes[i], hit.closest)).unwrap_or_else(|| vec_neg(g_hat))
+                } else if hit.exact_distance && hit.min_dist < -1e-4 {
+                    vec_norm(vec_sub(hit.closest, nodes[i])).unwrap_or_else(|| vec_neg(g_hat))
+                } else {
+                    vec_neg(g_hat)
+                };
+                nodes[i] = vec_add(hit.closest, vec_scale(n_out, contact_r));
+                on_contact[i] = Some(n_out);
+                contact_events += 1;
+            } else if hit.min_dist <= contact_r + 0.45 {
+                on_contact[i] = vec_norm(vec_sub(nodes[i], hit.closest));
+            } else {
+                on_contact[i] = None;
+            }
+        }
+    }
+
+    // 3) 최종 순수 접촉 정밀 보정
+    let (final_hits, _) = query_min_distance_across_bodies(
+        &obstacle_bodies,
+        &nodes[1..(n_nodes - 1)],
+        &mut dist_unsupported,
+        &mut mesh_skip,
+        contact_r,
+    );
+    let mut grounded_count = 0usize;
+    for k in 0..(n_nodes - 2) {
+        let i = k + 1;
+        let hit = &final_hits[k];
+        if hit.min_dist.is_finite() {
+            if hit.min_dist < contact_r {
+                let n_out = if hit.exact_distance && hit.min_dist > 1e-4 {
+                    vec_norm(vec_sub(nodes[i], hit.closest)).unwrap_or_else(|| vec_neg(g_hat))
+                } else if hit.exact_distance && hit.min_dist < -1e-4 {
+                    vec_norm(vec_sub(hit.closest, nodes[i])).unwrap_or_else(|| vec_neg(g_hat))
+                } else {
+                    vec_neg(g_hat)
+                };
+                nodes[i] = vec_add(hit.closest, vec_scale(n_out, contact_r));
+                grounded_count += 1;
+            } else if hit.min_dist <= contact_r + 0.4 {
+                grounded_count += 1;
+            }
+        }
+    }
+
+    // 4) 최종 제어점 B-스플라인 조립
+    let mut ctrl: Vec<[f64; 3]> = Vec::with_capacity(n_nodes + 4);
+    ctrl.push(start_tip);
+    if has_s_stem && dist3(start_tip, p_s_exit) > 0.5 {
+        ctrl.push(p_s_exit);
+    }
+    let prot_s = ctrl.len();
+    for i in 1..(n_nodes - 1) {
+        let pt = nodes[i];
+        if dist3(*ctrl.last().unwrap(), pt) >= 2.0 && dist3(pt, p_e_exit) >= 2.0 {
+            ctrl.push(pt);
+        }
+    }
+    if has_e_stem && dist3(*ctrl.last().unwrap(), p_e_exit) > 0.5 && dist3(p_e_exit, end_tip) > 0.5 {
+        ctrl.push(p_e_exit);
+    }
+    let prot_e = if has_e_stem { 2 } else { 1 };
+    ctrl.push(end_tip);
+
+    // 5) 실제 평가 B-스플라인 곡선 2패스 보정 (볼록 보스 감싸기 시 볼록껍질 수축만 최소 보정)
+    let exempt_s = if has_s_stem { start_stem_mm.clamp(4.0, 28.0) } else { 3.5 };
+    let exempt_e = if has_e_stem { end_stem_mm.clamp(4.0, 28.0) } else { 3.5 };
+    for _ in 0..2 {
+        let (samples, cum_s) = sample_centerline_for_kind(&ctrl, "control_spline_3d");
+        let tot = cum_s.last().copied().unwrap_or(0.0);
+        if samples.len() < 4 || tot < 8.0 {
+            break;
+        }
+        let s_lo = exempt_s.min(tot * 0.25);
+        let s_hi = (tot - exempt_e).max(tot * 0.75);
+        if s_hi <= s_lo + 1.0 {
+            break;
+        }
+        let n_chk = 32usize;
+        let mut chk_pts = Vec::with_capacity(n_chk);
+        for k in 0..n_chk {
+            let s_t = s_lo + (s_hi - s_lo) * (k as f64) / ((n_chk - 1) as f64);
+            let mut idx = 0usize;
+            while idx + 1 < cum_s.len() && cum_s[idx + 1] < s_t {
+                idx += 1;
+            }
+            let ni = (idx + 1).min(samples.len() - 1);
+            let den = (cum_s[ni] - cum_s[idx]).max(1e-6);
+            let lt = ((s_t - cum_s[idx]) / den).clamp(0.0, 1.0);
+            chk_pts.push([
+                samples[idx][0] + (samples[ni][0] - samples[idx][0]) * lt,
+                samples[idx][1] + (samples[ni][1] - samples[idx][1]) * lt,
+                samples[idx][2] + (samples[ni][2] - samples[idx][2]) * lt,
+            ]);
+        }
+        let (chits, _) = query_min_distance_across_bodies(
+            &obstacle_bodies,
+            &chk_pts,
+            &mut dist_unsupported,
+            &mut mesh_skip,
+            contact_r,
+        );
+        let lo_c = prot_s.min(ctrl.len().saturating_sub(1));
+        let hi_c = ctrl.len().saturating_sub(prot_e);
+        if lo_c >= hi_c {
+            break;
+        }
+        let mut nudged = false;
+        let mut best_push: HashMap<usize, [f64; 3]> = HashMap::new();
+        for (q, hit) in chk_pts.iter().zip(chits.iter()) {
+            if !hit.min_dist.is_finite() || hit.min_dist >= contact_r - 0.08 {
+                continue;
+            }
+            if dist3(*q, start_tip) < exempt_s || dist3(*q, end_tip) < exempt_e {
+                continue;
+            }
+            let deficit = (contact_r - hit.min_dist) * 1.25;
+            let n_out = if hit.min_dist > 1e-4 {
+                vec_norm(vec_sub(*q, hit.closest)).unwrap_or_else(|| vec_neg(g_hat))
+            } else if hit.min_dist < -1e-4 {
+                vec_norm(vec_sub(hit.closest, *q)).unwrap_or_else(|| vec_neg(g_hat))
+            } else {
+                vec_neg(g_hat)
+            };
+            let push_v = vec_scale(n_out, deficit);
+            let mut near = lo_c;
+            let mut near_d = f64::INFINITY;
+            for ci in lo_c..hi_c {
+                let d = dist3(ctrl[ci], *q);
+                if d < near_d {
+                    near_d = d;
+                    near = ci;
+                }
+            }
+            let entry = best_push.entry(near).or_insert([0.0, 0.0, 0.0]);
+            if vec_len(push_v) > vec_len(*entry) {
+                *entry = push_v;
+            }
+            nudged = true;
+        }
+        if !nudged {
+            break;
+        }
+        for (ci, pv) in best_push {
+            ctrl[ci] = vec_add(ctrl[ci], pv);
+        }
+    }
+
+    let checked_bodies: Vec<String> = obstacle_bodies
+        .into_iter()
+        .filter(|b| !mesh_skip.contains(b))
+        .collect();
+    let checked_count = checked_bodies.len();
+    let mode_tag = if selective_mode { "선택 장애물" } else { "장면 전체" };
+    log_msg(
+        Level::Info,
+        &format!(
+            "[Harness-Gravity] 3D 중력 자연 안착({mode_tag}, 방향={gravity_mode}): {}개 바디({}) | 표면 밀착 노드 {grounded_count}개 · 이격 여유 {eff_clear:.1}mm (중심 {contact_r:.2}mm)",
+            checked_count,
+            checked_bodies.join(", ")
+        ),
+    );
+    Some((ctrl, checked_count, contact_events.max(grounded_count), checked_bodies))
 }
 
 fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
@@ -7162,8 +7624,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         }
     }
 
-    // v1.2.4: 선택 장애물(`obstacle_targets`) 우선 + 전체 자동 회피(`avoid_obstacles`)
-    // 장애물 바디/면을 직접 선택한 경우 체크박스 없이도 자동 활성화되어 해당 물체만 정밀 회피합니다.
+    // v1.2.5: 선택 장애물(`obstacle_targets`) 우선 + 중력 자연 안착(`gravity_flush`) / 단순 우회(`avoid_only`)
     let empty_exclude: HashSet<&str> = HashSet::new();
     let selected_obstacles = extract_obstacle_body_names(&p.obstacle_targets, &empty_exclude);
     let obstacle_avoid_active = !selected_obstacles.is_empty() || p.avoid_obstacles;
@@ -7171,67 +7632,108 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
     let mut obstacles_checked_bodies = 0usize;
     let mut active_obstacle_bodies: Vec<String> = selected_obstacles.clone();
     if obstacle_avoid_active && p.create_pipe && spline_pts.len() >= 2 {
-        let prot_s = if start_mount.min_stub_len > 0.5 && !start_lead_pts.is_empty() { 2 } else { 1 };
-        let prot_e = if end_mount.min_stub_len > 0.5 && !end_lead_pts.is_empty() { 2 } else { 1 };
-        let exempt_s = if start_mount.min_stub_len > 0.5 {
-            start_mount.min_stub_len.clamp(4.0, 28.0)
+        let s_exit_dir_opt = start_mount.exit_dir.or_else(|| start_exit_resolved.map(|(d, _, _)| d));
+        let e_exit_dir_opt = end_mount.exit_dir.or_else(|| end_exit_resolved.map(|(d, _, _)| d));
+        let s_stem_mm = if start_mount.min_stub_len > 0.5 {
+            start_mount.min_stub_len.clamp(4.0, 45.0)
         } else {
-            3.5
+            0.0
         };
-        let exempt_e = if end_mount.min_stub_len > 0.5 {
-            end_mount.min_stub_len.clamp(4.0, 28.0)
+        let e_stem_mm = if end_mount.min_stub_len > 0.5 {
+            end_mount.min_stub_len.clamp(4.0, 45.0)
         } else {
-            3.5
+            0.0
         };
-        let (checked, hits, bodies_used) = avoid_scene_obstacles(
-            &mut spline_pts,
-            use_control,
-            bundle_od,
-            &selected_obstacles,
-            &empty_exclude,
-            p.obstacle_clearance_mm,
-            prot_s,
-            prot_e,
-            exempt_s,
-            exempt_e,
-        );
-        obstacles_checked_bodies = checked;
-        obstacles_avoided_hits = hits;
-        if !selected_obstacles.is_empty() {
-            active_obstacle_bodies = bodies_used;
-        }
-        if hits > 0 && spline_pts.len() >= 3 {
-            use_control = true;
-            if p.auto_bend_radius && req_r_mm > 0.5 {
-                let mut prot: HashSet<usize> = HashSet::new();
-                if start_has_arc {
-                    for k in 1..=start_lead_pts.len().min(spline_pts.len().saturating_sub(2)) {
-                        prot.insert(k);
+
+        let draped = if p.obstacle_mode == "gravity_flush" {
+            let raw_guide: Vec<[f64; 3]> = resolved.iter().map(|r| r.point).collect();
+            drape_cable_with_gravity(
+                &raw_guide,
+                s_exit_dir_opt,
+                s_stem_mm,
+                e_exit_dir_opt,
+                e_stem_mm,
+                bundle_od,
+                req_r_mm,
+                &selected_obstacles,
+                &empty_exclude,
+                p.obstacle_clearance_mm,
+                &p.gravity_dir,
+            )
+        } else {
+            None
+        };
+
+        if let Some((draped_pts, checked, hits, bodies_used)) = draped {
+            spline_pts = draped_pts;
+            use_control = spline_pts.len() >= 3;
+            obstacles_checked_bodies = checked;
+            obstacles_avoided_hits = hits;
+            if !selected_obstacles.is_empty() {
+                active_obstacle_bodies = bodies_used;
+            }
+        } else {
+            let prot_s = if start_mount.min_stub_len > 0.5 && !start_lead_pts.is_empty() { 2 } else { 1 };
+            let prot_e = if end_mount.min_stub_len > 0.5 && !end_lead_pts.is_empty() { 2 } else { 1 };
+            let exempt_s = if start_mount.min_stub_len > 0.5 {
+                start_mount.min_stub_len.clamp(4.0, 28.0)
+            } else {
+                3.5
+            };
+            let exempt_e = if end_mount.min_stub_len > 0.5 {
+                end_mount.min_stub_len.clamp(4.0, 28.0)
+            } else {
+                3.5
+            };
+            let (checked, hits, bodies_used) = avoid_scene_obstacles(
+                &mut spline_pts,
+                use_control,
+                bundle_od,
+                &selected_obstacles,
+                &empty_exclude,
+                p.obstacle_clearance_mm,
+                prot_s,
+                prot_e,
+                exempt_s,
+                exempt_e,
+            );
+            obstacles_checked_bodies = checked;
+            obstacles_avoided_hits = hits;
+            if !selected_obstacles.is_empty() {
+                active_obstacle_bodies = bodies_used;
+            }
+            if hits > 0 && spline_pts.len() >= 3 {
+                use_control = true;
+                if p.auto_bend_radius && req_r_mm > 0.5 {
+                    let mut prot: HashSet<usize> = HashSet::new();
+                    if start_has_arc {
+                        for k in 1..=start_lead_pts.len().min(spline_pts.len().saturating_sub(2)) {
+                            prot.insert(k);
+                        }
                     }
-                }
-                if end_has_arc {
-                    let n_sp = spline_pts.len();
-                    for k in 1..=end_lead_pts.len().min(n_sp.saturating_sub(2)) {
-                        prot.insert(n_sp - 1 - k);
+                    if end_has_arc {
+                        let n_sp = spline_pts.len();
+                        for k in 1..=end_lead_pts.len().min(n_sp.saturating_sub(2)) {
+                            prot.insert(n_sp - 1 - k);
+                        }
                     }
-                }
-                let (rpts, rcnt, _) = round_interior_corners_for_bend_radius(&spline_pts, req_r_mm, &prot);
-                if rcnt > 0 {
-                    spline_pts = dedup_preserve_endpoints(&rpts, 0.5);
-                    // 라운딩 후 곡선이 다시 바닥/벽에 스치지 않도록 1회 재검증
-                    let (_, rehits, _) = avoid_scene_obstacles(
-                        &mut spline_pts,
-                        true,
-                        bundle_od,
-                        &selected_obstacles,
-                        &empty_exclude,
-                        p.obstacle_clearance_mm,
-                        prot_s,
-                        prot_e,
-                        exempt_s,
-                        exempt_e,
-                    );
-                    obstacles_avoided_hits += rehits;
+                    let (rpts, rcnt, _) = round_interior_corners_for_bend_radius(&spline_pts, req_r_mm, &prot);
+                    if rcnt > 0 {
+                        spline_pts = dedup_preserve_endpoints(&rpts, 0.5);
+                        let (_, rehits, _) = avoid_scene_obstacles(
+                            &mut spline_pts,
+                            true,
+                            bundle_od,
+                            &selected_obstacles,
+                            &empty_exclude,
+                            p.obstacle_clearance_mm,
+                            prot_s,
+                            prot_e,
+                            exempt_s,
+                            exempt_e,
+                        );
+                        obstacles_avoided_hits += rehits;
+                    }
                 }
             }
         }
@@ -7666,6 +8168,8 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         "clamps": clamps_created,
         "jacket_color": p.jacket_color,
         "avoid_obstacles": obstacle_avoid_active,
+        "obstacle_mode": p.obstacle_mode,
+        "gravity_dir": p.gravity_dir,
         "obstacle_bodies": active_obstacle_bodies,
         "obstacle_clearance_mm": p.obstacle_clearance_mm,
         "obstacles_checked": obstacles_checked_bodies,
@@ -7729,6 +8233,8 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             "assign_colors": p.assign_colors,
             "jacket_color": p.jacket_color,
             "avoid_obstacles": obstacle_avoid_active,
+            "obstacle_mode": p.obstacle_mode,
+            "gravity_dir": p.gravity_dir,
             "obstacle_bodies": active_obstacle_bodies,
             "obstacle_clearance_mm": p.obstacle_clearance_mm,
             "own_component": p.own_component,
@@ -10220,12 +10726,21 @@ pub(crate) fn merge_field_choices(
     }
 }
 
-/// `dialog@0.1` 다이얼로그 실시간 훅: 뷰포트에서 하네스를 클릭하면 선택 정보를 즉시 표시하고 기존 설정을 자동 채웁니다.
+/// `dialog@0.1` 다이얼로그 실시간 훅:
+/// - `auto-spline-harness` / `route-harness` / `connect-points`: 2단계 `전선 종류(wire_family)` → `선 굵기(wire_spec)` 동적 선택
+/// - `edit-harness` / `inspect-harness` / `delete-harness`: 뷰포트 클릭 하네스 자동 불러오기 + 2단계 전선 선택
 pub(crate) fn update_harness_dialog_fields(
     entry: &str,
     values_str: &str,
 ) -> Result<String, PluginError> {
     let vals: Value = serde_json::from_str(values_str).unwrap_or_else(|_| json!({}));
+
+    if matches!(entry, "auto-spline-harness" | "route-harness" | "connect-points") {
+        let mut patch = serde_json::Map::new();
+        crate::specs::apply_wire_family_dialog_patch(&mut patch, &vals, None);
+        return Ok(Value::Object(patch).to_string());
+    }
+
     let target_harness: Vec<Value> = vals
         .get("target_harness")
         .and_then(|v| v.as_array())
@@ -10257,6 +10772,7 @@ pub(crate) fn update_harness_dialog_fields(
         None
     };
 
+    let mut resolved_rec_wire_spec: Option<String> = None;
     if let Some((hid, rec)) = resolved_std {
         let summary = format_harness_summary(&hid, &rec);
         patch.insert("selected_info".to_string(), json!({ "value": summary }));
@@ -10269,8 +10785,8 @@ pub(crate) fn update_harness_dialog_fields(
                 }
             }
             if let Some(ws) = rec.get("wire_spec").and_then(|v| v.as_str()) {
-                if crate::specs::find_wire(ws).is_some() {
-                    patch.insert("wire_spec".to_string(), json!({ "default": ws }));
+                if crate::specs::find_wire_resolved(ws).is_some() {
+                    resolved_rec_wire_spec = Some(ws.to_string());
                 }
             }
             if let Some(wc) = rec.get("wire_count").and_then(|v| v.as_u64()) {
@@ -10430,9 +10946,19 @@ pub(crate) fn update_harness_dialog_fields(
             if let Some(ao) = rec.get("avoid_obstacles").and_then(|v| v.as_bool()) {
                 patch.insert("avoid_obstacles".to_string(), json!({ "default": ao }));
             }
+            if let Some(om) = rec.get("obstacle_mode").and_then(|v| v.as_str()) {
+                if matches!(om, "gravity_flush" | "avoid_only") {
+                    patch.insert("obstacle_mode".to_string(), json!({ "default": om }));
+                }
+            }
+            if let Some(gd) = rec.get("gravity_dir").and_then(|v| v.as_str()) {
+                if matches!(gd, "nz" | "pz" | "ny" | "py" | "nx" | "px") {
+                    patch.insert("gravity_dir".to_string(), json!({ "default": gd }));
+                }
+            }
             if let Some(oc) = rec.get("obstacle_clearance_mm").and_then(|v| v.as_f64()) {
                 if oc.is_finite() {
-                    patch.insert("obstacle_clearance_mm".to_string(), json!({ "default": oc.clamp(0.5, 30.0) }));
+                    patch.insert("obstacle_clearance_mm".to_string(), json!({ "default": oc.clamp(0.0, 30.0) }));
                 }
             }
         }
@@ -10474,6 +11000,13 @@ pub(crate) fn update_harness_dialog_fields(
     };
     let choices = build_harness_dropdown_choices(&map, extra_map, manual_id, 120);
     merge_field_choices(&mut patch, "harness_id", choices, 120);
+    if entry == "edit-harness" {
+        crate::specs::apply_wire_family_dialog_patch(
+            &mut patch,
+            &vals,
+            resolved_rec_wire_spec.as_deref(),
+        );
+    }
 
     Ok(Value::Object(patch).to_string())
 }
@@ -11078,47 +11611,77 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     let mut edit_obstacles_avoided = 0usize;
     let mut edit_obstacle_bodies_used = edit_selected_obstacles.clone();
     if edit_obstacle_active && !is_polyline_route && pts.len() >= 2 {
-        let prot_s = if saved_start_min_stub > 0.5 && pts.len() >= 3 { 2 } else { 1 };
-        let prot_e = if saved_end_min_stub > 0.5 && pts.len() >= 3 { 2 } else { 1 };
-        let exempt_s = if saved_start_min_stub > 0.5 { saved_start_min_stub.clamp(4.0, 28.0) } else { 3.5 };
-        let exempt_e = if saved_end_min_stub > 0.5 { saved_end_min_stub.clamp(4.0, 28.0) } else { 3.5 };
-        let (checked, hits, bodies_used) = avoid_scene_obstacles(
-            &mut pts,
-            is_control_spline,
-            bundle_od,
-            &edit_selected_obstacles,
-            &self_body_exclude,
-            p.obstacle_clearance_mm,
-            prot_s,
-            prot_e,
-            exempt_s,
-            exempt_e,
-        );
-        edit_obstacles_checked = checked;
-        edit_obstacles_avoided = hits;
-        if !edit_selected_obstacles.is_empty() {
-            edit_obstacle_bodies_used = bodies_used;
-        }
-        if hits > 0 && pts.len() >= 3 {
-            is_control_spline = true;
-            if saved_auto_bend && req_r_mm > 0.5 {
-                let empty_prot: HashSet<usize> = HashSet::new();
-                let (rpts, rcnt, _) = round_interior_corners_for_bend_radius(&pts, req_r_mm, &empty_prot);
-                if rcnt > 0 {
-                    pts = dedup_preserve_endpoints(&rpts, 0.5);
-                    let (_, rehits, _) = avoid_scene_obstacles(
-                        &mut pts,
-                        true,
-                        bundle_od,
-                        &edit_selected_obstacles,
-                        &self_body_exclude,
-                        p.obstacle_clearance_mm,
-                        prot_s,
-                        prot_e,
-                        exempt_s,
-                        exempt_e,
-                    );
-                    edit_obstacles_avoided += rehits;
+        let draped_edit = if p.obstacle_mode == "gravity_flush" {
+            let s_stem = if saved_start_min_stub > 0.5 { saved_start_min_stub.clamp(4.0, 45.0) } else { 0.0 };
+            let e_stem = if saved_end_min_stub > 0.5 { saved_end_min_stub.clamp(4.0, 45.0) } else { 0.0 };
+            drape_cable_with_gravity(
+                &base_pts,
+                saved_start_exit_pre,
+                s_stem,
+                saved_end_exit_pre,
+                e_stem,
+                bundle_od,
+                req_r_mm,
+                &edit_selected_obstacles,
+                &self_body_exclude,
+                p.obstacle_clearance_mm,
+                &p.gravity_dir,
+            )
+        } else {
+            None
+        };
+
+        if let Some((draped_pts, checked, hits, bodies_used)) = draped_edit {
+            pts = draped_pts;
+            is_control_spline = pts.len() >= 3;
+            edit_obstacles_checked = checked;
+            edit_obstacles_avoided = hits;
+            if !edit_selected_obstacles.is_empty() {
+                edit_obstacle_bodies_used = bodies_used;
+            }
+        } else {
+            let prot_s = if saved_start_min_stub > 0.5 && pts.len() >= 3 { 2 } else { 1 };
+            let prot_e = if saved_end_min_stub > 0.5 && pts.len() >= 3 { 2 } else { 1 };
+            let exempt_s = if saved_start_min_stub > 0.5 { saved_start_min_stub.clamp(4.0, 28.0) } else { 3.5 };
+            let exempt_e = if saved_end_min_stub > 0.5 { saved_end_min_stub.clamp(4.0, 28.0) } else { 3.5 };
+            let (checked, hits, bodies_used) = avoid_scene_obstacles(
+                &mut pts,
+                is_control_spline,
+                bundle_od,
+                &edit_selected_obstacles,
+                &self_body_exclude,
+                p.obstacle_clearance_mm,
+                prot_s,
+                prot_e,
+                exempt_s,
+                exempt_e,
+            );
+            edit_obstacles_checked = checked;
+            edit_obstacles_avoided = hits;
+            if !edit_selected_obstacles.is_empty() {
+                edit_obstacle_bodies_used = bodies_used;
+            }
+            if hits > 0 && pts.len() >= 3 {
+                is_control_spline = true;
+                if saved_auto_bend && req_r_mm > 0.5 {
+                    let empty_prot: HashSet<usize> = HashSet::new();
+                    let (rpts, rcnt, _) = round_interior_corners_for_bend_radius(&pts, req_r_mm, &empty_prot);
+                    if rcnt > 0 {
+                        pts = dedup_preserve_endpoints(&rpts, 0.5);
+                        let (_, rehits, _) = avoid_scene_obstacles(
+                            &mut pts,
+                            true,
+                            bundle_od,
+                            &edit_selected_obstacles,
+                            &self_body_exclude,
+                            p.obstacle_clearance_mm,
+                            prot_s,
+                            prot_e,
+                            exempt_s,
+                            exempt_e,
+                        );
+                        edit_obstacles_avoided += rehits;
+                    }
                 }
             }
         }
@@ -11529,6 +12092,8 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "assign_colors": p.assign_colors,
         "jacket_color": eff_jacket_color,
         "avoid_obstacles": edit_obstacle_active,
+        "obstacle_mode": p.obstacle_mode,
+        "gravity_dir": p.gravity_dir,
         "obstacle_bodies": edit_obstacle_bodies_used,
         "obstacle_clearance_mm": p.obstacle_clearance_mm,
         "obstacles_checked": edit_obstacles_checked,
@@ -11646,6 +12211,8 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "bend_status": bend_status,
         "overall_status": overall_status,
         "avoid_obstacles": edit_obstacle_active,
+        "obstacle_mode": p.obstacle_mode,
+        "gravity_dir": p.gravity_dir,
         "obstacle_bodies": edit_obstacle_bodies_used,
         "obstacle_clearance_mm": p.obstacle_clearance_mm,
         "obstacles_checked": edit_obstacles_checked,

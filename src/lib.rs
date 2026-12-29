@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.2.4, SolidCraft 0.76.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.2.5, SolidCraft 0.76.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -71,9 +71,12 @@ pub fn execute_entry(entry: &str, params: &str) -> Result<String, PluginError> {
 
 pub fn update_dialog_fields(entry: &str, values: &str) -> Result<String, PluginError> {
     match entry {
-        "edit-harness" | "inspect-harness" | "delete-harness" => {
-            harness_mod::update_harness_dialog_fields(entry, values)
-        }
+        "auto-spline-harness"
+        | "route-harness"
+        | "connect-points"
+        | "edit-harness"
+        | "inspect-harness"
+        | "delete-harness" => harness_mod::update_harness_dialog_fields(entry, values),
         "edit-route-points" => route_edit_mod::update_route_edit_dialog_fields(values),
         "route-between-ports" => branch_sleeve_mod::update_port_route_dialog_fields(values),
         "branch-harness" => branch_sleeve_mod::update_branch_dialog_fields(values),
@@ -119,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.2.4");
+        assert_eq!(manifest["version"], "1.2.5");
         assert_eq!(manifest["min_host_version"], "0.76.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -2883,7 +2886,7 @@ mod tests {
 
     #[test]
     fn test_jeono_jor_ring_and_jop_pin_catalog_and_heavy_kiv_specs() {
-        assert_eq!(crate::specs::WIRE_TABLE.len(), 36);
+        assert_eq!(crate::specs::WIRE_TABLE.len(), 181);
         let k50 = find_wire("kiv_50sq").expect("KIV 50SQ must exist");
         assert_eq!(k50.area_sq, 50.0);
         assert_eq!(k50.od_mm, 12.9);
@@ -8140,5 +8143,258 @@ mod tests {
             qb.iter().all(|b| b == "Flange"),
             "selective mode must query ONLY selected obstacle Flange (never UnrelatedWall), queried: {qb:?}"
         );
+    }
+
+    #[test]
+    fn test_v125_two_step_wire_family_to_gauge_hook_and_184_specs_catalog() {
+        // 1) Expanded catalog sanity: >= 180 unique specs across 18 built-in families
+        assert!(
+            crate::specs::WIRE_TABLE.len() >= 180,
+            "expected >= 180 wire specs, got {}",
+            crate::specs::WIRE_TABLE.len()
+        );
+        let mut seen_ids: HashSet<&str> = HashSet::new();
+        let mut seen_fams: HashSet<&str> = HashSet::new();
+        for w in crate::specs::WIRE_TABLE {
+            assert!(seen_ids.insert(w.id), "duplicate wire spec id: {}", w.id);
+            assert!(w.id.len() <= 64 && w.od_mm > 0.3 && w.area_sq > 0.01 && w.ampacity_a > 0.1);
+            seen_fams.insert(w.cable_family);
+        }
+        assert!(seen_fams.len() >= 18, "expected >= 18 wire families, got {}", seen_fams.len());
+
+        // 2) Dynamic 2-step dialog hook on all 6 entries + auto closest-area matching
+        let doc_state = json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "wire_spec": "silicone_awg14",
+                        "wire_count": 1,
+                        "bundle_od_mm": 3.5,
+                        "measured_length_mm": 120.0
+                    }
+                },
+                "connectors": {}
+            }
+        });
+        let ds = doc_state.clone();
+        let (res, _) = host::with_mock_host(
+            move |cmd, _args| match cmd {
+                "storage.get" => Ok(ds.to_string()),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || {
+                // auto-spline-harness: switching KIV 1.5SQ -> MIL22759 auto-selects mil22759_awg16 (1.31mm² closest to 1.5mm²)
+                let p_mil: Value = serde_json::from_str(&update_dialog_fields(
+                    "auto-spline-harness",
+                    r#"{"wire_family":"MIL22759","wire_spec":"kiv_1.5sq"}"#,
+                )?).unwrap();
+                let mil_choices = p_mil["wire_spec"]["choices"].as_array().unwrap();
+                assert_eq!(mil_choices.len(), 10);
+                assert!(mil_choices.iter().all(|c| c["const"].as_str().unwrap().starts_with("mil22759_")));
+                assert_eq!(p_mil["wire_spec"]["value"], json!("mil22759_awg16"));
+
+                // Coax & Robot families
+                let p_coax: Value = serde_json::from_str(&update_dialog_fields(
+                    "route-harness",
+                    r#"{"wire_family":"Coax","wire_spec":"kiv_1.5sq"}"#,
+                )?).unwrap();
+                assert_eq!(p_coax["wire_spec"]["choices"].as_array().unwrap().len(), 6);
+
+                let p_rob: Value = serde_json::from_str(&update_dialog_fields(
+                    "connect-points",
+                    r#"{"wire_family":"Robot","wire_spec":"kiv_1.5sq"}"#,
+                )?).unwrap();
+                assert_eq!(p_rob["wire_spec"]["choices"].as_array().unwrap().len(), 9);
+                assert_eq!(p_rob["wire_spec"]["value"], json!("robot_1.5sq"));
+
+                // route-between-ports & branch-harness
+                let p_rp: Value = serde_json::from_str(&update_dialog_fields(
+                    "route-between-ports",
+                    r#"{"wire_family":"FLRY","wire_spec":"kiv_1.5sq"}"#,
+                )?).unwrap();
+                assert_eq!(p_rp["wire_spec"]["value"], json!("flry_1.5sq"));
+
+                let p_br: Value = serde_json::from_str(&update_dialog_fields(
+                    "branch-harness",
+                    r#"{"wire_family":"Teflon","wire_spec":"kiv_1.5sq"}"#,
+                )?).unwrap();
+                assert_eq!(p_br["wire_spec"]["value"], json!("teflon_awg16"));
+
+                // edit-harness loading saved silicone_awg14 auto-sets wire_family = Silicone & choices = Silicone!
+                let p_ed: Value = serde_json::from_str(&update_dialog_fields(
+                    "edit-harness",
+                    r#"{"harness_id":"H_R1"}"#,
+                )?).unwrap();
+                assert_eq!(p_ed["wire_family"]["default"], json!("Silicone"));
+                assert_eq!(p_ed["wire_spec"]["default"], json!("silicone_awg14"));
+                assert!(p_ed["wire_spec"]["choices"].as_array().unwrap().iter().any(|c| c["const"] == json!("silicone_awg14")));
+
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("v1.2.5 2-step wire family->gauge hook test must pass");
+    }
+
+    #[test]
+    fn test_v125_gravity_flush_drape_settles_flat_on_floor_around_boss_without_waves() {
+        fn flange_sdf(p: [f64; 3]) -> (f64, [f64; 3]) {
+            let r_xy = (p[0] * p[0] + p[1] * p[1]).sqrt();
+            let d_floor = p[2] - 10.0;
+            let c_floor = [p[0], p[1], 10.0];
+            let dr = r_xy - 25.0;
+            let dz = p[2] - 30.0;
+            let (d_boss, c_boss) = if dr <= 0.0 && dz <= 0.0 {
+                if dr > dz {
+                    let s = if r_xy > 1e-6 { 25.0 / r_xy } else { 1.0 };
+                    (dr, [p[0] * s, p[1] * s, p[2]])
+                } else {
+                    (dz, [p[0], p[1], 30.0])
+                }
+            } else if dr > 0.0 && dz <= 0.0 {
+                let s = 25.0 / r_xy;
+                (dr, [p[0] * s, p[1] * s, p[2]])
+            } else if dr <= 0.0 && dz > 0.0 {
+                (dz, [p[0], p[1], 30.0])
+            } else {
+                let s = 25.0 / r_xy;
+                ((dr * dr + dz * dz).sqrt(), [p[0] * s, p[1] * s, 30.0])
+            };
+            if d_floor < d_boss { (d_floor, c_floor) } else { (d_boss, c_boss) }
+        }
+
+        let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({ "document": { "harnesses": {}, "connectors": {} } })));
+        let sr = saved_doc.clone();
+        let next_sk = Rc::new(RefCell::new(900u64));
+        let nsk = next_sk.clone();
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "model.faces" => Ok(json!({
+                        "body": "Flange",
+                        "faces": [{ "index": 0, "surface_type": "plane", "centroid": [0.0, 0.0, 10.0], "plane_normal": [0.0, 0.0, 1.0] }]
+                    }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": ["Flange"], "timeline": [], "sketches": [] }).to_string()),
+                    "inspect.distance_to_body" => {
+                        let pts = v["points"].as_array().unwrap();
+                        let results: Vec<Value> = pts.iter().map(|pt| {
+                            let p = [pt[0].as_f64().unwrap(), pt[1].as_f64().unwrap(), pt[2].as_f64().unwrap()];
+                            let (d, c) = flange_sdf(p);
+                            json!({ "distance_mm": d, "closest": c })
+                        }).collect();
+                        Ok(json!({ "results": results }).to_string())
+                    }
+                    "storage.get" => Ok(sr.borrow().to_string()),
+                    "storage.patch" => {
+                        if let Some(hm) = v.pointer("/patch/harnesses").and_then(|x| x.as_object()) {
+                            let mut d = sr.borrow_mut();
+                            for (k, val) in hm {
+                                d["document"]["harnesses"][k] = val.clone();
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = { let mut n = nsk.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d.control_point" | "sketch.spline3d" | "sketch.line3d" | "sketch.circle.center" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" => Ok(json!({ "feature": 950, "created_bodies": [v["body_name"]] }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                // Vertical pin terminal on left -> mid-air waypoint (0, -32, 18) -> ring terminal on right
+                // With gravity_flush + clearance=0.0mm: wire must settle FLUSH onto floor z = 10 + OD/2 + 0.05!
+                let r: Value = serde_json::from_str(&execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "type": "vertex", "body": "Flange", "point": [-35.0, 0.0, 10.0] },
+                            { "type": "vertex", "body": "Flange", "point": [0.0, -32.0, 18.0] },
+                            { "type": "vertex", "body": "Flange", "point": [17.5, -30.31, 10.0] }
+                        ],
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "terminal_finish": "pin_terminal",
+                        "terminal_end_finish": "ring_terminal",
+                        "terminal_straight_mm": 2.0,
+                        "obstacle_targets": [{ "type": "body", "body": "Flange" }],
+                        "obstacle_mode": "gravity_flush",
+                        "gravity_dir": "nz",
+                        "obstacle_clearance_mm": 0.0
+                    }).to_string(),
+                )?).unwrap();
+
+                let hid = r["harness_id"].as_str().unwrap().to_string();
+                assert_eq!(r["obstacle_mode"], json!("gravity_flush"));
+                assert_eq!(r["obstacles_checked"], json!(1));
+
+                let sp_pts: Vec<[f64; 3]> = saved_doc.borrow()["document"]["harnesses"][&hid]["spline_points"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|q| [q[0].as_f64().unwrap(), q[1].as_f64().unwrap(), q[2].as_f64().unwrap()])
+                    .collect();
+                let (samples, cum) = crate::strip_engine::sample_centerline_for_kind(&sp_pts, "control_spline_3d");
+                let tot = *cum.last().unwrap();
+
+                // Verify flush resting along the floor mid-span (55%..80% of length):
+                // Expected flush centerline Z = 10.0 + 1.50 (OD/2) + 0.05 = 11.55 mm!
+                let mut floor_zs: Vec<f64> = Vec::new();
+                for (q, &s) in samples.iter().zip(cum.iter()) {
+                    if s > 22.0 && s < tot - 18.0 {
+                        let (d, _) = flange_sdf(*q);
+                        assert!(
+                            d >= 1.40,
+                            "gravity-draped curve must not pierce Flange (OD/2=1.5mm), got d={d:.2}mm at ({:.1},{:.1},{:.1})",
+                            q[0], q[1], q[2]
+                        );
+                    }
+                    if s > tot * 0.55 && s < tot * 0.80 {
+                        floor_zs.push(q[2]);
+                    }
+                }
+                assert!(!floor_zs.is_empty());
+                let min_fz = floor_zs.iter().copied().fold(f64::INFINITY, f64::min);
+                let max_fz = floor_zs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                assert!(
+                    min_fz >= 11.40 && max_fz <= 12.25,
+                    "mid-span must settle FLUSH on z=10 floor (target ~11.55mm, NOT hovering at 14-18mm): min={min_fz:.2}, max={max_fz:.2}"
+                );
+                assert!(
+                    max_fz - min_fz <= 0.60,
+                    "floor-resting section must be smooth without S-waves: span={:.2}mm (min={min_fz:.2}, max={max_fz:.2})",
+                    max_fz - min_fz
+                );
+
+                // Also verify edit-harness gravity_flush mode works cleanly on new spec mil22759_awg16!
+                let r_ed: Value = serde_json::from_str(&execute_entry(
+                    "edit-harness",
+                    &json!({
+                        "harness_id": hid,
+                        "wire_spec": "mil22759_awg16",
+                        "wire_count": 1,
+                        "terminal_finish": "pin_terminal",
+                        "terminal_end_finish": "ring_terminal",
+                        "obstacle_targets": [{ "type": "body", "body": "Flange" }],
+                        "obstacle_mode": "gravity_flush",
+                        "gravity_dir": "nz",
+                        "obstacle_clearance_mm": 0.0
+                    }).to_string(),
+                )?).unwrap();
+                assert_eq!(r_ed["obstacle_mode"], json!("gravity_flush"));
+                assert_eq!(r_ed["obstacles_checked"], json!(1));
+
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("v1.2.5 gravity flush drape test must pass");
     }
 }

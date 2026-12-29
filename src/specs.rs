@@ -97,51 +97,430 @@ impl ResolvedWireSpec {
 }
 
 pub const WIRE_TABLE: &[WireSpec] = &[
-    // KIV 제어반 내부 고정 배선 (소형 0.5 ~ 4.0SQ)
-    WireSpec { id: "kiv_0.5sq",  cable_family: "KIV", label: "KIV 0.5SQ",  area_sq: 0.5,  od_mm: 2.2,  fixed_bend_mult: 4.0, flexible_bend_mult: 6.0,  kernel_min_mult: 0.5, weight_g_per_m: 9.0,    ampacity_a: 7.0,   shielded: false },
-    WireSpec { id: "kiv_0.75sq", cable_family: "KIV", label: "KIV 0.75SQ", area_sq: 0.75, od_mm: 2.4,  fixed_bend_mult: 4.0, flexible_bend_mult: 6.0,  kernel_min_mult: 0.5, weight_g_per_m: 12.0,   ampacity_a: 11.0,  shielded: false },
-    WireSpec { id: "kiv_1.5sq",  cable_family: "KIV", label: "KIV 1.5SQ",  area_sq: 1.5,  od_mm: 3.0,  fixed_bend_mult: 4.0, flexible_bend_mult: 6.0,  kernel_min_mult: 0.5, weight_g_per_m: 20.0,   ampacity_a: 19.0,  shielded: false },
-    WireSpec { id: "kiv_2.5sq",  cable_family: "KIV", label: "KIV 2.5SQ",  area_sq: 2.5,  od_mm: 3.6,  fixed_bend_mult: 5.0, flexible_bend_mult: 7.0,  kernel_min_mult: 0.5, weight_g_per_m: 31.0,   ampacity_a: 27.0,  shielded: false },
-    WireSpec { id: "kiv_4.0sq",  cable_family: "KIV", label: "KIV 4.0SQ",  area_sq: 4.0,  od_mm: 4.2,  fixed_bend_mult: 6.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 48.0,   ampacity_a: 37.0,  shielded: false },
-    // KIV 동력/간선 굵은 전력 전선 (KS C IEC 60227-3, 6 ~ 240SQ)
+    // 1. KIV — 제어반·동력 비닐절연전선 (KS C IEC 60227-3, 0.3 ~ 240SQ, 27규격)
+    WireSpec { id: "kiv_0.3sq",  cable_family: "KIV", label: "KIV 0.3SQ",  area_sq: 0.3,   od_mm: 1.9,  fixed_bend_mult: 4.0, flexible_bend_mult: 6.0,  kernel_min_mult: 0.5, weight_g_per_m: 6.2,    ampacity_a: 5.0,   shielded: false },
+    WireSpec { id: "kiv_0.5sq",  cable_family: "KIV", label: "KIV 0.5SQ",  area_sq: 0.5,   od_mm: 2.2,  fixed_bend_mult: 4.0, flexible_bend_mult: 6.0,  kernel_min_mult: 0.5, weight_g_per_m: 9.0,    ampacity_a: 7.0,   shielded: false },
+    WireSpec { id: "kiv_0.75sq", cable_family: "KIV", label: "KIV 0.75SQ", area_sq: 0.75,  od_mm: 2.4,  fixed_bend_mult: 4.0, flexible_bend_mult: 6.0,  kernel_min_mult: 0.5, weight_g_per_m: 12.0,   ampacity_a: 11.0,  shielded: false },
+    WireSpec { id: "kiv_1.25sq", cable_family: "KIV", label: "KIV 1.25SQ", area_sq: 1.25,  od_mm: 2.8,  fixed_bend_mult: 4.0, flexible_bend_mult: 6.0,  kernel_min_mult: 0.5, weight_g_per_m: 17.5,   ampacity_a: 16.0,  shielded: false },
+    WireSpec { id: "kiv_1.5sq",  cable_family: "KIV", label: "KIV 1.5SQ",  area_sq: 1.5,   od_mm: 3.0,  fixed_bend_mult: 4.0, flexible_bend_mult: 6.0,  kernel_min_mult: 0.5, weight_g_per_m: 20.0,   ampacity_a: 19.0,  shielded: false },
+    WireSpec { id: "kiv_2.0sq",  cable_family: "KIV", label: "KIV 2.0SQ",  area_sq: 2.0,   od_mm: 3.3,  fixed_bend_mult: 4.5, flexible_bend_mult: 7.0,  kernel_min_mult: 0.5, weight_g_per_m: 26.0,   ampacity_a: 23.0,  shielded: false },
+    WireSpec { id: "kiv_2.5sq",  cable_family: "KIV", label: "KIV 2.5SQ",  area_sq: 2.5,   od_mm: 3.6,  fixed_bend_mult: 5.0, flexible_bend_mult: 7.0,  kernel_min_mult: 0.5, weight_g_per_m: 31.0,   ampacity_a: 27.0,  shielded: false },
+    WireSpec { id: "kiv_3.5sq",  cable_family: "KIV", label: "KIV 3.5SQ",  area_sq: 3.5,   od_mm: 4.0,  fixed_bend_mult: 5.5, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 42.0,   ampacity_a: 33.0,  shielded: false },
+    WireSpec { id: "kiv_4.0sq",  cable_family: "KIV", label: "KIV 4.0SQ",  area_sq: 4.0,   od_mm: 4.2,  fixed_bend_mult: 6.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 48.0,   ampacity_a: 37.0,  shielded: false },
+    WireSpec { id: "kiv_5.5sq",  cable_family: "KIV", label: "KIV 5.5SQ",  area_sq: 5.5,   od_mm: 4.8,  fixed_bend_mult: 6.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 72.0,   ampacity_a: 39.0,  shielded: false },
     WireSpec { id: "kiv_6sq",    cable_family: "KIV", label: "KIV 6SQ",    area_sq: 6.0,   od_mm: 5.0,  fixed_bend_mult: 6.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 80.0,   ampacity_a: 41.0,  shielded: false },
+    WireSpec { id: "kiv_8sq",    cable_family: "KIV", label: "KIV 8SQ",    area_sq: 8.0,   od_mm: 5.8,  fixed_bend_mult: 6.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 105.0,  ampacity_a: 49.0,  shielded: false },
     WireSpec { id: "kiv_10sq",   cable_family: "KIV", label: "KIV 10SQ",   area_sq: 10.0,  od_mm: 6.3,  fixed_bend_mult: 6.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 130.0,  ampacity_a: 57.0,  shielded: false },
+    WireSpec { id: "kiv_14sq",   cable_family: "KIV", label: "KIV 14SQ",   area_sq: 14.0,  od_mm: 7.3,  fixed_bend_mult: 6.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 155.0,  ampacity_a: 68.0,  shielded: false },
     WireSpec { id: "kiv_16sq",   cable_family: "KIV", label: "KIV 16SQ",   area_sq: 16.0,  od_mm: 7.8,  fixed_bend_mult: 6.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 169.0,  ampacity_a: 76.0,  shielded: false },
+    WireSpec { id: "kiv_22sq",   cable_family: "KIV", label: "KIV 22SQ",   area_sq: 22.0,  od_mm: 9.1,  fixed_bend_mult: 6.0, flexible_bend_mult: 9.0,  kernel_min_mult: 0.5, weight_g_per_m: 235.0,  ampacity_a: 93.0,  shielded: false },
     WireSpec { id: "kiv_25sq",   cable_family: "KIV", label: "KIV 25SQ",   area_sq: 25.0,  od_mm: 9.7,  fixed_bend_mult: 6.0, flexible_bend_mult: 9.0,  kernel_min_mult: 0.5, weight_g_per_m: 262.0,  ampacity_a: 101.0, shielded: false },
     WireSpec { id: "kiv_35sq",   cable_family: "KIV", label: "KIV 35SQ",   area_sq: 35.0,  od_mm: 11.0, fixed_bend_mult: 6.0, flexible_bend_mult: 9.0,  kernel_min_mult: 0.5, weight_g_per_m: 357.0,  ampacity_a: 125.0, shielded: false },
+    WireSpec { id: "kiv_38sq",   cable_family: "KIV", label: "KIV 38SQ",   area_sq: 38.0,  od_mm: 11.6, fixed_bend_mult: 6.0, flexible_bend_mult: 9.0,  kernel_min_mult: 0.5, weight_g_per_m: 390.0,  ampacity_a: 133.0, shielded: false },
     WireSpec { id: "kiv_50sq",   cable_family: "KIV", label: "KIV 50SQ",   area_sq: 50.0,  od_mm: 12.9, fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 508.0,  ampacity_a: 151.0, shielded: false },
+    WireSpec { id: "kiv_60sq",   cable_family: "KIV", label: "KIV 60SQ",   area_sq: 60.0,  od_mm: 14.0, fixed_bend_mult: 7.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 610.0,  ampacity_a: 175.0, shielded: false },
     WireSpec { id: "kiv_70sq",   cable_family: "KIV", label: "KIV 70SQ",   area_sq: 70.0,  od_mm: 14.8, fixed_bend_mult: 7.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 697.0,  ampacity_a: 192.0, shielded: false },
     WireSpec { id: "kiv_95sq",   cable_family: "KIV", label: "KIV 95SQ",   area_sq: 95.0,  od_mm: 17.0, fixed_bend_mult: 7.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 944.0,  ampacity_a: 232.0, shielded: false },
     WireSpec { id: "kiv_120sq",  cable_family: "KIV", label: "KIV 120SQ",  area_sq: 120.0, od_mm: 18.8, fixed_bend_mult: 8.0, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 1178.0, ampacity_a: 269.0, shielded: false },
     WireSpec { id: "kiv_150sq",  cable_family: "KIV", label: "KIV 150SQ",  area_sq: 150.0, od_mm: 21.2, fixed_bend_mult: 8.0, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 1475.0, ampacity_a: 344.0, shielded: false },
     WireSpec { id: "kiv_185sq",  cable_family: "KIV", label: "KIV 185SQ",  area_sq: 185.0, od_mm: 23.3, fixed_bend_mult: 8.0, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 1817.0, ampacity_a: 392.0, shielded: false },
     WireSpec { id: "kiv_240sq",  cable_family: "KIV", label: "KIV 240SQ",  area_sq: 240.0, od_mm: 26.5, fixed_bend_mult: 8.0, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 2350.0, ampacity_a: 461.0, shielded: false },
-    // VCTF (비닐 캡타이어 다심)
-    WireSpec { id: "vctf_0.75sq", cable_family: "VCTF", label: "VCTF 0.75SQ", area_sq: 0.75, od_mm: 5.8, fixed_bend_mult: 6.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 45.0, ampacity_a: 7.0,  shielded: false },
-    WireSpec { id: "vctf_1.25sq", cable_family: "VCTF", label: "VCTF 1.25SQ", area_sq: 1.25, od_mm: 6.6, fixed_bend_mult: 6.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 62.0, ampacity_a: 12.0, shielded: false },
-    WireSpec { id: "vctf_2.0sq",  cable_family: "VCTF", label: "VCTF 2.0SQ",  area_sq: 2.0,  od_mm: 7.8, fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 88.0, ampacity_a: 17.0, shielded: false },
-    // AWG (범용 신호/계측/하네스)
-    WireSpec { id: "awg22", cable_family: "AWG", label: "AWG 22", area_sq: 0.34, od_mm: 1.7, fixed_bend_mult: 4.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 5.2,  ampacity_a: 5.0,  shielded: false },
-    WireSpec { id: "awg20", cable_family: "AWG", label: "AWG 20", area_sq: 0.52, od_mm: 2.0, fixed_bend_mult: 4.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 7.5,  ampacity_a: 8.0,  shielded: false },
-    WireSpec { id: "awg18", cable_family: "AWG", label: "AWG 18", area_sq: 0.82, od_mm: 2.5, fixed_bend_mult: 5.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 12.0, ampacity_a: 12.0, shielded: false },
-    WireSpec { id: "awg16", cable_family: "AWG", label: "AWG 16", area_sq: 1.31, od_mm: 3.1, fixed_bend_mult: 6.0, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 18.5, ampacity_a: 18.0, shielded: false },
-    // UL1007 (300V 전자/제어장비 내부배선)
+
+    // 2. HIV — 75℃ 내열 비닐절연전선 (배전반·분전반 간선, 11규격)
+    WireSpec { id: "hiv_1.5sq",  cable_family: "HIV", label: "HIV 1.5SQ",  area_sq: 1.5,   od_mm: 3.0,  fixed_bend_mult: 5.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 21.0,   ampacity_a: 21.0,  shielded: false },
+    WireSpec { id: "hiv_2.5sq",  cable_family: "HIV", label: "HIV 2.5SQ",  area_sq: 2.5,   od_mm: 3.6,  fixed_bend_mult: 5.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 32.0,   ampacity_a: 29.0,  shielded: false },
+    WireSpec { id: "hiv_4.0sq",  cable_family: "HIV", label: "HIV 4.0SQ",  area_sq: 4.0,   od_mm: 4.2,  fixed_bend_mult: 6.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 49.0,   ampacity_a: 39.0,  shielded: false },
+    WireSpec { id: "hiv_6sq",    cable_family: "HIV", label: "HIV 6SQ",    area_sq: 6.0,   od_mm: 4.9,  fixed_bend_mult: 6.0, flexible_bend_mult: 9.0,  kernel_min_mult: 0.5, weight_g_per_m: 72.0,   ampacity_a: 48.0,  shielded: false },
+    WireSpec { id: "hiv_10sq",   cable_family: "HIV", label: "HIV 10SQ",   area_sq: 10.0,  od_mm: 6.1,  fixed_bend_mult: 6.0, flexible_bend_mult: 9.0,  kernel_min_mult: 0.5, weight_g_per_m: 118.0,  ampacity_a: 66.0,  shielded: false },
+    WireSpec { id: "hiv_16sq",   cable_family: "HIV", label: "HIV 16SQ",   area_sq: 16.0,  od_mm: 7.4,  fixed_bend_mult: 6.0, flexible_bend_mult: 9.0,  kernel_min_mult: 0.5, weight_g_per_m: 175.0,  ampacity_a: 88.0,  shielded: false },
+    WireSpec { id: "hiv_25sq",   cable_family: "HIV", label: "HIV 25SQ",   area_sq: 25.0,  od_mm: 9.3,  fixed_bend_mult: 7.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 268.0,  ampacity_a: 116.0, shielded: false },
+    WireSpec { id: "hiv_35sq",   cable_family: "HIV", label: "HIV 35SQ",   area_sq: 35.0,  od_mm: 10.6, fixed_bend_mult: 7.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 362.0,  ampacity_a: 144.0, shielded: false },
+    WireSpec { id: "hiv_50sq",   cable_family: "HIV", label: "HIV 50SQ",   area_sq: 50.0,  od_mm: 12.5, fixed_bend_mult: 7.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 515.0,  ampacity_a: 175.0, shielded: false },
+    WireSpec { id: "hiv_70sq",   cable_family: "HIV", label: "HIV 70SQ",   area_sq: 70.0,  od_mm: 14.3, fixed_bend_mult: 8.0, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 705.0,  ampacity_a: 222.0, shielded: false },
+    WireSpec { id: "hiv_95sq",   cable_family: "HIV", label: "HIV 95SQ",   area_sq: 95.0,  od_mm: 16.5, fixed_bend_mult: 8.0, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 955.0,  ampacity_a: 268.0, shielded: false },
+
+    // 3. VCTF — 비닐 캡타이어 유연 케이블 (KS/JIS, 8규격)
+    WireSpec { id: "vctf_0.5sq",  cable_family: "VCTF", label: "VCTF 0.5SQ",  area_sq: 0.5,  od_mm: 5.2, fixed_bend_mult: 5.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 36.0,  ampacity_a: 5.0,  shielded: false },
+    WireSpec { id: "vctf_0.75sq", cable_family: "VCTF", label: "VCTF 0.75SQ", area_sq: 0.75, od_mm: 5.8, fixed_bend_mult: 6.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 45.0,  ampacity_a: 7.0,  shielded: false },
+    WireSpec { id: "vctf_1.25sq", cable_family: "VCTF", label: "VCTF 1.25SQ", area_sq: 1.25, od_mm: 6.6, fixed_bend_mult: 6.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 62.0,  ampacity_a: 12.0, shielded: false },
+    WireSpec { id: "vctf_1.5sq",  cable_family: "VCTF", label: "VCTF 1.5SQ",  area_sq: 1.5,  od_mm: 7.0, fixed_bend_mult: 6.0, flexible_bend_mult: 9.0,  kernel_min_mult: 0.5, weight_g_per_m: 72.0,  ampacity_a: 14.0, shielded: false },
+    WireSpec { id: "vctf_2.0sq",  cable_family: "VCTF", label: "VCTF 2.0SQ",  area_sq: 2.0,  od_mm: 7.8, fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 88.0,  ampacity_a: 17.0, shielded: false },
+    WireSpec { id: "vctf_2.5sq",  cable_family: "VCTF", label: "VCTF 2.5SQ",  area_sq: 2.5,  od_mm: 8.4, fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 106.0, ampacity_a: 20.0, shielded: false },
+    WireSpec { id: "vctf_3.5sq",  cable_family: "VCTF", label: "VCTF 3.5SQ",  area_sq: 3.5,  od_mm: 9.6, fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 145.0, ampacity_a: 25.0, shielded: false },
+    WireSpec { id: "vctf_5.5sq",  cable_family: "VCTF", label: "VCTF 5.5SQ",  area_sq: 5.5,  od_mm: 11.2, fixed_bend_mult: 7.0, flexible_bend_mult: 11.0, kernel_min_mult: 0.5, weight_g_per_m: 205.0, ampacity_a: 35.0, shielded: false },
+
+    // 4. CV / TFR-CV — 600V 가교폴리에틸렌(XLPE) 동력·난연 케이블 (12규격)
+    WireSpec { id: "cv_1.5sq",   cable_family: "CV", label: "TFR-CV 1.5SQ",  area_sq: 1.5,   od_mm: 5.5,  fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 44.0,   ampacity_a: 24.0,  shielded: false },
+    WireSpec { id: "cv_2.5sq",   cable_family: "CV", label: "TFR-CV 2.5SQ",  area_sq: 2.5,   od_mm: 6.0,  fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 58.0,   ampacity_a: 33.0,  shielded: false },
+    WireSpec { id: "cv_4.0sq",   cable_family: "CV", label: "TFR-CV 4.0SQ",  area_sq: 4.0,   od_mm: 6.6,  fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 76.0,   ampacity_a: 45.0,  shielded: false },
+    WireSpec { id: "cv_6sq",     cable_family: "CV", label: "TFR-CV 6SQ",    area_sq: 6.0,   od_mm: 7.2,  fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 98.0,   ampacity_a: 58.0,  shielded: false },
+    WireSpec { id: "cv_10sq",    cable_family: "CV", label: "TFR-CV 10SQ",   area_sq: 10.0,  od_mm: 8.2,  fixed_bend_mult: 7.0, flexible_bend_mult: 11.0, kernel_min_mult: 0.5, weight_g_per_m: 145.0,  ampacity_a: 80.0,  shielded: false },
+    WireSpec { id: "cv_16sq",    cable_family: "CV", label: "TFR-CV 16SQ",   area_sq: 16.0,  od_mm: 9.3,  fixed_bend_mult: 7.0, flexible_bend_mult: 11.0, kernel_min_mult: 0.5, weight_g_per_m: 205.0,  ampacity_a: 107.0, shielded: false },
+    WireSpec { id: "cv_25sq",    cable_family: "CV", label: "TFR-CV 25SQ",   area_sq: 25.0,  od_mm: 11.0, fixed_bend_mult: 7.0, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 300.0,  ampacity_a: 138.0, shielded: false },
+    WireSpec { id: "cv_35sq",    cable_family: "CV", label: "TFR-CV 35SQ",   area_sq: 35.0,  od_mm: 12.2, fixed_bend_mult: 8.0, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 398.0,  ampacity_a: 169.0, shielded: false },
+    WireSpec { id: "cv_50sq",    cable_family: "CV", label: "TFR-CV 50SQ",   area_sq: 50.0,  od_mm: 13.8, fixed_bend_mult: 8.0, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 540.0,  ampacity_a: 207.0, shielded: false },
+    WireSpec { id: "cv_70sq",    cable_family: "CV", label: "TFR-CV 70SQ",   area_sq: 70.0,  od_mm: 15.8, fixed_bend_mult: 8.0, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 745.0,  ampacity_a: 268.0, shielded: false },
+    WireSpec { id: "cv_95sq",    cable_family: "CV", label: "TFR-CV 95SQ",   area_sq: 95.0,  od_mm: 17.8, fixed_bend_mult: 8.0, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 990.0,  ampacity_a: 328.0, shielded: false },
+    WireSpec { id: "cv_120sq",   cable_family: "CV", label: "TFR-CV 120SQ",  area_sq: 120.0, od_mm: 19.6, fixed_bend_mult: 9.0, flexible_bend_mult: 14.0, kernel_min_mult: 0.5, weight_g_per_m: 1240.0, ampacity_a: 382.0, shielded: false },
+
+    // 5. CVV — 제어용 비닐절연 케이블 (비차폐, 6규격)
+    WireSpec { id: "cvv_0.75sq", cable_family: "CVV", label: "CVV 0.75SQ", area_sq: 0.75, od_mm: 2.4, fixed_bend_mult: 5.0, flexible_bend_mult: 8.0, kernel_min_mult: 0.5, weight_g_per_m: 13.5, ampacity_a: 10.0, shielded: false },
+    WireSpec { id: "cvv_1.25sq", cable_family: "CVV", label: "CVV 1.25SQ", area_sq: 1.25, od_mm: 2.8, fixed_bend_mult: 5.0, flexible_bend_mult: 8.0, kernel_min_mult: 0.5, weight_g_per_m: 18.5, ampacity_a: 15.0, shielded: false },
+    WireSpec { id: "cvv_1.5sq",  cable_family: "CVV", label: "CVV 1.5SQ",  area_sq: 1.5,  od_mm: 3.0, fixed_bend_mult: 5.5, flexible_bend_mult: 9.0, kernel_min_mult: 0.5, weight_g_per_m: 22.0, ampacity_a: 18.0, shielded: false },
+    WireSpec { id: "cvv_2.0sq",  cable_family: "CVV", label: "CVV 2.0SQ",  area_sq: 2.0,  od_mm: 3.3, fixed_bend_mult: 6.0, flexible_bend_mult: 9.0, kernel_min_mult: 0.5, weight_g_per_m: 28.0, ampacity_a: 21.0, shielded: false },
+    WireSpec { id: "cvv_2.5sq",  cable_family: "CVV", label: "CVV 2.5SQ",  area_sq: 2.5,  od_mm: 3.6, fixed_bend_mult: 6.0, flexible_bend_mult: 9.0, kernel_min_mult: 0.5, weight_g_per_m: 34.0, ampacity_a: 25.0, shielded: false },
+    WireSpec { id: "cvv_4.0sq",  cable_family: "CVV", label: "CVV 4.0SQ",  area_sq: 4.0,  od_mm: 4.2, fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 51.0, ampacity_a: 34.0, shielded: false },
+
+    // 6. CVVS — 제어용 동테이프 차폐 케이블 (Shielded, 6규격)
+    WireSpec { id: "cvvs_0.75sq", cable_family: "CVVS", label: "CVVS 0.75SQ(차폐)", area_sq: 0.75, od_mm: 2.5, fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 16.5, ampacity_a: 10.0, shielded: true },
+    WireSpec { id: "cvvs_1.25sq", cable_family: "CVVS", label: "CVVS 1.25SQ(차폐)", area_sq: 1.25, od_mm: 2.9, fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 22.0, ampacity_a: 15.0, shielded: true },
+    WireSpec { id: "cvvs_1.5sq",  cable_family: "CVVS", label: "CVVS 1.5SQ(차폐)",  area_sq: 1.5,  od_mm: 3.2, fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 26.0, ampacity_a: 18.0, shielded: true },
+    WireSpec { id: "cvvs_2.0sq",  cable_family: "CVVS", label: "CVVS 2.0SQ(차폐)",  area_sq: 2.0,  od_mm: 3.5, fixed_bend_mult: 6.5, flexible_bend_mult: 11.0, kernel_min_mult: 0.5, weight_g_per_m: 33.0, ampacity_a: 21.0, shielded: true },
+    WireSpec { id: "cvvs_2.5sq",  cable_family: "CVVS", label: "CVVS 2.5SQ(차폐)",  area_sq: 2.5,  od_mm: 3.8, fixed_bend_mult: 6.5, flexible_bend_mult: 11.0, kernel_min_mult: 0.5, weight_g_per_m: 40.0, ampacity_a: 25.0, shielded: true },
+    WireSpec { id: "cvvs_4.0sq",  cable_family: "CVVS", label: "CVVS 4.0SQ(차폐)",  area_sq: 4.0,  od_mm: 4.4, fixed_bend_mult: 7.0, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 58.0, ampacity_a: 34.0, shielded: true },
+
+    // 7. UL1007 — 300V 80℃ 전자·제어기기 내부배선 (AWG30 ~ AWG16, 8규격)
+    WireSpec { id: "ul1007_awg30", cable_family: "UL1007", label: "UL1007 AWG30", area_sq: 0.05, od_mm: 1.1, fixed_bend_mult: 4.0, flexible_bend_mult: 6.0, kernel_min_mult: 0.5, weight_g_per_m: 1.5,  ampacity_a: 0.9,  shielded: false },
+    WireSpec { id: "ul1007_awg28", cable_family: "UL1007", label: "UL1007 AWG28", area_sq: 0.08, od_mm: 1.2, fixed_bend_mult: 4.0, flexible_bend_mult: 6.0, kernel_min_mult: 0.5, weight_g_per_m: 1.9,  ampacity_a: 1.4,  shielded: false },
+    WireSpec { id: "ul1007_awg26", cable_family: "UL1007", label: "UL1007 AWG26", area_sq: 0.13, od_mm: 1.3, fixed_bend_mult: 4.0, flexible_bend_mult: 6.0, kernel_min_mult: 0.5, weight_g_per_m: 2.5,  ampacity_a: 2.2,  shielded: false },
     WireSpec { id: "ul1007_awg24", cable_family: "UL1007", label: "UL1007 AWG24", area_sq: 0.22, od_mm: 1.4, fixed_bend_mult: 4.0, flexible_bend_mult: 6.0, kernel_min_mult: 0.5, weight_g_per_m: 3.4,  ampacity_a: 3.5,  shielded: false },
     WireSpec { id: "ul1007_awg22", cable_family: "UL1007", label: "UL1007 AWG22", area_sq: 0.34, od_mm: 1.6, fixed_bend_mult: 4.0, flexible_bend_mult: 6.0, kernel_min_mult: 0.5, weight_g_per_m: 4.8,  ampacity_a: 5.0,  shielded: false },
     WireSpec { id: "ul1007_awg20", cable_family: "UL1007", label: "UL1007 AWG20", area_sq: 0.52, od_mm: 1.8, fixed_bend_mult: 4.0, flexible_bend_mult: 7.0, kernel_min_mult: 0.5, weight_g_per_m: 7.0,  ampacity_a: 8.0,  shielded: false },
     WireSpec { id: "ul1007_awg18", cable_family: "UL1007", label: "UL1007 AWG18", area_sq: 0.82, od_mm: 2.1, fixed_bend_mult: 4.5, flexible_bend_mult: 8.0, kernel_min_mult: 0.5, weight_g_per_m: 10.5, ampacity_a: 12.0, shielded: false },
-    // UL1015 (600V 고내압 제어반 배선)
-    WireSpec { id: "ul1015_awg16", cable_family: "UL1015", label: "UL1015 AWG16", area_sq: 1.31, od_mm: 3.1, fixed_bend_mult: 5.0, flexible_bend_mult: 8.0, kernel_min_mult: 0.5, weight_g_per_m: 19.0, ampacity_a: 18.0, shielded: false },
-    WireSpec { id: "ul1015_awg14", cable_family: "UL1015", label: "UL1015 AWG14", area_sq: 2.08, od_mm: 3.5, fixed_bend_mult: 5.5, flexible_bend_mult: 9.0, kernel_min_mult: 0.5, weight_g_per_m: 28.0, ampacity_a: 25.0, shielded: false },
-    // AVSS (자동차용 박육 저압전선, JIS D 6085)
+    WireSpec { id: "ul1007_awg16", cable_family: "UL1007", label: "UL1007 AWG16", area_sq: 1.31, od_mm: 2.4, fixed_bend_mult: 4.5, flexible_bend_mult: 8.0, kernel_min_mult: 0.5, weight_g_per_m: 15.5, ampacity_a: 17.0, shielded: false },
+
+    // 8. UL1015 — 600V 105℃ 고내압 제어반·전원 배선 (AWG26 ~ AWG8, 10규격)
+    WireSpec { id: "ul1015_awg26", cable_family: "UL1015", label: "UL1015 AWG26", area_sq: 0.13, od_mm: 2.1, fixed_bend_mult: 4.5, flexible_bend_mult: 7.0,  kernel_min_mult: 0.5, weight_g_per_m: 4.8,  ampacity_a: 2.5,  shielded: false },
+    WireSpec { id: "ul1015_awg24", cable_family: "UL1015", label: "UL1015 AWG24", area_sq: 0.22, od_mm: 2.2, fixed_bend_mult: 4.5, flexible_bend_mult: 7.0,  kernel_min_mult: 0.5, weight_g_per_m: 5.8,  ampacity_a: 4.0,  shielded: false },
+    WireSpec { id: "ul1015_awg22", cable_family: "UL1015", label: "UL1015 AWG22", area_sq: 0.34, od_mm: 2.4, fixed_bend_mult: 4.5, flexible_bend_mult: 7.5,  kernel_min_mult: 0.5, weight_g_per_m: 7.5,  ampacity_a: 6.0,  shielded: false },
+    WireSpec { id: "ul1015_awg20", cable_family: "UL1015", label: "UL1015 AWG20", area_sq: 0.52, od_mm: 2.6, fixed_bend_mult: 4.5, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 9.8,  ampacity_a: 9.0,  shielded: false },
+    WireSpec { id: "ul1015_awg18", cable_family: "UL1015", label: "UL1015 AWG18", area_sq: 0.82, od_mm: 2.8, fixed_bend_mult: 5.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 13.5, ampacity_a: 13.0, shielded: false },
+    WireSpec { id: "ul1015_awg16", cable_family: "UL1015", label: "UL1015 AWG16", area_sq: 1.31, od_mm: 3.1, fixed_bend_mult: 5.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 19.0, ampacity_a: 18.0, shielded: false },
+    WireSpec { id: "ul1015_awg14", cable_family: "UL1015", label: "UL1015 AWG14", area_sq: 2.08, od_mm: 3.5, fixed_bend_mult: 5.5, flexible_bend_mult: 9.0,  kernel_min_mult: 0.5, weight_g_per_m: 28.0, ampacity_a: 25.0, shielded: false },
+    WireSpec { id: "ul1015_awg12", cable_family: "UL1015", label: "UL1015 AWG12", area_sq: 3.31, od_mm: 4.1, fixed_bend_mult: 5.5, flexible_bend_mult: 9.0,  kernel_min_mult: 0.5, weight_g_per_m: 41.0, ampacity_a: 33.0, shielded: false },
+    WireSpec { id: "ul1015_awg10", cable_family: "UL1015", label: "UL1015 AWG10", area_sq: 5.26, od_mm: 4.9, fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 63.0, ampacity_a: 45.0, shielded: false },
+    WireSpec { id: "ul1015_awg8",  cable_family: "UL1015", label: "UL1015 AWG8",  area_sq: 8.37, od_mm: 6.4, fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 104.0, ampacity_a: 65.0, shielded: false },
+
+    // 9. UL1061 — 박육 SR-PVC 세경 신호·센서 배선 (300V 80℃, 8규격)
+    WireSpec { id: "ul1061_awg30", cable_family: "UL1061", label: "UL1061 AWG30", area_sq: 0.05, od_mm: 0.80, fixed_bend_mult: 3.5, flexible_bend_mult: 5.5, kernel_min_mult: 0.5, weight_g_per_m: 1.0, ampacity_a: 0.8,  shielded: false },
+    WireSpec { id: "ul1061_awg28", cable_family: "UL1061", label: "UL1061 AWG28", area_sq: 0.08, od_mm: 0.90, fixed_bend_mult: 3.5, flexible_bend_mult: 5.5, kernel_min_mult: 0.5, weight_g_per_m: 1.4, ampacity_a: 1.3,  shielded: false },
+    WireSpec { id: "ul1061_awg26", cable_family: "UL1061", label: "UL1061 AWG26", area_sq: 0.13, od_mm: 1.00, fixed_bend_mult: 3.5, flexible_bend_mult: 6.0, kernel_min_mult: 0.5, weight_g_per_m: 2.0, ampacity_a: 2.0,  shielded: false },
+    WireSpec { id: "ul1061_awg24", cable_family: "UL1061", label: "UL1061 AWG24", area_sq: 0.22, od_mm: 1.15, fixed_bend_mult: 3.5, flexible_bend_mult: 6.0, kernel_min_mult: 0.5, weight_g_per_m: 2.8, ampacity_a: 3.2,  shielded: false },
+    WireSpec { id: "ul1061_awg22", cable_family: "UL1061", label: "UL1061 AWG22", area_sq: 0.34, od_mm: 1.30, fixed_bend_mult: 4.0, flexible_bend_mult: 6.0, kernel_min_mult: 0.5, weight_g_per_m: 4.1, ampacity_a: 4.8,  shielded: false },
+    WireSpec { id: "ul1061_awg20", cable_family: "UL1061", label: "UL1061 AWG20", area_sq: 0.52, od_mm: 1.50, fixed_bend_mult: 4.0, flexible_bend_mult: 6.5, kernel_min_mult: 0.5, weight_g_per_m: 6.2, ampacity_a: 7.5,  shielded: false },
+    WireSpec { id: "ul1061_awg18", cable_family: "UL1061", label: "UL1061 AWG18", area_sq: 0.82, od_mm: 1.75, fixed_bend_mult: 4.0, flexible_bend_mult: 7.0, kernel_min_mult: 0.5, weight_g_per_m: 9.4, ampacity_a: 11.0, shielded: false },
+    WireSpec { id: "ul1061_awg16", cable_family: "UL1061", label: "UL1061 AWG16", area_sq: 1.31, od_mm: 2.05, fixed_bend_mult: 4.5, flexible_bend_mult: 7.5, kernel_min_mult: 0.5, weight_g_per_m: 14.2, ampacity_a: 16.0, shielded: false },
+
+    // 10. AWG — 범용 미국규격 하네스 단선 (AWG28 ~ AWG2/0, 16규격)
+    WireSpec { id: "awg28",  cable_family: "AWG", label: "AWG 28",  area_sq: 0.08,  od_mm: 1.1,  fixed_bend_mult: 4.0, flexible_bend_mult: 7.0,  kernel_min_mult: 0.5, weight_g_per_m: 1.8,   ampacity_a: 1.4,   shielded: false },
+    WireSpec { id: "awg26",  cable_family: "AWG", label: "AWG 26",  area_sq: 0.13,  od_mm: 1.3,  fixed_bend_mult: 4.0, flexible_bend_mult: 7.0,  kernel_min_mult: 0.5, weight_g_per_m: 2.6,   ampacity_a: 2.2,   shielded: false },
+    WireSpec { id: "awg24",  cable_family: "AWG", label: "AWG 24",  area_sq: 0.22,  od_mm: 1.5,  fixed_bend_mult: 4.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 3.6,   ampacity_a: 3.5,   shielded: false },
+    WireSpec { id: "awg22",  cable_family: "AWG", label: "AWG 22",  area_sq: 0.34,  od_mm: 1.7,  fixed_bend_mult: 4.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 5.2,   ampacity_a: 5.0,   shielded: false },
+    WireSpec { id: "awg20",  cable_family: "AWG", label: "AWG 20",  area_sq: 0.52,  od_mm: 2.0,  fixed_bend_mult: 4.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 7.5,   ampacity_a: 8.0,   shielded: false },
+    WireSpec { id: "awg18",  cable_family: "AWG", label: "AWG 18",  area_sq: 0.82,  od_mm: 2.5,  fixed_bend_mult: 5.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 12.0,  ampacity_a: 12.0,  shielded: false },
+    WireSpec { id: "awg16",  cable_family: "AWG", label: "AWG 16",  area_sq: 1.31,  od_mm: 3.1,  fixed_bend_mult: 6.0, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 18.5,  ampacity_a: 18.0,  shielded: false },
+    WireSpec { id: "awg14",  cable_family: "AWG", label: "AWG 14",  area_sq: 2.08,  od_mm: 3.5,  fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 27.0,  ampacity_a: 25.0,  shielded: false },
+    WireSpec { id: "awg12",  cable_family: "AWG", label: "AWG 12",  area_sq: 3.31,  od_mm: 4.1,  fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 41.0,  ampacity_a: 33.0,  shielded: false },
+    WireSpec { id: "awg10",  cable_family: "AWG", label: "AWG 10",  area_sq: 5.26,  od_mm: 4.9,  fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 64.0,  ampacity_a: 45.0,  shielded: false },
+    WireSpec { id: "awg8",   cable_family: "AWG", label: "AWG 8",   area_sq: 8.37,  od_mm: 6.2,  fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 102.0, ampacity_a: 65.0,  shielded: false },
+    WireSpec { id: "awg6",   cable_family: "AWG", label: "AWG 6",   area_sq: 13.3,  od_mm: 7.6,  fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 158.0, ampacity_a: 90.0,  shielded: false },
+    WireSpec { id: "awg4",   cable_family: "AWG", label: "AWG 4",   area_sq: 21.2,  od_mm: 9.2,  fixed_bend_mult: 6.5, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 245.0, ampacity_a: 120.0, shielded: false },
+    WireSpec { id: "awg2",   cable_family: "AWG", label: "AWG 2",   area_sq: 33.6,  od_mm: 11.2, fixed_bend_mult: 7.0, flexible_bend_mult: 11.0, kernel_min_mult: 0.5, weight_g_per_m: 380.0, ampacity_a: 165.0, shielded: false },
+    WireSpec { id: "awg1_0", cable_family: "AWG", label: "AWG 1/0", area_sq: 53.5,  od_mm: 13.6, fixed_bend_mult: 7.0, flexible_bend_mult: 11.0, kernel_min_mult: 0.5, weight_g_per_m: 585.0, ampacity_a: 225.0, shielded: false },
+    WireSpec { id: "awg2_0", cable_family: "AWG", label: "AWG 2/0", area_sq: 67.4,  od_mm: 15.2, fixed_bend_mult: 7.5, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 735.0, ampacity_a: 265.0, shielded: false },
+
+    // 11. AVSS — 자동차용 박육 저압전선 (JIS D 6085 / JASO D 611, 8규격)
+    WireSpec { id: "avss_0.3sq",  cable_family: "AVSS", label: "AVSS 0.3SQ",  area_sq: 0.3,  od_mm: 1.4, fixed_bend_mult: 4.0, flexible_bend_mult: 6.0, kernel_min_mult: 0.5, weight_g_per_m: 4.4,  ampacity_a: 8.0,  shielded: false },
     WireSpec { id: "avss_0.5sq",  cable_family: "AVSS", label: "AVSS 0.5SQ",  area_sq: 0.5,  od_mm: 1.6, fixed_bend_mult: 4.0, flexible_bend_mult: 6.0, kernel_min_mult: 0.5, weight_g_per_m: 6.6,  ampacity_a: 11.0, shielded: false },
+    WireSpec { id: "avss_0.75sq", cable_family: "AVSS", label: "AVSS 0.75SQ", area_sq: 0.75, od_mm: 1.8, fixed_bend_mult: 4.0, flexible_bend_mult: 6.5, kernel_min_mult: 0.5, weight_g_per_m: 9.2,  ampacity_a: 14.0, shielded: false },
+    WireSpec { id: "avss_0.85sq", cable_family: "AVSS", label: "AVSS 0.85SQ", area_sq: 0.85, od_mm: 1.9, fixed_bend_mult: 4.0, flexible_bend_mult: 6.5, kernel_min_mult: 0.5, weight_g_per_m: 10.4, ampacity_a: 15.0, shielded: false },
     WireSpec { id: "avss_1.25sq", cable_family: "AVSS", label: "AVSS 1.25SQ", area_sq: 1.25, od_mm: 2.1, fixed_bend_mult: 4.5, flexible_bend_mult: 7.0, kernel_min_mult: 0.5, weight_g_per_m: 14.5, ampacity_a: 19.0, shielded: false },
     WireSpec { id: "avss_2.0sq",  cable_family: "AVSS", label: "AVSS 2.0SQ",  area_sq: 2.0,  od_mm: 2.6, fixed_bend_mult: 5.0, flexible_bend_mult: 8.0, kernel_min_mult: 0.5, weight_g_per_m: 22.5, ampacity_a: 27.0, shielded: false },
-    // 차폐(Shielded) 및 고굴곡 로봇 케이블
-    WireSpec { id: "cvvs_0.75sq",    cable_family: "CVVS",     label: "CVVS 0.75SQ(차폐)", area_sq: 0.75, od_mm: 2.5, fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 16.5, ampacity_a: 10.0, shielded: true },
-    WireSpec { id: "liycy_0.5sq",    cable_family: "LIYCY",    label: "LIYCY 0.5SQ(차폐)", area_sq: 0.5,  od_mm: 2.1, fixed_bend_mult: 6.0, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 13.0, ampacity_a: 7.5,  shielded: true },
-    WireSpec { id: "silicone_awg16", cable_family: "Silicone", label: "Silicone AWG16(고굴곡)", area_sq: 1.31, od_mm: 3.0, fixed_bend_mult: 3.0, flexible_bend_mult: 5.0, kernel_min_mult: 0.5, weight_g_per_m: 17.5, ampacity_a: 22.0, shielded: false },
+    WireSpec { id: "avss_3.0sq",  cable_family: "AVSS", label: "AVSS 3.0SQ",  area_sq: 3.0,  od_mm: 3.4, fixed_bend_mult: 5.5, flexible_bend_mult: 8.5, kernel_min_mult: 0.5, weight_g_per_m: 34.0, ampacity_a: 36.0, shielded: false },
+    WireSpec { id: "avss_5.0sq",  cable_family: "AVSS", label: "AVSS 5.0SQ",  area_sq: 5.0,  od_mm: 4.4, fixed_bend_mult: 6.0, flexible_bend_mult: 9.0, kernel_min_mult: 0.5, weight_g_per_m: 56.0, ampacity_a: 49.0, shielded: false },
+
+    // 12. FLRY — 유럽 자동차용 박육 PVC 전선 (DIN 72551 / ISO 6722, 8규격)
+    WireSpec { id: "flry_0.35sq", cable_family: "FLRY", label: "FLRY 0.35SQ", area_sq: 0.35, od_mm: 1.3, fixed_bend_mult: 4.0, flexible_bend_mult: 6.0, kernel_min_mult: 0.5, weight_g_per_m: 4.5,  ampacity_a: 9.0,  shielded: false },
+    WireSpec { id: "flry_0.5sq",  cable_family: "FLRY", label: "FLRY 0.5SQ",  area_sq: 0.5,  od_mm: 1.5, fixed_bend_mult: 4.0, flexible_bend_mult: 6.0, kernel_min_mult: 0.5, weight_g_per_m: 6.3,  ampacity_a: 11.5, shielded: false },
+    WireSpec { id: "flry_0.75sq", cable_family: "FLRY", label: "FLRY 0.75SQ", area_sq: 0.75, od_mm: 1.8, fixed_bend_mult: 4.0, flexible_bend_mult: 6.5, kernel_min_mult: 0.5, weight_g_per_m: 9.0,  ampacity_a: 15.0, shielded: false },
+    WireSpec { id: "flry_1.0sq",  cable_family: "FLRY", label: "FLRY 1.0SQ",  area_sq: 1.0,  od_mm: 2.0, fixed_bend_mult: 4.5, flexible_bend_mult: 7.0, kernel_min_mult: 0.5, weight_g_per_m: 11.8, ampacity_a: 18.0, shielded: false },
+    WireSpec { id: "flry_1.5sq",  cable_family: "FLRY", label: "FLRY 1.5SQ",  area_sq: 1.5,  od_mm: 2.3, fixed_bend_mult: 4.5, flexible_bend_mult: 7.0, kernel_min_mult: 0.5, weight_g_per_m: 16.8, ampacity_a: 23.0, shielded: false },
+    WireSpec { id: "flry_2.5sq",  cable_family: "FLRY", label: "FLRY 2.5SQ",  area_sq: 2.5,  od_mm: 2.9, fixed_bend_mult: 5.0, flexible_bend_mult: 8.0, kernel_min_mult: 0.5, weight_g_per_m: 27.5, ampacity_a: 31.0, shielded: false },
+    WireSpec { id: "flry_4.0sq",  cable_family: "FLRY", label: "FLRY 4.0SQ",  area_sq: 4.0,  od_mm: 3.6, fixed_bend_mult: 5.5, flexible_bend_mult: 8.5, kernel_min_mult: 0.5, weight_g_per_m: 43.0, ampacity_a: 42.0, shielded: false },
+    WireSpec { id: "flry_6.0sq",  cable_family: "FLRY", label: "FLRY 6.0SQ",  area_sq: 6.0,  od_mm: 4.3, fixed_bend_mult: 6.0, flexible_bend_mult: 9.0, kernel_min_mult: 0.5, weight_g_per_m: 64.0, ampacity_a: 54.0, shielded: false },
+
+    // 13. Silicone — 고내열·초유연 실리콘 전선 (UL3135/3239, 200℃, 11규격)
+    WireSpec { id: "silicone_awg26", cable_family: "Silicone", label: "Silicone AWG26", area_sq: 0.13, od_mm: 1.5, fixed_bend_mult: 2.5, flexible_bend_mult: 4.5, kernel_min_mult: 0.5, weight_g_per_m: 2.8,   ampacity_a: 3.0,   shielded: false },
+    WireSpec { id: "silicone_awg24", cable_family: "Silicone", label: "Silicone AWG24", area_sq: 0.22, od_mm: 1.6, fixed_bend_mult: 2.5, flexible_bend_mult: 4.5, kernel_min_mult: 0.5, weight_g_per_m: 3.8,   ampacity_a: 5.0,   shielded: false },
+    WireSpec { id: "silicone_awg22", cable_family: "Silicone", label: "Silicone AWG22", area_sq: 0.34, od_mm: 1.7, fixed_bend_mult: 2.5, flexible_bend_mult: 4.5, kernel_min_mult: 0.5, weight_g_per_m: 5.0,   ampacity_a: 7.5,   shielded: false },
+    WireSpec { id: "silicone_awg20", cable_family: "Silicone", label: "Silicone AWG20", area_sq: 0.52, od_mm: 1.9, fixed_bend_mult: 3.0, flexible_bend_mult: 5.0, kernel_min_mult: 0.5, weight_g_per_m: 7.2,   ampacity_a: 11.0,  shielded: false },
+    WireSpec { id: "silicone_awg18", cable_family: "Silicone", label: "Silicone AWG18", area_sq: 0.82, od_mm: 2.3, fixed_bend_mult: 3.0, flexible_bend_mult: 5.0, kernel_min_mult: 0.5, weight_g_per_m: 11.2,  ampacity_a: 16.0,  shielded: false },
+    WireSpec { id: "silicone_awg16", cable_family: "Silicone", label: "Silicone AWG16", area_sq: 1.31, od_mm: 3.0, fixed_bend_mult: 3.0, flexible_bend_mult: 5.0, kernel_min_mult: 0.5, weight_g_per_m: 17.5,  ampacity_a: 22.0,  shielded: false },
+    WireSpec { id: "silicone_awg14", cable_family: "Silicone", label: "Silicone AWG14", area_sq: 2.08, od_mm: 3.5, fixed_bend_mult: 3.5, flexible_bend_mult: 5.5, kernel_min_mult: 0.5, weight_g_per_m: 26.5,  ampacity_a: 32.0,  shielded: false },
+    WireSpec { id: "silicone_awg12", cable_family: "Silicone", label: "Silicone AWG12", area_sq: 3.31, od_mm: 4.5, fixed_bend_mult: 3.5, flexible_bend_mult: 6.0, kernel_min_mult: 0.5, weight_g_per_m: 42.0,  ampacity_a: 45.0,  shielded: false },
+    WireSpec { id: "silicone_awg10", cable_family: "Silicone", label: "Silicone AWG10", area_sq: 5.26, od_mm: 5.5, fixed_bend_mult: 4.0, flexible_bend_mult: 6.0, kernel_min_mult: 0.5, weight_g_per_m: 66.0,  ampacity_a: 65.0,  shielded: false },
+    WireSpec { id: "silicone_awg8",  cable_family: "Silicone", label: "Silicone AWG8",  area_sq: 8.37, od_mm: 6.5, fixed_bend_mult: 4.0, flexible_bend_mult: 6.5, kernel_min_mult: 0.5, weight_g_per_m: 102.0, ampacity_a: 90.0,  shielded: false },
+    WireSpec { id: "silicone_awg6",  cable_family: "Silicone", label: "Silicone AWG6",  area_sq: 13.3, od_mm: 8.5, fixed_bend_mult: 4.5, flexible_bend_mult: 7.0, kernel_min_mult: 0.5, weight_g_per_m: 162.0, ampacity_a: 130.0, shielded: false },
+
+    // 14. Teflon — 불소수지 PTFE/FEP 고내열·내화학 전선 (UL1332, 200~260℃, 9규격)
+    WireSpec { id: "teflon_awg28", cable_family: "Teflon", label: "Teflon(FEP) AWG28", area_sq: 0.08, od_mm: 1.0, fixed_bend_mult: 4.0, flexible_bend_mult: 7.0, kernel_min_mult: 0.5, weight_g_per_m: 1.9,  ampacity_a: 2.0,  shielded: false },
+    WireSpec { id: "teflon_awg26", cable_family: "Teflon", label: "Teflon(FEP) AWG26", area_sq: 0.13, od_mm: 1.1, fixed_bend_mult: 4.0, flexible_bend_mult: 7.0, kernel_min_mult: 0.5, weight_g_per_m: 2.6,  ampacity_a: 3.0,  shielded: false },
+    WireSpec { id: "teflon_awg24", cable_family: "Teflon", label: "Teflon(FEP) AWG24", area_sq: 0.22, od_mm: 1.3, fixed_bend_mult: 4.0, flexible_bend_mult: 7.5, kernel_min_mult: 0.5, weight_g_per_m: 3.9,  ampacity_a: 5.0,  shielded: false },
+    WireSpec { id: "teflon_awg22", cable_family: "Teflon", label: "Teflon(FEP) AWG22", area_sq: 0.34, od_mm: 1.5, fixed_bend_mult: 4.5, flexible_bend_mult: 8.0, kernel_min_mult: 0.5, weight_g_per_m: 5.6,  ampacity_a: 7.5,  shielded: false },
+    WireSpec { id: "teflon_awg20", cable_family: "Teflon", label: "Teflon(FEP) AWG20", area_sq: 0.52, od_mm: 1.7, fixed_bend_mult: 4.5, flexible_bend_mult: 8.0, kernel_min_mult: 0.5, weight_g_per_m: 8.2,  ampacity_a: 11.0, shielded: false },
+    WireSpec { id: "teflon_awg18", cable_family: "Teflon", label: "Teflon(FEP) AWG18", area_sq: 0.82, od_mm: 2.0, fixed_bend_mult: 5.0, flexible_bend_mult: 8.5, kernel_min_mult: 0.5, weight_g_per_m: 12.2, ampacity_a: 16.0, shielded: false },
+    WireSpec { id: "teflon_awg16", cable_family: "Teflon", label: "Teflon(FEP) AWG16", area_sq: 1.31, od_mm: 2.3, fixed_bend_mult: 5.0, flexible_bend_mult: 9.0, kernel_min_mult: 0.5, weight_g_per_m: 17.8, ampacity_a: 23.0, shielded: false },
+    WireSpec { id: "teflon_awg14", cable_family: "Teflon", label: "Teflon(FEP) AWG14", area_sq: 2.08, od_mm: 2.8, fixed_bend_mult: 5.5, flexible_bend_mult: 9.5, kernel_min_mult: 0.5, weight_g_per_m: 27.0, ampacity_a: 33.0, shielded: false },
+    WireSpec { id: "teflon_awg12", cable_family: "Teflon", label: "Teflon(FEP) AWG12", area_sq: 3.31, od_mm: 3.4, fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 41.5, ampacity_a: 45.0, shielded: false },
+
+    // 15. MIL22759 — 군용·항공우주 ETFE/PTFE 경량 전선 (MIL-W-22759/32·34, VG95234 최적, 10규격)
+    WireSpec { id: "mil22759_awg26", cable_family: "MIL22759", label: "MIL-W-22759 AWG26", area_sq: 0.13, od_mm: 0.86, fixed_bend_mult: 4.5, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 2.1,  ampacity_a: 3.5,  shielded: false },
+    WireSpec { id: "mil22759_awg24", cable_family: "MIL22759", label: "MIL-W-22759 AWG24", area_sq: 0.22, od_mm: 1.02, fixed_bend_mult: 4.5, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 3.1,  ampacity_a: 5.5,  shielded: false },
+    WireSpec { id: "mil22759_awg22", cable_family: "MIL22759", label: "MIL-W-22759 AWG22", area_sq: 0.34, od_mm: 1.19, fixed_bend_mult: 5.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 4.6,  ampacity_a: 8.0,  shielded: false },
+    WireSpec { id: "mil22759_awg20", cable_family: "MIL22759", label: "MIL-W-22759 AWG20", area_sq: 0.52, od_mm: 1.47, fixed_bend_mult: 5.0, flexible_bend_mult: 8.5,  kernel_min_mult: 0.5, weight_g_per_m: 7.0,  ampacity_a: 11.5, shielded: false },
+    WireSpec { id: "mil22759_awg18", cable_family: "MIL22759", label: "MIL-W-22759 AWG18", area_sq: 0.82, od_mm: 1.78, fixed_bend_mult: 5.0, flexible_bend_mult: 9.0,  kernel_min_mult: 0.5, weight_g_per_m: 10.8, ampacity_a: 16.0, shielded: false },
+    WireSpec { id: "mil22759_awg16", cable_family: "MIL22759", label: "MIL-W-22759 AWG16", area_sq: 1.31, od_mm: 2.03, fixed_bend_mult: 5.5, flexible_bend_mult: 9.5,  kernel_min_mult: 0.5, weight_g_per_m: 14.5, ampacity_a: 22.0, shielded: false },
+    WireSpec { id: "mil22759_awg14", cable_family: "MIL22759", label: "MIL-W-22759 AWG14", area_sq: 2.08, od_mm: 2.54, fixed_bend_mult: 5.5, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 22.8, ampacity_a: 32.0, shielded: false },
+    WireSpec { id: "mil22759_awg12", cable_family: "MIL22759", label: "MIL-W-22759 AWG12", area_sq: 3.31, od_mm: 3.18, fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 35.5, ampacity_a: 42.0, shielded: false },
+    WireSpec { id: "mil22759_awg10", cable_family: "MIL22759", label: "MIL-W-22759 AWG10", area_sq: 5.26, od_mm: 3.96, fixed_bend_mult: 6.0, flexible_bend_mult: 10.5, kernel_min_mult: 0.5, weight_g_per_m: 56.0, ampacity_a: 58.0, shielded: false },
+    WireSpec { id: "mil22759_awg8",  cable_family: "MIL22759", label: "MIL-W-22759 AWG8",  area_sq: 8.37, od_mm: 5.45, fixed_bend_mult: 6.5, flexible_bend_mult: 11.0, kernel_min_mult: 0.5, weight_g_per_m: 96.0, ampacity_a: 82.0, shielded: false },
+
+    // 16. LIYCY — 유럽 편조 차폐 신호·통신 케이블 (DIN VDE 0812, 8규격)
+    WireSpec { id: "liycy_0.14sq", cable_family: "LIYCY", label: "LIYCY 0.14SQ(차폐)", area_sq: 0.14, od_mm: 1.5, fixed_bend_mult: 6.0, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 6.5,  ampacity_a: 2.5,  shielded: true },
+    WireSpec { id: "liycy_0.25sq", cable_family: "LIYCY", label: "LIYCY 0.25SQ(차폐)", area_sq: 0.25, od_mm: 1.7, fixed_bend_mult: 6.0, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 8.5,  ampacity_a: 4.0,  shielded: true },
+    WireSpec { id: "liycy_0.34sq", cable_family: "LIYCY", label: "LIYCY 0.34SQ(차폐)", area_sq: 0.34, od_mm: 1.9, fixed_bend_mult: 6.0, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 10.5, ampacity_a: 5.5,  shielded: true },
+    WireSpec { id: "liycy_0.5sq",  cable_family: "LIYCY", label: "LIYCY 0.5SQ(차폐)",  area_sq: 0.5,  od_mm: 2.1, fixed_bend_mult: 6.0, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 13.0, ampacity_a: 7.5,  shielded: true },
+    WireSpec { id: "liycy_0.75sq", cable_family: "LIYCY", label: "LIYCY 0.75SQ(차폐)", area_sq: 0.75, od_mm: 2.4, fixed_bend_mult: 6.0, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 17.5, ampacity_a: 11.0, shielded: true },
+    WireSpec { id: "liycy_1.0sq",  cable_family: "LIYCY", label: "LIYCY 1.0SQ(차폐)",  area_sq: 1.0,  od_mm: 2.7, fixed_bend_mult: 6.5, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 22.0, ampacity_a: 14.0, shielded: true },
+    WireSpec { id: "liycy_1.5sq",  cable_family: "LIYCY", label: "LIYCY 1.5SQ(차폐)",  area_sq: 1.5,  od_mm: 3.1, fixed_bend_mult: 6.5, flexible_bend_mult: 12.5, kernel_min_mult: 0.5, weight_g_per_m: 29.0, ampacity_a: 18.0, shielded: true },
+    WireSpec { id: "liycy_2.5sq",  cable_family: "LIYCY", label: "LIYCY 2.5SQ(차폐)",  area_sq: 2.5,  od_mm: 3.7, fixed_bend_mult: 7.0, flexible_bend_mult: 13.0, kernel_min_mult: 0.5, weight_g_per_m: 44.0, ampacity_a: 26.0, shielded: true },
+
+    // 17. Robot — 고굴곡 로봇·드래그체인 PUR 가동 케이블 (Chainflex급, 9규격)
+    WireSpec { id: "robot_0.25sq", cable_family: "Robot", label: "Robot PUR 0.25SQ", area_sq: 0.25, od_mm: 1.7, fixed_bend_mult: 4.0, flexible_bend_mult: 6.8, kernel_min_mult: 0.5, weight_g_per_m: 7.5,  ampacity_a: 4.0,  shielded: false },
+    WireSpec { id: "robot_0.34sq", cable_family: "Robot", label: "Robot PUR 0.34SQ", area_sq: 0.34, od_mm: 1.9, fixed_bend_mult: 4.0, flexible_bend_mult: 6.8, kernel_min_mult: 0.5, weight_g_per_m: 9.2,  ampacity_a: 5.5,  shielded: false },
+    WireSpec { id: "robot_0.5sq",  cable_family: "Robot", label: "Robot PUR 0.5SQ",  area_sq: 0.5,  od_mm: 2.1, fixed_bend_mult: 4.0, flexible_bend_mult: 6.8, kernel_min_mult: 0.5, weight_g_per_m: 12.0, ampacity_a: 8.0,  shielded: false },
+    WireSpec { id: "robot_0.75sq", cable_family: "Robot", label: "Robot PUR 0.75SQ", area_sq: 0.75, od_mm: 2.4, fixed_bend_mult: 4.0, flexible_bend_mult: 7.5, kernel_min_mult: 0.5, weight_g_per_m: 16.0, ampacity_a: 11.0, shielded: false },
+    WireSpec { id: "robot_1.0sq",  cable_family: "Robot", label: "Robot PUR 1.0SQ",  area_sq: 1.0,  od_mm: 2.7, fixed_bend_mult: 4.0, flexible_bend_mult: 7.5, kernel_min_mult: 0.5, weight_g_per_m: 20.5, ampacity_a: 14.0, shielded: false },
+    WireSpec { id: "robot_1.5sq",  cable_family: "Robot", label: "Robot PUR 1.5SQ",  area_sq: 1.5,  od_mm: 3.1, fixed_bend_mult: 4.5, flexible_bend_mult: 7.5, kernel_min_mult: 0.5, weight_g_per_m: 28.0, ampacity_a: 19.0, shielded: false },
+    WireSpec { id: "robot_2.5sq",  cable_family: "Robot", label: "Robot PUR 2.5SQ",  area_sq: 2.5,  od_mm: 3.7, fixed_bend_mult: 4.5, flexible_bend_mult: 7.5, kernel_min_mult: 0.5, weight_g_per_m: 42.0, ampacity_a: 27.0, shielded: false },
+    WireSpec { id: "robot_4.0sq",  cable_family: "Robot", label: "Robot PUR 4.0SQ",  area_sq: 4.0,  od_mm: 4.4, fixed_bend_mult: 5.0, flexible_bend_mult: 8.5, kernel_min_mult: 0.5, weight_g_per_m: 62.0, ampacity_a: 37.0, shielded: false },
+    WireSpec { id: "robot_6.0sq",  cable_family: "Robot", label: "Robot PUR 6.0SQ",  area_sq: 6.0,  od_mm: 5.3, fixed_bend_mult: 5.0, flexible_bend_mult: 8.5, kernel_min_mult: 0.5, weight_g_per_m: 90.0, ampacity_a: 48.0, shielded: false },
+
+    // 18. Coax — 동축 RF·영상·안테나 케이블 (50Ω / 75Ω, 6규격)
+    WireSpec { id: "coax_rg316", cable_family: "Coax", label: "RG-316 (50Ω PTFE)", area_sq: 0.14, od_mm: 2.5,  fixed_bend_mult: 5.0, flexible_bend_mult: 8.0,  kernel_min_mult: 0.5, weight_g_per_m: 15.0,  ampacity_a: 2.0,  shielded: true },
+    WireSpec { id: "coax_rg174", cable_family: "Coax", label: "RG-174 (50Ω PVC)",  area_sq: 0.14, od_mm: 2.8,  fixed_bend_mult: 5.5, flexible_bend_mult: 9.0,  kernel_min_mult: 0.5, weight_g_per_m: 12.5,  ampacity_a: 2.0,  shielded: true },
+    WireSpec { id: "coax_rg58",  cable_family: "Coax", label: "RG-58 (50Ω)",       area_sq: 0.52, od_mm: 5.0,  fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 38.0,  ampacity_a: 6.0,  shielded: true },
+    WireSpec { id: "coax_rg142", cable_family: "Coax", label: "RG-142 (50Ω 이중차폐)", area_sq: 0.70, od_mm: 5.0, fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 64.0, ampacity_a: 8.0,  shielded: true },
+    WireSpec { id: "coax_rg59",  cable_family: "Coax", label: "RG-59 (75Ω 영상)",  area_sq: 0.32, od_mm: 6.1,  fixed_bend_mult: 6.0, flexible_bend_mult: 10.0, kernel_min_mult: 0.5, weight_g_per_m: 54.0,  ampacity_a: 4.0,  shielded: true },
+    WireSpec { id: "coax_rg213", cable_family: "Coax", label: "RG-213 (50Ω 대구경)", area_sq: 3.5, od_mm: 10.3, fixed_bend_mult: 8.0, flexible_bend_mult: 12.0, kernel_min_mult: 0.5, weight_g_per_m: 158.0, ampacity_a: 20.0, shielded: true },
 ];
+
+#[allow(dead_code)]
+pub const WIRE_FAMILIES: &[(&str, &str)] = &[
+    ("KIV",      "KIV (제어반·동력 0.3~240SQ)"),
+    ("HIV",      "HIV (75℃ 내열 배전반 1.5~95SQ)"),
+    ("VCTF",     "VCTF (비닐 캡타이어 유연 0.5~5.5SQ)"),
+    ("CV",       "TFR-CV / CV (XLPE 동력·난연 1.5~120SQ)"),
+    ("CVV",      "CVV (제어용 비차폐 0.75~4.0SQ)"),
+    ("CVVS",     "CVVS (제어용 동테이프 차폐 0.75~4.0SQ)"),
+    ("UL1007",   "UL1007 (300V 전자 내부배선 AWG30~16)"),
+    ("UL1015",   "UL1015 (600V 제어반 고내압 AWG26~8)"),
+    ("UL1061",   "UL1061 (박육 세경 신호선 AWG30~16)"),
+    ("AWG",      "AWG (범용 미국규격 AWG28~2/0)"),
+    ("AVSS",     "AVSS (자동차용 박육 JIS 0.3~5.0SQ)"),
+    ("FLRY",     "FLRY (유럽 자동차용 DIN 0.35~6.0SQ)"),
+    ("Silicone", "Silicone (200℃ 초유연 실리콘 AWG26~6)"),
+    ("Teflon",   "Teflon PTFE/FEP (260℃ 고내열 AWG28~12)"),
+    ("MIL22759", "MIL-W-22759 (군용·항공 경량 AWG26~8)"),
+    ("LIYCY",    "LIYCY (유럽 편조 차폐 신호 0.14~2.5SQ)"),
+    ("Robot",    "Robot PUR (고굴곡 로봇·드래그체인 0.25~6SQ)"),
+    ("Coax",     "Coax RG (동축 RF·영상 50Ω/75Ω)"),
+    ("Custom",   "사용자 등록 규격 (Custom)"),
+];
+
+/// 주어진 전선 규격 ID가 속한 전선 종류(`wire_family`) 코드를 반환합니다.
+pub fn wire_family_for_spec(spec_id: &str) -> String {
+    if let Some(w) = find_wire(spec_id) {
+        return w.cable_family.to_string();
+    }
+    let trimmed = spec_id.trim();
+    if !trimmed.is_empty()
+        && load_custom_wire_specs()
+            .iter()
+            .any(|c| c.id.eq_ignore_ascii_case(trimmed) || c.label.eq_ignore_ascii_case(trimmed))
+    {
+        return "Custom".to_string();
+    }
+    "KIV".to_string()
+}
+
+/// 선택한 전선 종류(`family`)에 해당하는 선 굵기(`wire_spec`) 동적 드롭다운 목록을 생성합니다.
+/// 현재 `current_spec`이 새 종류에 없으면 단면적(`area_sq`)이 가장 비슷한 굵기를 자동 추천해 반환합니다.
+pub fn build_wire_spec_choices_for_family(
+    family: &str,
+    current_spec: &str,
+) -> (Vec<Value>, Option<String>) {
+    let cur_trim = current_spec.trim();
+    let cur_area = find_wire_resolved(cur_trim).map(|w| w.area_sq).unwrap_or(1.5);
+
+    if family == "Custom" {
+        let custom = load_custom_wire_specs();
+        if !custom.is_empty() {
+            let mut choices: Vec<Value> = Vec::with_capacity(custom.len());
+            let mut cur_in_list = false;
+            let mut best_id: Option<(String, f64)> = None;
+            for c in &custom {
+                if c.id.len() > 64 {
+                    continue;
+                }
+                if c.id == cur_trim {
+                    cur_in_list = true;
+                }
+                let diff = (c.area_sq - cur_area).abs();
+                if best_id.as_ref().map(|(_, bd)| diff < *bd).unwrap_or(true) {
+                    best_id = Some((c.id.clone(), diff));
+                }
+                let sh = if c.shielded { " · 차폐" } else { "" };
+                let title = sanitize_dialog_text(
+                    &format!("{} (Ø{:.1}mm · {:.0}A{sh})", c.label, c.od_mm, c.ampacity_a),
+                    120,
+                );
+                choices.push(json!({ "const": c.id, "title": title }));
+            }
+            if !choices.is_empty() {
+                let auto_val = if cur_in_list {
+                    None
+                } else {
+                    best_id.map(|(id, _)| id)
+                };
+                return (choices, auto_val);
+            }
+        }
+    }
+
+    let eff_family = if WIRE_TABLE.iter().any(|w| w.cable_family == family) {
+        family
+    } else {
+        "KIV"
+    };
+
+    let mut choices: Vec<Value> = Vec::new();
+    let mut cur_in_list = false;
+    let mut best_id: Option<(&'static str, f64)> = None;
+
+    for w in WIRE_TABLE.iter().filter(|w| w.cable_family == eff_family) {
+        if w.id == cur_trim {
+            cur_in_list = true;
+        }
+        let diff = (w.area_sq - cur_area).abs();
+        if best_id.as_ref().map(|(_, bd)| diff < *bd).unwrap_or(true) {
+            best_id = Some((w.id, diff));
+        }
+        let sh = if w.shielded { " · 차폐" } else { "" };
+        let title = sanitize_dialog_text(
+            &format!(
+                "{} · Ø{:.1}mm ({:.2}mm² · {:.0}A{sh})",
+                w.label, w.od_mm, w.area_sq, w.ampacity_a
+            ),
+            120,
+        );
+        choices.push(json!({ "const": w.id, "title": title }));
+    }
+
+    let auto_val = if cur_in_list {
+        None
+    } else {
+        best_id.map(|(id, _)| id.to_string())
+    };
+    (choices, auto_val)
+}
+
+/// `dialog@0.1` 훅 공통 헬퍼: `wire_family` 선택에 맞춰 `wire_spec` 동적 굵기 목록(`choices`)을 갱신하고,
+/// 종류를 변경했을 때 가장 가까운 단면적 굵기로 자동 전환해 SolidCraft 0.76 선택 제약을 100% 보장합니다.
+pub fn apply_wire_family_dialog_patch(
+    patch: &mut serde_json::Map<String, Value>,
+    vals: &Value,
+    record_spec: Option<&str>,
+) {
+    let raw_family = vals
+        .get("wire_family")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_spec = vals
+        .get("wire_spec")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // 레코드(edit-harness/branch-harness)에서 규격을 처음 불러올 때: 레코드 기준 종류/굵기를 기본값으로 제안
+    let effective_family = if let Some(fam) = raw_family {
+        fam.to_string()
+    } else if let Some(rs) = record_spec.filter(|s| !s.is_empty()) {
+        wire_family_for_spec(rs)
+    } else if let Some(sp) = raw_spec {
+        wire_family_for_spec(sp)
+    } else {
+        "KIV".to_string()
+    };
+
+    if let Some(rs) = record_spec.filter(|s| !s.is_empty()) {
+        let rec_fam = wire_family_for_spec(rs);
+        patch.insert("wire_family".to_string(), json!({ "default": rec_fam }));
+        let active_fam = raw_family.unwrap_or(rec_fam.as_str());
+        let cur_spec = raw_spec.unwrap_or(rs);
+        let (mut choices, auto_val) = build_wire_spec_choices_for_family(active_fam, cur_spec);
+        // record의 default가 choices 안에 없으면 안전하게 포함
+        let target_default = if choices.iter().any(|c| c.get("const").and_then(|v| v.as_str()) == Some(rs)) {
+            rs.to_string()
+        } else {
+            auto_val.clone().unwrap_or_else(|| {
+                choices
+                    .first()
+                    .and_then(|c| c.get("const"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("kiv_1.5sq")
+                    .to_string()
+            })
+        };
+        if !choices.iter().any(|c| c.get("const").and_then(|v| v.as_str()) == Some(target_default.as_str()))
+            && choices.len() < 256
+        {
+            choices.push(json!({ "const": target_default, "title": target_default }));
+        }
+        let mut obj = patch
+            .get("wire_spec")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        obj.insert("choices".to_string(), Value::Array(choices));
+        obj.insert("default".to_string(), json!(target_default));
+        if let Some(av) = auto_val {
+            // 사용자가 wire_family를 명시적으로 다른 종류로 바꿨을 때 value 즉시 동기화
+            if raw_family.is_some() && raw_family != Some(rec_fam.as_str()) {
+                obj.insert("value".to_string(), json!(av));
+            }
+        }
+        patch.insert("wire_spec".to_string(), Value::Object(obj));
+        return;
+    }
+
+    let cur_spec = raw_spec.unwrap_or("kiv_1.5sq");
+    let (choices, auto_val) = build_wire_spec_choices_for_family(&effective_family, cur_spec);
+    if choices.is_empty() {
+        return;
+    }
+    let mut obj = patch
+        .get("wire_spec")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    obj.insert("choices".to_string(), Value::Array(choices));
+    if let Some(av) = auto_val {
+        obj.insert("value".to_string(), json!(av));
+    }
+    patch.insert("wire_spec".to_string(), Value::Object(obj));
+}
 
 pub const USER_SPECS_KEY: &str = "custom_wire_specs";
 
