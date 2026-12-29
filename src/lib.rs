@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.2.0, SolidCraft 0.76.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.2.1, SolidCraft 0.76.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -119,18 +119,39 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.2.0");
+        assert_eq!(manifest["version"], "1.2.1");
         assert_eq!(manifest["min_host_version"], "0.76.0");
         assert_eq!(manifest["$defs"]["z"]["default"], json!(1), "wire_count default must be 1");
         assert_eq!(manifest["$defs"]["n"]["default"], json!("none"), "terminal_finish default must be none");
-        // v1.0.5: routing_duty offers fixed / flexible / custom, bend_mult_override visible only when custom, tube_wall_mm visible only when tube
+        // v1.2.1: routing_duty offers fixed / flexible / radius_mm / custom right below wire_spec/wire_count
         let aq_opts = manifest["$defs"]["aq"]["oneOf"].as_array().unwrap();
         assert!(aq_opts.iter().any(|o| o["const"] == json!("custom")), "routing_duty must include custom option");
+        assert!(aq_opts.iter().any(|o| o["const"] == json!("radius_mm")), "routing_duty must include direct radius_mm option");
+        assert_eq!(
+            manifest["$defs"]["bR"]["x-solidcraft-visible-when"],
+            json!({"field": "routing_duty", "eq": "radius_mm"}),
+            "bend_radius_mm must show only when routing_duty == radius_mm"
+        );
         assert_eq!(
             manifest["$defs"]["aE"]["x-solidcraft-visible-when"],
             json!({"field": "routing_duty", "eq": "custom"}),
             "bend_mult_override must show only when routing_duty == custom"
         );
+        for ename in ["auto-spline-harness", "edit-harness"] {
+            let needle = format!("\"name\":\"{ename}\"");
+            let start = raw.find(&needle).expect("entry must exist in raw plugin.json");
+            let slice = &raw[start..];
+            let p_ws = slice.find("\"wire_spec\":").unwrap();
+            let p_wc = slice.find("\"wire_count\":").unwrap();
+            let p_rd = slice.find("\"routing_duty\":").unwrap();
+            let p_br = slice.find("\"bend_radius_mm\":").unwrap();
+            let p_bm = slice.find("\"bend_mult_override\":").unwrap();
+            let p_tf = slice.find("\"terminal_finish\":").unwrap();
+            assert!(
+                p_ws < p_wc && p_wc < p_rd && p_rd < p_br && p_br < p_bm && p_bm < p_tf,
+                "{ename} must declare routing_duty, bend_radius_mm, bend_mult_override directly below wire_spec/wire_count"
+            );
+        }
         assert_eq!(
             manifest["$defs"]["N"]["x-solidcraft-visible-when"],
             json!({"field": "harness_style", "eq": "tube"}),
@@ -4242,12 +4263,24 @@ mod tests {
             .find(|(c, _)| c == "sketch.spline3d" || c == "sketch.spline3d.control_point")
             .expect("Main spline must exist");
         let pts = first_sp.1["points"].as_array().unwrap();
+        let p0x = pts[0][0].as_f64().unwrap();
+        let p0y = pts[0][1].as_f64().unwrap();
         let p0z = pts[0][2].as_f64().unwrap();
-        let p1z = pts[1][2].as_f64().unwrap();
+        // Measure full collinear straight lead along +Z (v1.2.1 subdivides the straight lead for B-spline speed matching)
+        let mut lead_top_z = p0z;
+        for pt in pts.iter().skip(1) {
+            let dx = (pt[0].as_f64().unwrap() - p0x).abs();
+            let dy = (pt[1].as_f64().unwrap() - p0y).abs();
+            if dx < 0.2 && dy < 0.2 {
+                lead_top_z = lead_top_z.max(pt[2].as_f64().unwrap());
+            } else {
+                break;
+            }
+        }
         assert!(
-            (p1z - p0z) > 25.0,
+            (lead_top_z - p0z) > 25.0,
             "Bend-radius-aware stub must exceed 25mm for KIV 16SQ R_req=29.6mm, got {:.1}mm",
-            p1z - p0z
+            lead_top_z - p0z
         );
         assert!(pts.len() >= 5, "Bend-radius shoulder + end orient lead must produce smooth multi-point spline: {}", pts.len());
 
@@ -7441,5 +7474,166 @@ mod tests {
             pts.iter().any(|p| p[2] > 18.5),
             "detour point must lift cleanly above RibWall top (z=14mm + clearance): {:?}", *pts
         );
+    }
+
+    #[test]
+    fn test_v121_pin_terminal_exit_bend_radius_direct_mm_and_edit_rebuild() {
+        use crate::harness_mod::resolve_effective_bend_radius_ex;
+        use crate::strip_engine::{compute_min_curvature_radius, sample_centerline_for_kind};
+
+        // 1) Hidden default bend_mult_override=6.0 MUST NOT override fixed/flexible wire duties!
+        let (r_fix, m_fix) = resolve_effective_bend_radius_ex("wire", "kiv_1.5sq", 3.0, "fixed", 6.0, 20.0, 4.0);
+        assert!((m_fix - 4.0).abs() < 1e-6 && (r_fix - 12.0).abs() < 1e-6, "fixed must ignore hidden override: r={r_fix}, m={m_fix}");
+        let (r_flex, m_flex) = resolve_effective_bend_radius_ex("wire", "kiv_16sq", 7.8, "flexible", 4.0, 20.0, 4.0);
+        assert!((m_flex - 8.0).abs() < 1e-6 && (r_flex - 62.4).abs() < 1e-4, "flexible must ignore hidden override=4: r={r_flex}, m={m_flex}");
+        // Direct radius_mm mode applies exact requested millimeter radius!
+        let (r_mm, _) = resolve_effective_bend_radius_ex("wire", "kiv_1.5sq", 3.0, "radius_mm", 4.0, 28.0, 4.0);
+        assert!((r_mm - 28.0).abs() < 1e-6, "radius_mm must apply 28.0mm directly, got {r_mm}");
+
+        // 2) Reproduce user photo: vertical pin terminals (+Z) on a flange, 2-point & 3-point routes,
+        //    creating with small radius (12mm) and editing via edit-harness to direct 35mm radius!
+        let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({ "document": { "harnesses": {}, "connectors": {} } })));
+        let sr = saved_doc.clone();
+        let cable_curves: Rc<RefCell<Vec<(String, Vec<[f64; 3]>)>>> = Rc::new(RefCell::new(Vec::new()));
+        let cc = cable_curves.clone();
+        let next_sk = Rc::new(RefCell::new(800u64));
+        let nsk = next_sk.clone();
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "model.faces" => Ok(json!({
+                        "body": "Flange",
+                        "faces": [{ "index": 0, "surface_type": "plane", "centroid": [0.0, 0.0, 10.0], "plane_normal": [0.0, 0.0, 1.0] }]
+                    }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": ["Flange"], "timeline": [], "sketches": [] }).to_string()),
+                    "storage.get" => Ok(sr.borrow().to_string()),
+                    "storage.patch" => {
+                        if let Some(hm) = v.pointer("/patch/harnesses").and_then(|x| x.as_object()) {
+                            let mut d = sr.borrow_mut();
+                            for (k, val) in hm {
+                                d["document"]["harnesses"][k] = val.clone();
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = { let mut n = nsk.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d.control_point" | "sketch.spline3d" | "sketch.line3d" | "sketch.circle.center" => {
+                        if let Some(arr) = v.get("points").and_then(|x| x.as_array()) {
+                            let pts: Vec<[f64; 3]> = arr.iter().map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap(), p[2].as_f64().unwrap()]).collect();
+                            cc.borrow_mut().push((cmd.to_string(), pts));
+                        }
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" => Ok(json!({ "feature": 850, "created_bodies": [v["body_name"]] }).to_string()),
+                    "construct.plane.offset" | "construct.plane.three_points" | "construct.plane.along_path" => {
+                        Ok(json!({ "plane": "P1" }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                // 2-point vertical pin-terminal route: Flange Z=10, holes at (0,0,10) and (140,0,10)
+                // Create with fixed (R=12mm) -> check no hairpin kink!
+                let r_create: Value = serde_json::from_str(&execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "type": "vertex", "body": "Flange", "point": [0.0, 0.0, 10.0] },
+                            { "type": "vertex", "body": "Flange", "point": [140.0, 0.0, 10.0] }
+                        ],
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "routing_duty": "fixed",
+                        "bend_mult_override": 6.0,
+                        "terminal_finish": "pin_terminal",
+                        "terminal_end_finish": "same",
+                        "auto_bend_radius": true
+                    }).to_string(),
+                )?).unwrap();
+                let hid = r_create["harness_id"].as_str().unwrap().to_string();
+                assert!((r_create["req_r_mm"].as_f64().unwrap() - 12.0).abs() < 1e-6);
+
+                let cable_before: Vec<[f64; 3]> = saved_doc.borrow()["document"]["harnesses"][&hid]["cable_points"]
+                    .as_array().unwrap().iter()
+                    .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap(), p[2].as_f64().unwrap()]).collect();
+                let (s_before, _) = sample_centerline_for_kind(&cable_before, "control_spline_3d");
+                let (r_before, _) = compute_min_curvature_radius(&s_before).expect("must have finite curvature");
+                assert!(r_before >= 9.0, "vertical pin exit must NOT hairpin kink (~3mm), got R_min={r_before:.2}mm");
+
+                // Edit same 2-point vertical pin harness to direct bend_radius_mm = 35mm!
+                let r_edit: Value = serde_json::from_str(&execute_entry(
+                    "edit-harness",
+                    &json!({
+                        "harness_id": hid,
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "routing_duty": "radius_mm",
+                        "bend_radius_mm": 35.0,
+                        "terminal_finish": "pin_terminal",
+                        "terminal_end_finish": "same",
+                        "mid_bulge_mode": "keep"
+                    }).to_string(),
+                )?).unwrap();
+                assert!((r_edit["req_r_mm"].as_f64().unwrap() - 35.0).abs() < 1e-6);
+
+                let cable_after: Vec<[f64; 3]> = saved_doc.borrow()["document"]["harnesses"][&hid]["cable_points"]
+                    .as_array().unwrap().iter()
+                    .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap(), p[2].as_f64().unwrap()]).collect();
+                let (s_after, _) = sample_centerline_for_kind(&cable_after, "control_spline_3d");
+                let (r_after, _) = compute_min_curvature_radius(&s_after).expect("edited cable must have finite curvature");
+                assert!(
+                    r_after > r_before * 2.0 && r_after >= 26.0,
+                    "editing 2-point pin harness from R=12mm to R=35mm must dramatically widen bend: before={r_before:.2}mm -> after={r_after:.2}mm"
+                );
+
+                // Dialog hook must restore routing_duty="radius_mm" and bend_radius_mm=35.0
+                let dlg: Value = serde_json::from_str(&update_dialog_fields(
+                    "edit-harness",
+                    &json!({ "harness_id": hid }).to_string(),
+                )?).unwrap();
+                assert_eq!(dlg["routing_duty"]["default"], json!("radius_mm"));
+                assert_eq!(dlg["bend_radius_mm"]["default"], json!(35.0));
+
+                // 3) Exact user-photo 3-point around-boss flange route with vertical pin terminals (+Z):
+                //    left hole (0,0,10) -> front boss clearance (70,-55,10) -> right hole (140,0,10)
+                let r_boss: Value = serde_json::from_str(&execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "type": "vertex", "body": "Flange", "point": [0.0, 0.0, 10.0] },
+                            { "type": "vertex", "body": "Flange", "point": [70.0, -55.0, 10.0] },
+                            { "type": "vertex", "body": "Flange", "point": [140.0, 0.0, 10.0] }
+                        ],
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "routing_duty": "radius_mm",
+                        "bend_radius_mm": 24.0,
+                        "terminal_finish": "pin_terminal",
+                        "terminal_end_finish": "same",
+                        "auto_bend_radius": true
+                    }).to_string(),
+                )?).unwrap();
+                let hid3 = r_boss["harness_id"].as_str().unwrap().to_string();
+                let c3: Vec<[f64; 3]> = saved_doc.borrow()["document"]["harnesses"][&hid3]["cable_points"]
+                    .as_array().unwrap().iter()
+                    .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap(), p[2].as_f64().unwrap()]).collect();
+                let (s3, _) = sample_centerline_for_kind(&c3, "control_spline_3d");
+                let (r3, _) = compute_min_curvature_radius(&s3).expect("3-point boss route must have finite curvature");
+                assert!(
+                    r3 >= 16.0,
+                    "3-point vertical-pin flange route with R_req=24mm must have smooth exit & corner bends (no 3mm kink!), got R_min={r3:.2}mm"
+                );
+
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("v1.2.1 vertical pin terminal bend radius & edit rebuild test must pass");
     }
 }

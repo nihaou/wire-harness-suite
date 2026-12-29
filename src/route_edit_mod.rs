@@ -25,7 +25,7 @@ use crate::harness_mod::{
 };
 use crate::host::{Level, PluginError};
 use crate::specs::{
-    estimate_area_sq, evaluate_feasibility, find_wire_resolved, is_vg95234_finish,
+    estimate_area_sq, evaluate_feasibility, is_vg95234_finish,
 };
 use crate::strip_engine::{
     compute_min_curvature_radius, estimate_path_length_for_kind, resolve_strip_specs,
@@ -1855,6 +1855,10 @@ fn rebuild_single_harness_route(
         .get("bend_mult_override")
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0);
+    let bend_radius_mm = old_rec
+        .get("bend_radius_mm")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
     let bend_factor = old_rec
         .get("bend_factor")
         .and_then(|v| v.as_f64())
@@ -2040,9 +2044,15 @@ fn rebuild_single_harness_route(
     let span = dist3(pts[0], *pts.last().unwrap());
     let measured_len = estimate_path_length_for_kind(&pts, eff_route_kind);
     let cut_len = measured_len + 2.0 * end_slack_mm.max(0.0);
-    let req_r_mm = find_wire_resolved(&wire_spec)
-        .map(|ws| ws.req_radius_mm(bundle_od, &routing_duty, bend_mult_override))
-        .unwrap_or(bundle_od * bend_factor);
+    let (req_r_mm, _) = crate::harness_mod::resolve_effective_bend_radius_ex(
+        &sizing_mode,
+        &wire_spec,
+        bundle_od,
+        &routing_duty,
+        bend_mult_override,
+        bend_radius_mm,
+        bend_factor,
+    );
     let (sample_pts, _) = sample_centerline_for_kind(&pts, eff_route_kind);
     let est_min_r = compute_min_curvature_radius(&sample_pts).map(|(r, _)| r);
     let (length_status, bend_status, overall_status) =
@@ -2467,6 +2477,8 @@ fn rebuild_single_harness_route(
         "tube_wall_mm": tube_wall_mm,
         "routing_duty": routing_duty,
         "bend_mult_override": bend_mult_override,
+        "bend_radius_mm": bend_radius_mm,
+        "req_r_mm": req_r_mm,
         "bend_factor": bend_factor,
         "add_clamps": add_clamps,
         "clamp_mode": clamp_mode,

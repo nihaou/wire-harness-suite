@@ -1075,6 +1075,7 @@ fn build_inline_edit_payload(hid: &str, rec: &Value, field_path: &str, new_val: 
         "custom_od_mm": rec.get("custom_od_mm").and_then(|v| v.as_f64()).unwrap_or(6.0),
         "routing_duty": rec.get("routing_duty").and_then(|v| v.as_str()).unwrap_or("fixed"),
         "bend_mult_override": rec.get("bend_mult_override").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        "bend_radius_mm": rec.get("bend_radius_mm").and_then(|v| v.as_f64()).unwrap_or(20.0),
         "harness_style": rec.get("harness_style").and_then(|v| v.as_str()).unwrap_or("solid"),
         "tube_wall_mm": rec.get("tube_wall_mm").and_then(|v| v.as_f64()).unwrap_or(1.0),
         "strip_jacket": rec.get("strip_jacket").and_then(|v| v.as_bool()).unwrap_or(false),

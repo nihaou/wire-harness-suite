@@ -1,10 +1,10 @@
-# SolidCraft 와이어 하네스 통합 스위트 (v1.2.0 · SolidCraft 0.76.0+)
+# SolidCraft 와이어 하네스 통합 스위트 (v1.2.1 · SolidCraft 0.76.0+)
 
 상용 와이어 하네스 전문 CAD(SOLIDWORKS Electrical 3D · Siemens Capital/NX · Creo Cabling · Zuken E3 · EPLAN Harness proD) 수준의 핵심 워크플로우를 **단일 SolidCraft 플러그인(`wire-harness-suite`)**으로 통합했습니다. **Model 리본의 1-클릭 원스톱 도킹 패널 버튼 + 4개 한글 드롭다운 그룹(`ribbon_groups`)**에서 총 32개 엔트리를 실행할 수 있습니다. *(최소 지원 호스트: **SolidCraft 0.76.0+**)*
 
 ## 설치 방법
 - **GitHub URL 설치 (권장 · 자동 업데이트 지원):** SolidCraft `Preferences > Plugins > Install from URL…` → `nihaou/wire-harness-suite`
-- **ZIP 수동 설치:** [Releases](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 `wire-harness-suite-1.2.0.zip` 다운로드 후 `Preferences > Plugins > Install plugin…`
+- **ZIP 수동 설치:** [Releases](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 `wire-harness-suite-1.2.1.zip` 다운로드 후 `Preferences > Plugins > Install plugin…`
 
 ## 포함된 엔트리 (원스톱 도킹 패널 + 4개 리본 그룹)
 - **하네스 관리 패널 (`open-harness-panel`)**: 팝업 없이 리본 1-클릭 즉시 열기 (`x-solidcraft-dialog: false`, `ui-v2` + `forms@0.1` + `design@0.1`)
@@ -12,6 +12,15 @@
 2. **2. 편집·피복·DRC** (6): `edit-harness`, `add-sleeve-cover`, `check-harness-drc`, `route-split-cores`, `add-branch-core`, `delete-harness`
 3. **3. BOM·전개도** (5): `create-formboard`, `export-harness-bom`, `inspect-harness`, `import-wire-netlist`, `manage-wire-specs`
 4. **4. 커넥터·클립** (5): `create-vg95234`, `register-port`, `mate-connectors`, `unmate-connectors`, `list-ports`
+
+## v1.2.1 단자 진출부 정확한 원호 접선 곡률반경 적용 · `곡률반경 직접 지정(mm)` · `edit-harness` 완전 재계산 · UI 상단 배치
+- **단자 직진 진출 직후 급꺾임(헤어핀) 완전 제거 (`build_tangent_circle_arc_3d`)**:
+  - 수직 핀단자·링단자·페룰 진출 직후 급격하게 꺾이던 원인을 해결해, 단자 직진 동축 구간 끝(`Q3`)에서 곧바로 목표 곡률반경(`R_req`)의 **정확한 원호 접선 B-스플라인**으로 전이하고 중간 구간도 곡률 보존 조밀 샘플링(`3.5~9mm`)으로 기존 원호를 유지합니다.
+- **숨겨진 `bend_mult_override` 덮어쓰기 버그 수정 & `곡률반경 직접 지정 (mm)` 추가**:
+  - `가동/로봇(자동)` 또는 굵은 전선 선택 시 숨겨진 기본 배수(`4.0`)가 규격 배수를 덮어쓰던 문제를 수정하고, **`곡률반경 직접 지정 (mm)`** (`bend_radius_mm`) 모드를 신설했습니다.
+- **하네스 수정(`edit-harness`) 2점·다점 단자 진출 곡률반경 완전 재계산**:
+  - 수정 시에도 저장된 시작/끝 진출 방향과 새 곡률반경으로 단자 진출 원호와 내부 코너 원호를 처음부터 재계산해 변경 즉시 3D 형상에 반영됩니다.
+- **UI 상단 배치**: `원클릭 3D 스플라인` 및 `하네스 규격·단자·탈피 수정`의 **`전선 규격 / 심수` 바로 아래(1번 기본 펼침 섹션)**로 **`곡률반경 설정` · `최소 곡률반경 (mm)` · `굽힘 배수 (R/OD)`**를 이동했습니다.
 
 ## v1.2.0 SolidCraft 0.76.0 전용 원스톱 인라인 수정 · 동적 드롭다운 · 정밀 거리 회피 · STEP 단자 자동탐색
 - **① 팝업 없는 인라인 빠른 수정 & 1-클릭 3D 드래그 원스톱 도킹 패널 (`panel-dialog-plugin-v2` / `ui-v2`)**:

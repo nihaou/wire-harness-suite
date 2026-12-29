@@ -12,9 +12,10 @@ use crate::specs::{
 };
 use crate::strip_engine::{
     build_direct_end_terminals, build_per_core_finishes, build_stripped_cores_and_colors,
-    build_terminal_aligned_control_points, compute_bishop_frames, compute_min_curvature_radius,
-    resolve_strip_specs, resolve_terminal_axis, sample_3d_arc_points, sample_centerline,
-    sample_centerline_for_kind, sample_subcurve_points, terminal_end_lead_spec, trim_polyline_ends,
+    build_tangent_circle_arc_3d, build_terminal_aligned_control_points_with_bend,
+    compute_bishop_frames, compute_min_curvature_radius, resolve_strip_specs,
+    resolve_terminal_axis, sample_3d_arc_points, sample_centerline, sample_centerline_for_kind,
+    sample_subcurve_points, terminal_end_lead_spec, terminal_lead_q3_mm, trim_polyline_ends,
     CoreFanoutTarget, TerminalLeadSpec, TerminalOptions, JACKET_COLOR_HEX,
 };
 use crate::vg95234_builder::{
@@ -254,6 +255,8 @@ struct AutoSplineParams {
     routing_duty: String,
     #[serde(default)]
     bend_mult_override: f64,
+    #[serde(default = "default_bend_radius_mm")]
+    bend_radius_mm: f64,
     #[serde(default = "default_end_slack")]
     end_slack_mm: f64,
     #[serde(default)]
@@ -400,6 +403,8 @@ struct EditHarnessParams {
     routing_duty: String,
     #[serde(default)]
     bend_mult_override: f64,
+    #[serde(default = "default_bend_radius_mm")]
+    bend_radius_mm: f64,
     #[serde(default = "default_solid")]
     harness_style: String,
     #[serde(default = "default_tube_wall")]
@@ -505,6 +510,7 @@ fn default_solid() -> String { "solid".to_string() }
 fn default_wire_mode() -> String { "wire".to_string() }
 fn default_wire_spec() -> String { "kiv_1.5sq".to_string() }
 fn default_routing_duty() -> String { "fixed".to_string() }
+fn default_bend_radius_mm() -> f64 { 20.0 }
 fn default_wire_count() -> u32 { 1 }
 fn default_per_core() -> String { "per_core".to_string() }
 fn default_custom_od() -> f64 { 8.0 }
@@ -3082,17 +3088,23 @@ fn circumradius_3pts(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> Option<f64> {
     Some((l1 * l2 * l3) / (2.0 * area2))
 }
 
-/// 전선 규격·배선 용도(`fixed`/`flexible`/`custom`)·직접 지정 배수를 통합 해석해
-/// `(권장 최소 굽힘 반경 R_req [mm], 유효 굽힘 배수 [R/OD])` 를 반환합니다.
-pub(crate) fn resolve_effective_bend_radius(
+/// v1.2.1: `routing_duty == "radius_mm"` 직접 곡률반경(mm)까지 통합 해석합니다.
+/// - `fixed` / `flexible` 모드에서는 숨겨진 `bend_mult_override` 기본값(4.0)이 규격 배수를 덮어쓰지 않도록 차단합니다.
+pub(crate) fn resolve_effective_bend_radius_ex(
     sizing_mode: &str,
     spec_key: &str,
     bundle_od: f64,
     routing_duty: &str,
     bend_mult_override: f64,
+    bend_radius_mm: f64,
     fallback_fixed_mult: f64,
 ) -> (f64, f64) {
     let min_r = (bundle_od * 0.5).max(0.5);
+    if routing_duty == "radius_mm" && bend_radius_mm.is_finite() && bend_radius_mm > 0.0 {
+        let r_req = bend_radius_mm.clamp(min_r, 500.0);
+        let mult = (r_req / bundle_od.max(0.5)).max(0.5);
+        return (r_req, mult);
+    }
     if sizing_mode == "wire" {
         if let Some(ws) = find_wire_resolved(spec_key) {
             let mult = ws.effective_bend_mult(routing_duty, bend_mult_override);
@@ -3105,14 +3117,141 @@ pub(crate) fn resolve_effective_bend_radius(
         } else {
             fallback_fixed_mult.max(1.0)
         }
-    } else if bend_mult_override > 0.0 {
-        bend_mult_override
     } else if routing_duty == "flexible" {
         8.0
     } else {
         fallback_fixed_mult.max(1.0)
     };
     ((bundle_od * mult).max(min_r), mult)
+}
+
+/// v1.2.1: 시작/끝 단자 또는 면 법선 진출부에서 **직선 리드 + 정확한 접선 원호(`build_tangent_circle_arc_3d`)**
+/// 제어점 열(`p_end` 제외)을 생성합니다.
+/// 반환: `(제어점 열, 원호 삽입 여부)`
+#[allow(clippy::too_many_arguments)]
+fn build_bend_aware_lead_points(
+    p_end: [f64; 3],
+    exit_dir: [f64; 3],
+    aim_target: [f64; 3],
+    raw_neighbor: [f64; 3],
+    base_stub: f64,
+    min_stub: f64,
+    is_forced: bool,
+    auto_clamp_stub: bool,
+    auto_bend_radius: bool,
+    req_r_mm: f64,
+    pipe_radius: f64,
+    tag_ko: &str,
+) -> (Vec<[f64; 3]>, bool) {
+    let span = dist3(p_end, raw_neighbor);
+    if span < 1.5 {
+        return (Vec::new(), false);
+    }
+    let to_nbr = vec_norm(vec_sub(raw_neighbor, p_end)).unwrap_or(exit_dir);
+    let turn_rad = vec_dot(exit_dir, to_nbr).clamp(-1.0, 1.0).acos();
+    let turn_deg = turn_rad.to_degrees();
+
+    if !auto_bend_radius {
+        if is_forced {
+            let req_len = base_stub.max(min_stub);
+            let eff = if auto_clamp_stub && span > 4.0 {
+                req_len.min((span * 0.42).max(min_stub.min(span * 0.48)))
+            } else {
+                req_len
+            };
+            if eff >= 1.0 {
+                log_msg(
+                    Level::Info,
+                    &format!(
+                        "[Harness-Auto] {tag_ko} 단자정렬 진출: ({:.2},{:.2},{:.2}) × {:.1}mm",
+                        exit_dir[0], exit_dir[1], exit_dir[2], eff
+                    ),
+                );
+                return (vec![vec_add(p_end, vec_scale(exit_dir, eff))], false);
+            }
+            return (Vec::new(), false);
+        } else {
+            let Some(eff) = compute_safe_stub_length(
+                base_stub,
+                exit_dir,
+                p_end,
+                raw_neighbor,
+                auto_clamp_stub,
+                tag_ko,
+            ) else {
+                return (Vec::new(), false);
+            };
+            log_msg(
+                Level::Info,
+                &format!(
+                    "[Harness-Auto] {tag_ko} 진출: ({:.2},{:.2},{:.2}) × {:.1}mm",
+                    exit_dir[0], exit_dir[1], exit_dir[2], eff
+                ),
+            );
+            return (vec![vec_add(p_end, vec_scale(exit_dir, eff))], false);
+        }
+    }
+
+    // 직선 리드 길이(eff): 단자·커넥터 강제 진출 시 최소 직선 구간(min_stub)을 확보하되
+    // 불필요한 상단 돌출을 만들지 않고 곧바로 req_r_mm 접선 원호로 진입합니다.
+    let desired = if is_forced {
+        min_stub.max(base_stub.min(min_stub * 1.15))
+    } else {
+        base_stub
+    };
+    let eff = if auto_clamp_stub {
+        let max_safe = (span * 0.44).max(min_stub.min(span * 0.48));
+        desired.min(max_safe)
+    } else {
+        desired
+    };
+    if eff < 1.0 {
+        return (Vec::new(), false);
+    }
+
+    let t1 = vec_add(p_end, vec_scale(exit_dir, eff));
+    let arc_pts = build_tangent_circle_arc_3d(t1, exit_dir, aim_target, req_r_mm, pipe_radius);
+
+    if !arc_pts.is_empty() {
+        let mut pts_out: Vec<[f64; 3]> = Vec::with_capacity(arc_pts.len() + 4);
+        let arc_chord = dist3(t1, arc_pts[0]);
+        // p_end + 3개 공선 직선점 + 원호 간격 정합점으로 속도 급감(반경 축소) 없이 정확한 R_req 원호 형성
+        if eff >= 3.0 {
+            let p_1 = vec_add(p_end, vec_scale(exit_dir, eff / 3.0));
+            let p_2 = vec_add(p_end, vec_scale(exit_dir, 2.0 * eff / 3.0));
+            pts_out.push(p_1);
+            pts_out.push(p_2);
+            if arc_chord > 1.0 && (eff / 3.0) > arc_chord * 1.35 {
+                let p_match = vec_sub(t1, vec_scale(exit_dir, arc_chord));
+                if dist3(p_2, p_match) > 0.8 {
+                    pts_out.push(p_match);
+                }
+            }
+        }
+        pts_out.push(t1);
+        pts_out.extend(arc_pts);
+        log_msg(
+            Level::Info,
+            &format!(
+                "[Harness-Auto] {tag_ko} 원호 곡률반경 보정 진출(R_req={req_r_mm:.1}mm, 꺾임={turn_deg:.0}°): ({:.2},{:.2},{:.2}) × {:.1}mm (원호 제어점 {}개)",
+                exit_dir[0],
+                exit_dir[1],
+                exit_dir[2],
+                eff,
+                pts_out.len()
+            ),
+        );
+        (pts_out, true)
+    } else {
+        log_msg(
+            Level::Info,
+            &format!(
+                "[Harness-Auto] {tag_ko} 직선 진출(꺾임={turn_deg:.0}°): ({:.2},{:.2},{:.2}) × {:.1}mm",
+                exit_dir[0], exit_dir[1], exit_dir[2], eff
+            ),
+        );
+        (vec![t1], false)
+    }
 }
 
 /// 3점 이상 3D 경로의 내부 코너(`turn_deg >= 18°`)마다 `req_r_mm` (= 외경 × 굽힘 배수)에 맞춘
@@ -4551,7 +4690,7 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                 );
                 let dir_s = vec_scale(t_term_s, -1.0);
                 let dir_e = vec_scale(t_term_e, -1.0);
-                let aligned = build_terminal_aligned_control_points(
+                let aligned = build_terminal_aligned_control_points_with_bend(
                     &samples,
                     &cum_s,
                     &frames,
@@ -4559,6 +4698,7 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                     e_lead,
                     dir_s,
                     dir_e,
+                    if auto_bend_radius { min_bend_r } else { 0.0 },
                 );
                 let (jpts, use_ctrl) = match aligned {
                     Some(v) => v,
@@ -5015,8 +5155,10 @@ pub(crate) fn build_stripped_from_points_kind(
                     -1.0,
                 );
                 if direct_s_lead.active && direct_e_lead.active {
-                    build_terminal_aligned_control_points(&samples, &cum_s, &frames, direct_s_lead, direct_e_lead, dir_s, dir_e)
-                        .unwrap_or_else(|| (sample_subcurve_points(&samples, &cum_s, &frames, j_s0, s1), false))
+                    build_terminal_aligned_control_points_with_bend(
+                        &samples, &cum_s, &frames, direct_s_lead, direct_e_lead, dir_s, dir_e, min_bend_r,
+                    )
+                    .unwrap_or_else(|| (sample_subcurve_points(&samples, &cum_s, &frames, j_s0, s1), false))
                 } else {
                     let sub = sample_subcurve_points(
                         &samples,
@@ -5028,7 +5170,7 @@ pub(crate) fn build_stripped_from_points_kind(
                     let (sub_s, sub_c) = sample_centerline(&sub, false);
                     let sub_f = compute_bishop_frames(&sub_s);
                     let inactive = TerminalLeadSpec { trim_mm: 0.0, collar_back_mm: 0.0, straight_end_mm: 0.0, active: false };
-                    build_terminal_aligned_control_points(
+                    build_terminal_aligned_control_points_with_bend(
                         &sub_s,
                         &sub_c,
                         &sub_f,
@@ -5036,6 +5178,7 @@ pub(crate) fn build_stripped_from_points_kind(
                         if direct_e_lead.active { direct_e_lead } else { inactive },
                         dir_s,
                         dir_e,
+                        min_bend_r,
                     )
                     .unwrap_or_else(|| (sample_subcurve_points(&samples, &cum_s, &frames, j_s0, s1), false))
                 }
@@ -5451,7 +5594,7 @@ pub(crate) fn resolve_end_termination_mount(
                 // 링단자 뒷면이 p_mount(선택 면 또는 자동감지 면)에 0mm 밀착되도록 전선 중심선을 +nf * barrel_od/2 만큼 평행 부양
                 out.wire_anchor = Some(vec_add(p_mount, vec_scale(nf, spec.barrel_od_mm * 0.5)));
                 out.forced_stub_dir = Some(exit_dir);
-                out.min_stub_len = lead.straight_end_mm.max(20.0);
+                out.min_stub_len = terminal_lead_q3_mm(lead).max(lead.straight_end_mm).max(20.0);
                 out.face_normal = Some(nf);
                 out.exit_dir = Some(exit_dir);
             }
@@ -5463,7 +5606,7 @@ pub(crate) fn resolve_end_termination_mount(
                     let lead = terminal_end_lead_spec(finish, area_sq, single_core_od, ring_bolt_size, "bolt_center", terminal_length_mm);
                     out.wire_anchor = Some(vec_sub(p_mount, vec_scale(nf, spec.pin_len_f_mm)));
                     out.forced_stub_dir = Some(nf);
-                    out.min_stub_len = lead.straight_end_mm.max(spec.pin_len_f_mm + spec.collar_len_e_mm + 12.0);
+                    out.min_stub_len = terminal_lead_q3_mm(lead).max(spec.pin_len_f_mm + spec.collar_len_e_mm + 12.0);
                     out.face_normal = Some(nf);
                     out.exit_dir = Some(nf);
                 }
@@ -5476,7 +5619,7 @@ pub(crate) fn resolve_end_termination_mount(
                     let lead = terminal_end_lead_spec(finish, area_sq, single_core_od, ring_bolt_size, "bolt_center", terminal_length_mm);
                     out.wire_anchor = Some(vec_sub(p_mount, vec_scale(nf, flen)));
                     out.forced_stub_dir = Some(nf);
-                    out.min_stub_len = lead.straight_end_mm.max(flen + 15.0);
+                    out.min_stub_len = terminal_lead_q3_mm(lead).max(flen + 15.0);
                     out.face_normal = Some(nf);
                     out.exit_dir = Some(nf);
                 }
@@ -6246,131 +6389,18 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
 
     let start_stub = p.start_stub_mm.max(0.0);
     let end_stub = p.end_stub_mm.max(0.0);
-    // 전선 규격 및 배선 용도 기반 최소 굽힘 반경(req_r_mm) 및 유효 굽힘 배수(eff_bend_mult)를 진출 방향 계산 전에 미리 산출
+    // 전선 규격 및 곡률반경 설정 기반 최소 굽힘 반경(req_r_mm) 및 유효 굽힘 배수(eff_bend_mult)를 진출 방향 계산 전에 미리 산출
     let pipe_radius_early = bundle_od * 0.5;
-    let (req_r_mm, eff_bend_mult) = resolve_effective_bend_radius(
+    let (req_r_mm, eff_bend_mult) = resolve_effective_bend_radius_ex(
         &p.sizing_mode,
         spec_key,
         bundle_od,
         &p.routing_duty,
         p.bend_mult_override,
+        p.bend_radius_mm,
         4.0,
     );
 
-    let build_bend_aware_lead = |p_end: [f64; 3],
-                                 exit_dir: [f64; 3],
-                                 neighbor: [f64; 3],
-                                 base_stub: f64,
-                                 min_stub: f64,
-                                 is_forced: bool,
-                                 tag_ko: &str|
-     -> Vec<[f64; 3]> {
-        let span = dist3(p_end, neighbor);
-        if span < 1.5 {
-            return Vec::new();
-        }
-        let to_nbr = vec_norm(vec_sub(neighbor, p_end)).unwrap_or(exit_dir);
-        let turn_rad = vec_dot(exit_dir, to_nbr).clamp(-1.0, 1.0).acos();
-        let turn_deg = turn_rad.to_degrees();
-
-        if !p.auto_bend_radius {
-            if is_forced {
-                let req_len = base_stub.max(min_stub);
-                let eff = if p.auto_clamp_stub && span > 4.0 {
-                    req_len.min((span * 0.42).max(min_stub.min(span * 0.48)))
-                } else {
-                    req_len
-                };
-                if eff >= 1.0 {
-                    log_msg(
-                        Level::Info,
-                        &format!(
-                            "[Harness-Auto] {tag_ko} 단자정렬 진출: ({:.2},{:.2},{:.2}) × {:.1}mm",
-                            exit_dir[0], exit_dir[1], exit_dir[2], eff
-                        ),
-                    );
-                    return vec![vec_add(p_end, vec_scale(exit_dir, eff))];
-                }
-                return Vec::new();
-            } else {
-                let Some(eff) = compute_safe_stub_length(
-                    base_stub,
-                    exit_dir,
-                    p_end,
-                    neighbor,
-                    p.auto_clamp_stub,
-                    tag_ko,
-                ) else {
-                    return Vec::new();
-                };
-                log_msg(
-                    Level::Info,
-                    &format!(
-                        "[Harness-Auto] {tag_ko} 진출: ({:.2},{:.2},{:.2}) × {:.1}mm",
-                        exit_dir[0], exit_dir[1], exit_dir[2], eff
-                    ),
-                );
-                return vec![vec_add(p_end, vec_scale(exit_dir, eff))];
-            }
-        }
-
-        // 곡률반경(req_r_mm) 감안 자동 진출 길이 & 부드러운 굽힘 어깨점 계산:
-        // R_min * tan(θ/2)에 비례해 직선 진출 거리를 확보해 단자/커넥터 직후 급꺾임 방지
-        let bend_lead = if turn_deg > 12.0 {
-            let tan_half = (turn_rad * 0.5).tan().clamp(0.35, 1.35);
-            req_r_mm * tan_half
-        } else {
-            0.0
-        };
-        let desired = if is_forced {
-            (min_stub + bend_lead).max(base_stub)
-        } else {
-            base_stub.max(bend_lead)
-        };
-        let eff = if p.auto_clamp_stub {
-            let max_safe = (span * 0.44).max(min_stub.min(span * 0.48));
-            desired.min(max_safe)
-        } else {
-            desired
-        };
-        if eff < 1.0 {
-            return Vec::new();
-        }
-        let p_stub = vec_add(p_end, vec_scale(exit_dir, eff));
-        let mut pts_out = vec![p_stub];
-
-        // 25° 이상 방향 전환 시 곡률반경(R_eff = req_r_mm 기반)에 맞춘 원호 어깨점을 추가해
-        // 배선 용도(고정/가동) 및 굽힘 배수 변경이 시작·끝 진출 곡률에도 즉시 반영되도록 함
-        if turn_deg > 25.0 && span > eff * 1.45 {
-            let lateral_raw = vec_sub(to_nbr, vec_scale(exit_dir, vec_dot(to_nbr, exit_dir)));
-            if let Some(lat) = vec_norm(lateral_raw) {
-                let r_eff = req_r_mm.min(span * 0.38).max(pipe_radius_early * 1.8);
-                let p_shoulder = vec_add(
-                    p_stub,
-                    vec_add(
-                        vec_scale(exit_dir, r_eff * 0.42),
-                        vec_scale(lat, r_eff * 0.52),
-                    ),
-                );
-                if dist3(p_shoulder, neighbor) > eff * 0.45 {
-                    pts_out.push(p_shoulder);
-                }
-            }
-        }
-
-        log_msg(
-            Level::Info,
-            &format!(
-                "[Harness-Auto] {tag_ko} 곡률반경 보정 진출(R_req={req_r_mm:.1}mm, 꺾임={turn_deg:.0}°): ({:.2},{:.2},{:.2}) × {:.1}mm (보조점 {}개)",
-                exit_dir[0],
-                exit_dir[1],
-                exit_dir[2],
-                eff,
-                pts_out.len()
-            ),
-        );
-        pts_out
-    };
     let is_catenary_mode = matches!(
         p.mid_bulge_mode.as_str(),
         "catenary_total" | "catenary_extra_mm" | "catenary_extra_pct"
@@ -6417,65 +6447,93 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         resolved[n_wp - 2].point
     };
 
-    let start_lead_pts: Vec<[f64; 3]> = if let Some(fdir) = start_mount.forced_stub_dir {
-        build_bend_aware_lead(
-            resolved[0].point,
-            fdir,
-            start_neighbor,
-            start_stub,
-            start_mount.min_stub_len,
-            true,
-            "시작단",
-        )
+    let start_exit_resolved: Option<([f64; 3], f64, bool)> = if let Some(fdir) = start_mount.forced_stub_dir {
+        Some((fdir, start_mount.min_stub_len, true))
     } else if start_stub > 0.1 {
         let to_next = vec_sub(start_neighbor, resolved[0].point);
         resolve_end_stub_dir(&p.start_dir_mode, &resolved[0], to_next, start_ref_dir, "시작점")
-            .map(|nv| {
-                build_bend_aware_lead(
-                    resolved[0].point,
-                    nv,
-                    start_neighbor,
-                    start_stub,
-                    0.0,
-                    false,
-                    "시작점",
-                )
-            })
-            .unwrap_or_default()
+            .map(|nv| (nv, 0.0, false))
     } else {
-        Vec::new()
+        None
     };
-    let start_stub_pt: Option<[f64; 3]> = start_lead_pts.last().copied();
-
-    let end_lead_pts: Vec<[f64; 3]> = if let Some(fdir) = end_mount.forced_stub_dir {
-        let last = &resolved[n_wp - 1];
-        build_bend_aware_lead(
-            last.point,
-            fdir,
-            end_neighbor,
-            end_stub,
-            end_mount.min_stub_len,
-            true,
-            "끝단",
-        )
+    let end_exit_resolved: Option<([f64; 3], f64, bool)> = if let Some(fdir) = end_mount.forced_stub_dir {
+        Some((fdir, end_mount.min_stub_len, true))
     } else if end_stub > 0.1 {
         let last = &resolved[n_wp - 1];
         let to_prev = vec_sub(end_neighbor, last.point);
         resolve_end_stub_dir(&p.end_dir_mode, last, to_prev, end_ref_dir, "끝점")
-            .map(|nv| {
-                build_bend_aware_lead(
-                    last.point,
-                    nv,
-                    end_neighbor,
-                    end_stub,
-                    0.0,
-                    false,
-                    "끝점",
-                )
-            })
-            .unwrap_or_default()
+            .map(|nv| (nv, 0.0, false))
     } else {
-        Vec::new()
+        None
+    };
+
+    // 2점 동일 방향 진출(예: 양단 수직 핀단자 +Z)에서는 두 원호의 정확한 공통 외접선 목표점(T1_other + u_other * R_bridge)
+    // 으로 조준하여 90° 원호 → 수평 직선 → 90° 원호의 매끈한 브리지 형상을 생성합니다.
+    let (start_aim, end_aim, bridge_r_cap) = if n_wp == 2 && bulge_vec.is_none() && !is_catenary_mode {
+        if let (Some((sdir, smin, sforc)), Some((edir, emin, eforc))) = (start_exit_resolved, end_exit_resolved) {
+            let span2 = dist3(resolved[0].point, resolved[1].point);
+            let eff_s = if sforc { smin.max(start_stub.min(smin * 1.15)) } else { start_stub };
+            let eff_e = if eforc { emin.max(end_stub.min(emin * 1.15)) } else { end_stub };
+            let eff_s = if p.auto_clamp_stub { eff_s.min((span2 * 0.44).max(smin.min(span2 * 0.48))) } else { eff_s };
+            let eff_e = if p.auto_clamp_stub { eff_e.min((span2 * 0.44).max(emin.min(span2 * 0.48))) } else { eff_e };
+            let t1_s = vec_add(resolved[0].point, vec_scale(sdir, eff_s));
+            let t1_e = vec_add(resolved[1].point, vec_scale(edir, eff_e));
+            let d_t1 = dist3(t1_s, t1_e);
+            if vec_dot(sdir, edir) > 0.25 && d_t1 > 4.0 {
+                let r_br = req_r_mm.min(d_t1 * 0.44).max(pipe_radius_early * 1.15);
+                (
+                    vec_add(t1_e, vec_scale(edir, r_br)),
+                    vec_add(t1_s, vec_scale(sdir, r_br)),
+                    r_br,
+                )
+            } else {
+                (t1_e, t1_s, req_r_mm.min(d_t1 * 0.44).max(pipe_radius_early * 1.15))
+            }
+        } else {
+            (start_neighbor, end_neighbor, req_r_mm)
+        }
+    } else {
+        (start_neighbor, end_neighbor, req_r_mm)
+    };
+
+    let (start_lead_pts, start_has_arc) = if let Some((sdir, smin, sforc)) = start_exit_resolved {
+        build_bend_aware_lead_points(
+            resolved[0].point,
+            sdir,
+            start_aim,
+            start_neighbor,
+            start_stub,
+            smin,
+            sforc,
+            p.auto_clamp_stub,
+            p.auto_bend_radius && !is_catenary_mode,
+            bridge_r_cap,
+            pipe_radius_early,
+            if sforc { "시작단" } else { "시작점" },
+        )
+    } else {
+        (Vec::new(), false)
+    };
+    let start_stub_pt: Option<[f64; 3]> = start_lead_pts.last().copied();
+
+    let (end_lead_pts, end_has_arc) = if let Some((edir, emin, eforc)) = end_exit_resolved {
+        let last = &resolved[n_wp - 1];
+        build_bend_aware_lead_points(
+            last.point,
+            edir,
+            end_aim,
+            end_neighbor,
+            end_stub,
+            emin,
+            eforc,
+            p.auto_clamp_stub,
+            p.auto_bend_radius && !is_catenary_mode,
+            bridge_r_cap,
+            pipe_radius_early,
+            if eforc { "끝단" } else { "끝점" },
+        )
+    } else {
+        (Vec::new(), false)
     };
     let end_stub_pt: Option<[f64; 3]> = end_lead_pts.last().copied();
 
@@ -6698,24 +6756,23 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         ));
     }
 
-    // v1.0.5: 배선 용도/굽힘 배수 기반 중간 코너 3D 곡률반경 실제 반영 + SMLib 스윕 자가교차 사전 방지
-    let mut use_control = p.spline_type == "control" && spline_pts.len() >= 3;
+    // v1.2.1: 시작/끝 접선 원호가 삽입된 경우에도 제어점 B-스플라인(`control`)을 사용해 원호 형상과 직선 동축을 100% 보존
+    let mut use_control = (p.spline_type == "control" || start_has_arc || end_has_arc) && spline_pts.len() >= 3;
     let pipe_radius_pre = bundle_od * 0.5;
     let (_, raw_pre_turn, _) = inspect_spline_ctrl_stats(&spline_pts, use_control);
 
-    // 3점 이상 경유점 경로에서 auto_bend_radius 활성화 시, 시작·끝 어깨점을 제외한 내부 코너에
-    // R_req (= OD × 굽힘 배수) 보정 3차 클램프 B-스플라인 제어점을 자동 삽입해 굽힘 배수가 형상에 직접 반영되도록 함
+    // 3점 이상 경유점 경로에서 auto_bend_radius 활성화 시, 시작·끝 원호점을 제외한 내부 코너에
+    // R_req 보정 3차 클램프 B-스플라인 제어점을 자동 삽입해 곡률반경이 형상에 직접 반영되도록 함
     if p.auto_bend_radius && !is_catenary_mode && spline_pts.len() >= 3 && req_r_mm > 0.5 {
         let mut protected_leads: HashSet<usize> = HashSet::new();
-        // 시작/끝에 이미 2개 이상(스텁+어깨점) 보정점이 생성된 경우 중복 라운딩 방지
-        if start_lead_pts.len() >= 2 {
+        if start_has_arc && !start_lead_pts.is_empty() {
             for k in 1..=start_lead_pts.len() {
                 if k < spline_pts.len() - 1 {
                     protected_leads.insert(k);
                 }
             }
         }
-        if end_lead_pts.len() >= 2 {
+        if end_has_arc && !end_lead_pts.is_empty() {
             let n_sp = spline_pts.len();
             for k in 1..=end_lead_pts.len() {
                 if n_sp > k + 1 {
@@ -6804,6 +6861,24 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         obstacles_avoided_hits = hits;
         if hits > 0 && spline_pts.len() >= 3 {
             use_control = true;
+            if p.auto_bend_radius && req_r_mm > 0.5 {
+                let mut prot: HashSet<usize> = HashSet::new();
+                if start_has_arc {
+                    for k in 1..=start_lead_pts.len().min(spline_pts.len().saturating_sub(2)) {
+                        prot.insert(k);
+                    }
+                }
+                if end_has_arc {
+                    let n_sp = spline_pts.len();
+                    for k in 1..=end_lead_pts.len().min(n_sp.saturating_sub(2)) {
+                        prot.insert(n_sp - 1 - k);
+                    }
+                }
+                let (rpts, rcnt, _) = round_interior_corners_for_bend_radius(&spline_pts, req_r_mm, &prot);
+                if rcnt > 0 {
+                    spline_pts = dedup_preserve_endpoints(&rpts, 0.5);
+                }
+            }
         }
     }
 
@@ -7263,6 +7338,12 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             "tube_wall_mm": p.tube_wall_mm,
             "routing_duty": p.routing_duty,
             "bend_mult_override": p.bend_mult_override,
+            "bend_radius_mm": p.bend_radius_mm,
+            "start_stub_mm": start_stub,
+            "end_stub_mm": end_stub,
+            "auto_bend_radius": p.auto_bend_radius,
+            "start_min_stub_mm": start_mount.min_stub_len,
+            "end_min_stub_mm": end_mount.min_stub_len,
             "add_clamps": p.add_clamps,
             "clamp_mode": p.clamp_mode,
             "clamp_width_mm": p.clamp_width_mm,
@@ -7289,8 +7370,8 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             "terminal_length_mm": p.terminal_length_mm,
             "start_face_normal": start_mount.face_normal,
             "end_face_normal": end_mount.face_normal,
-            "start_exit_dir": start_mount.exit_dir,
-            "end_exit_dir": end_mount.exit_dir,
+            "start_exit_dir": start_mount.exit_dir.or_else(|| start_exit_resolved.map(|(d, _, _)| d)),
+            "end_exit_dir": end_mount.exit_dir.or_else(|| end_exit_resolved.map(|(d, _, _)| d)),
             "start_term_orient": p.start_term_orient,
             "end_term_orient": p.end_term_orient,
             "start_term_angle_deg": p.start_term_angle_deg,
@@ -9824,13 +9905,18 @@ pub(crate) fn update_harness_dialog_fields(
                 }
             }
             if let Some(duty) = rec.get("routing_duty").and_then(|v| v.as_str()) {
-                if matches!(duty, "fixed" | "flexible" | "custom") {
+                if matches!(duty, "fixed" | "flexible" | "radius_mm" | "custom") {
                     patch.insert("routing_duty".to_string(), json!({ "default": duty }));
                 }
             }
             if let Some(bmo) = rec.get("bend_mult_override").and_then(|v| v.as_f64()) {
                 if bmo.is_finite() && bmo >= 1.0 {
                     patch.insert("bend_mult_override".to_string(), json!({ "default": bmo.clamp(1.0, 30.0) }));
+                }
+            }
+            if let Some(brm) = rec.get("bend_radius_mm").and_then(|v| v.as_f64()) {
+                if brm.is_finite() && brm >= 2.0 {
+                    patch.insert("bend_radius_mm".to_string(), json!({ "default": brm.clamp(2.0, 500.0) }));
                 }
             }
             if let Some(hs) = rec.get("harness_style").and_then(|v| v.as_str()) {
@@ -10345,12 +10431,13 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         .and_then(|v| v.as_str())
         .unwrap_or("auto_spline_3d");
     let bend_factor = p.bend_factor.clamp(1.0, 20.0);
-    let (req_r_mm, eff_bend_mult) = resolve_effective_bend_radius(
+    let (req_r_mm, eff_bend_mult) = resolve_effective_bend_radius_ex(
         &p.sizing_mode,
         spec_key,
         bundle_od,
         &p.routing_duty,
         p.bend_mult_override,
+        p.bend_radius_mm,
         bend_factor,
     );
 
@@ -10358,14 +10445,137 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     let old_req_r_mm = old_rec.get("req_r_mm").and_then(|v| v.as_f64());
     let old_duty = old_rec.get("routing_duty").and_then(|v| v.as_str()).unwrap_or("fixed");
     let old_bmo = old_rec.get("bend_mult_override").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let old_brm = old_rec.get("bend_radius_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let old_term_s = old_rec.get("terminal_finish").and_then(|v| v.as_str()).unwrap_or("none");
+    let old_term_e = old_rec.get("terminal_end_finish").and_then(|v| v.as_str()).unwrap_or("same");
     let bend_changed = old_req_r_mm
         .map(|r| (r - req_r_mm).abs() > 0.25)
-        .unwrap_or(old_duty != p.routing_duty || (old_bmo - p.bend_mult_override).abs() > 0.05);
+        .unwrap_or(true)
+        || old_duty != p.routing_duty
+        || (p.routing_duty == "custom" && (old_bmo - p.bend_mult_override).abs() > 0.05)
+        || (p.routing_duty == "radius_mm" && (old_brm - p.bend_radius_mm).abs() > 0.1)
+        || old_term_s != p.terminal_finish
+        || old_term_e != p.terminal_end_finish;
 
+    let saved_start_exit_pre = old_rec.get("start_exit_dir").and_then(parse_vec3).and_then(vec_norm);
+    let saved_end_exit_pre = old_rec.get("end_exit_dir").and_then(parse_vec3).and_then(vec_norm);
+    let saved_start_stub_mm = old_rec.get("start_stub_mm").and_then(|v| v.as_f64()).unwrap_or(15.0).max(0.0);
+    let saved_end_stub_mm = old_rec.get("end_stub_mm").and_then(|v| v.as_f64()).unwrap_or(15.0).max(0.0);
+    let saved_start_min_stub = old_rec.get("start_min_stub_mm").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+    let saved_end_min_stub = old_rec.get("end_min_stub_mm").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+    let saved_auto_bend = old_rec.get("auto_bend_radius").and_then(|v| v.as_bool()).unwrap_or(true);
+
+    // v1.2.1: 2점 및 다점 배선 모두에서 곡률반경·규격·단자 변경 시 단자 진출 원호 + 내부 코너 원호를 완전 재계산
     let mut rerounded_for_bend = false;
-    let mut pts = if p.mid_bulge_mode == "keep" && !is_polyline_route && bend_changed && base_pts.len() >= 3 {
-        let (rpts, rcnt, _) = round_interior_corners_for_bend_radius(&base_pts, req_r_mm, &HashSet::new());
-        if rcnt > 0 {
+    let mut pts = if p.mid_bulge_mode == "keep" && !is_polyline_route && bend_changed && base_pts.len() >= 2 {
+        let n_bp = base_pts.len();
+        let pipe_r_edit = bundle_od * 0.5;
+        let area_edit = estimate_area_sq(spec_key, single_core_od);
+        // 기존(v1.2.0 이하) 레코드에 start/end_exit_dir가 없더라도 prev_routed_pts에서 직선 진출 방향을 자동 추론
+        let eff_s_dir = saved_start_exit_pre.or_else(|| {
+            if prev_routed_pts.len() > n_bp && dist3(prev_routed_pts[0], base_pts[0]) < 1.5 {
+                let d_prev = vec_norm(vec_sub(prev_routed_pts[1], prev_routed_pts[0]))?;
+                let d_base = vec_norm(vec_sub(base_pts[1], base_pts[0]))?;
+                if vec_dot(d_prev, d_base).clamp(-1.0, 1.0).acos().to_degrees() > 14.0 {
+                    Some(d_prev)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        });
+        let eff_e_dir = saved_end_exit_pre.or_else(|| {
+            let np = prev_routed_pts.len();
+            if np > n_bp && dist3(prev_routed_pts[np - 1], base_pts[n_bp - 1]) < 1.5 {
+                let d_prev = vec_norm(vec_sub(prev_routed_pts[np - 2], prev_routed_pts[np - 1]))?;
+                let d_base = vec_norm(vec_sub(base_pts[n_bp - 2], base_pts[n_bp - 1]))?;
+                if vec_dot(d_prev, d_base).clamp(-1.0, 1.0).acos().to_degrees() > 14.0 {
+                    Some(d_prev)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        });
+
+        let eff_end_fin_name = resolve_effective_end_finish(&p.terminal_finish, &p.terminal_end_finish);
+        let s_lead_edit = terminal_end_lead_spec(&p.terminal_finish, area_edit, bundle_od.max(single_core_od), &p.ring_bolt_size, &p.terminal_anchor, p.terminal_length_mm);
+        let e_lead_edit = terminal_end_lead_spec(eff_end_fin_name, area_edit, bundle_od.max(single_core_od), &p.ring_bolt_size, &p.terminal_anchor, p.terminal_length_mm);
+        let s_min = saved_start_min_stub.max(if s_lead_edit.active { terminal_lead_q3_mm(s_lead_edit).max(20.0) } else { 0.0 });
+        let e_min = saved_end_min_stub.max(if e_lead_edit.active { terminal_lead_q3_mm(e_lead_edit).max(20.0) } else { 0.0 });
+        let s_forced = s_min > 0.5;
+        let e_forced = e_min > 0.5;
+
+        let (s_aim, e_aim, br_r) = if n_bp == 2 {
+            if let (Some(sd), Some(ed)) = (eff_s_dir, eff_e_dir) {
+                let span2 = dist3(base_pts[0], base_pts[1]);
+                let es = if s_forced { s_min.max(saved_start_stub_mm.min(s_min * 1.15)) } else { saved_start_stub_mm };
+                let ee = if e_forced { e_min.max(saved_end_stub_mm.min(e_min * 1.15)) } else { saved_end_stub_mm };
+                let es = es.min((span2 * 0.44).max(s_min.min(span2 * 0.48)));
+                let ee = ee.min((span2 * 0.44).max(e_min.min(span2 * 0.48)));
+                let t1_s = vec_add(base_pts[0], vec_scale(sd, es));
+                let t1_e = vec_add(base_pts[1], vec_scale(ed, ee));
+                let d_t1 = dist3(t1_s, t1_e);
+                if vec_dot(sd, ed) > 0.25 && d_t1 > 4.0 {
+                    let r_br = req_r_mm.min(d_t1 * 0.44).max(pipe_r_edit * 1.15);
+                    (vec_add(t1_e, vec_scale(ed, r_br)), vec_add(t1_s, vec_scale(sd, r_br)), r_br)
+                } else {
+                    (t1_e, t1_s, req_r_mm.min(d_t1 * 0.44).max(pipe_r_edit * 1.15))
+                }
+            } else {
+                (base_pts[1], base_pts[0], req_r_mm)
+            }
+        } else {
+            (base_pts[1], base_pts[n_bp - 2], req_r_mm)
+        };
+
+        let (s_lead_pts, s_arc) = if let Some(sd) = eff_s_dir {
+            build_bend_aware_lead_points(
+                base_pts[0], sd, s_aim, base_pts[1], saved_start_stub_mm, s_min, s_forced, true, saved_auto_bend, br_r, pipe_r_edit, "시작단(수정)",
+            )
+        } else {
+            (Vec::new(), false)
+        };
+        let (e_lead_pts, e_arc) = if let Some(ed) = eff_e_dir {
+            build_bend_aware_lead_points(
+                base_pts[n_bp - 1], ed, e_aim, base_pts[n_bp - 2], saved_end_stub_mm, e_min, e_forced, true, saved_auto_bend, br_r, pipe_r_edit, "끝단(수정)",
+            )
+        } else {
+            (Vec::new(), false)
+        };
+
+        let mut assembled: Vec<[f64; 3]> = Vec::with_capacity(n_bp + s_lead_pts.len() + e_lead_pts.len());
+        assembled.push(base_pts[0]);
+        assembled.extend(s_lead_pts.iter().copied());
+        for pt in &base_pts[1..(n_bp - 1)] {
+            assembled.push(*pt);
+        }
+        for pt in e_lead_pts.iter().rev() {
+            assembled.push(*pt);
+        }
+        assembled.push(base_pts[n_bp - 1]);
+        assembled = dedup_preserve_endpoints(&assembled, 0.5);
+
+        let mut prot: HashSet<usize> = HashSet::new();
+        if s_arc {
+            for k in 1..=s_lead_pts.len().min(assembled.len().saturating_sub(2)) {
+                prot.insert(k);
+            }
+        }
+        if e_arc {
+            let na = assembled.len();
+            for k in 1..=e_lead_pts.len().min(na.saturating_sub(2)) {
+                prot.insert(na - 1 - k);
+            }
+        }
+        let (rpts, rcnt, _) = if saved_auto_bend && assembled.len() >= 3 && req_r_mm > 0.5 {
+            round_interior_corners_for_bend_radius(&assembled, req_r_mm, &prot)
+        } else {
+            (assembled.clone(), 0, None)
+        };
+        if s_arc || e_arc || rcnt > 0 {
             rerounded_for_bend = true;
             dedup_preserve_endpoints(&rpts, 0.5)
         } else if prev_routed_pts.len() >= 2 {
@@ -10818,6 +11028,12 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "tube_wall_mm": p.tube_wall_mm,
         "routing_duty": p.routing_duty,
         "bend_mult_override": p.bend_mult_override,
+        "bend_radius_mm": p.bend_radius_mm,
+        "start_stub_mm": saved_start_stub_mm,
+        "end_stub_mm": saved_end_stub_mm,
+        "auto_bend_radius": saved_auto_bend,
+        "start_min_stub_mm": saved_start_min_stub,
+        "end_min_stub_mm": saved_end_min_stub,
         "bend_mult_effective": eff_bend_mult,
         "req_r_mm": req_r_mm,
         "bend_factor": eff_bend_mult,
@@ -10889,10 +11105,23 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     });
     save_harness_record_inner(&hid, new_rec, in_preview);
 
+    let final_est_min_r = built
+        .cable_curve_pts
+        .as_deref()
+        .and_then(|cpts| {
+            let ck = built.cable_curve_kind.as_deref().unwrap_or(new_route_kind);
+            let (cs, _) = sample_centerline_for_kind(cpts, ck);
+            compute_min_curvature_radius(&cs).map(|(r, _)| r)
+        })
+        .or(est_min_r);
+    let r_edit_str = final_est_min_r
+        .map(|r| format!("{r:.1}mm"))
+        .unwrap_or_else(|| "직선".to_string());
+
     log_msg(
         Level::Info,
         &format!(
-            "[Harness-Edit] {hid} 갱신 완료: {actual_body} | 규격={} × {}심(외피 Ø{bundle_od:.2}mm) | 탈피={:.1}/{:.1}mm | 길이={measured_len:.1}mm(절단 {cut_len:.1}mm) | 이전경로/피처삭제={}개, 폴백바디삭제={}개 | 판정={overall_status}",
+            "[Harness-Edit] {hid} 갱신 완료: {actual_body} | 규격={} × {}심(외피 Ø{bundle_od:.2}mm) | 굽힘R={req_r_mm:.1}mm(실측={r_edit_str}) | 탈피={:.1}/{:.1}mm | 길이={measured_len:.1}mm(절단 {cut_len:.1}mm) | 이전경로/피처삭제={}개, 폴백바디삭제={}개 | 판정={overall_status}",
             p.wire_spec,
             p.wire_count,
             if do_strip { eff_strip_s } else { 0.0 },
@@ -10924,6 +11153,8 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "old_body_deleted": old_body_deleted,
         "bundle_od_mm": bundle_od,
         "single_core_od_mm": single_core_od,
+        "req_r_mm": req_r_mm,
+        "est_min_r_mm": final_est_min_r,
         "measured_length_mm": measured_len,
         "estimated_cut_length_mm": cut_len,
         "length_status": length_status,

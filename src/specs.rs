@@ -50,8 +50,6 @@ impl WireSpec {
             } else {
                 self.fixed_bend_mult
             }
-        } else if override_mult > 0.0 {
-            override_mult
         } else {
             self.bend_mult_for_duty(duty)
         };
@@ -85,8 +83,6 @@ impl ResolvedWireSpec {
             } else {
                 self.fixed_bend_mult
             }
-        } else if override_mult > 0.0 {
-            override_mult
         } else if duty == "flexible" {
             self.flexible_bend_mult
         } else {

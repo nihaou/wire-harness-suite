@@ -267,17 +267,19 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
         let wire_spec = rec.get("wire_spec").and_then(|v| v.as_str()).unwrap_or("kiv_1.5sq");
         let duty = rec.get("routing_duty").and_then(|v| v.as_str()).unwrap_or("fixed");
         let override_m = rec.get("bend_mult_override").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let bend_r_mm = rec.get("bend_radius_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let bend_factor = rec.get("bend_factor").and_then(|v| v.as_f64()).unwrap_or(4.0);
         let route_kind = rec.get("route_kind").and_then(|v| v.as_str()).unwrap_or("auto_spline_3d");
 
         let sizing_mode = rec.get("sizing_mode").and_then(|v| v.as_str()).unwrap_or("wire");
         let spec_resolved = find_wire_resolved(wire_spec);
-        let (req_r_mm, _) = crate::harness_mod::resolve_effective_bend_radius(
+        let (req_r_mm, _) = crate::harness_mod::resolve_effective_bend_radius_ex(
             sizing_mode,
             wire_spec,
             od,
             duty,
             override_m,
+            bend_r_mm,
             bend_factor,
         );
 

@@ -338,12 +338,111 @@ pub(crate) fn terminal_cable_trim_mm(
     }
 }
 
+/// 단자 직선 동축 4점 제어점 열의 끝점(`Q3`)이 단자 기준점(`p0`)으로부터 떨어진 정확한 거리(mm)를 반환합니다.
+/// `auto_spline_harness` / `edit_harness`의 `T1` 직선 리드 끝점과 `build_terminal_aligned_control_points_with_bend`의
+/// `Q3`가 0.000mm 오차로 일치하도록 단일 공식을 공유합니다.
+pub(crate) fn terminal_lead_q3_mm(spec: TerminalLeadSpec) -> f64 {
+    if !spec.active {
+        return 0.0;
+    }
+    let trim = spec.trim_mm.max(0.0);
+    let req_straight = (spec.straight_end_mm.max(spec.collar_back_mm + 4.0) - trim).max(6.0);
+    let lead = (req_straight / 0.62).clamp(9.0, 42.0);
+    trim + lead
+}
+
+/// 직선 진출 끝점 `t1`에서 단위 방향 `u_dir`로 접선 진출하여 `req_r_mm` 반경의 **정확한 원호**를 그린 뒤
+/// 목표점 `target`을 향해 정확히 접선 이탈하는 3D B-스플라인 원호 제어점 목록(`t1` 제외)을 반환합니다.
+/// - 90° 직각뿐 아니라 135° 핀단자 수직 진출 후 하향 복귀 같은 둔각 회전에서도 급꺾임/돌출 없이
+///   물리적으로 가능한 최대 반경(`r_max`) 이내에서 일정 곡률 반경(`R_eff ≈ req_r_mm`)을 형성합니다.
+pub(crate) fn build_tangent_circle_arc_3d(
+    t1: [f64; 3],
+    u_dir: [f64; 3],
+    target: [f64; 3],
+    req_r_mm: f64,
+    pipe_r_mm: f64,
+) -> Vec<[f64; 3]> {
+    if !req_r_mm.is_finite() || req_r_mm <= 0.5 {
+        return Vec::new();
+    }
+    let Some(u) = vec_norm(u_dir) else {
+        return Vec::new();
+    };
+    let v = vec_sub(target, t1);
+    let dist_v = vec_len(v);
+    if dist_v < 2.0 {
+        return Vec::new();
+    }
+    let a = vec_dot(v, u);
+    let v_lat = vec_sub(v, vec_scale(u, a));
+    let b = vec_len(v_lat);
+    let turn_rad = b.atan2(a);
+    if turn_rad.to_degrees() < 12.0 || b < 0.8 {
+        return Vec::new();
+    }
+    let Some(w) = vec_norm(v_lat) else {
+        return Vec::new();
+    };
+
+    // 목표점이 원(중심 O = t1 + R*w, 반경 R) 바깥(D >= 1.12*R)에 있도록 정확한 물리 최대 반경 r_max 산출:
+    // a^2 + (b - R)^2 = (1.12 R)^2  =>  0.2544 R^2 + 2 b R - (a^2 + b^2) = 0
+    let k = 1.12_f64 * 1.12 - 1.0; // 0.2544
+    let r_max = (-b + (b * b + k * (a * a + b * b)).sqrt()) / k;
+    if !r_max.is_finite() || r_max < 1.2 {
+        return Vec::new();
+    }
+    let r_floor = (pipe_r_mm * 1.15).max(1.2);
+    let r_eff = req_r_mm.min(r_max).max(r_floor.min(r_max));
+    // 3차 균일 B-스플라인의 내접 반경 수축(~5%)을 보정
+    let r_arc = (r_eff * 1.05).min(r_max);
+
+    let dx = b - r_arc;
+    let dy = a;
+    let d_oc = (dx * dx + dy * dy).sqrt();
+    if d_oc <= r_arc * 1.03 {
+        return Vec::new();
+    }
+    let phi_p = dy.atan2(dx);
+    let alpha = (r_arc / d_oc).clamp(-1.0, 1.0).acos();
+    let phi_t2 = phi_p + alpha;
+    let sweep = std::f64::consts::PI - phi_t2;
+    if !(0.15..=2.98).contains(&sweep) {
+        return Vec::new();
+    }
+
+    let o_ctr = vec_add(t1, vec_scale(w, r_arc));
+    let n_arc = ((sweep.to_degrees() / 22.0).ceil() as usize).clamp(3, 8);
+    let mut out: Vec<[f64; 3]> = Vec::with_capacity(n_arc + 2);
+    for m in 1..=n_arc {
+        let phi = std::f64::consts::PI - sweep * (m as f64) / (n_arc as f64);
+        let pt = vec_add(
+            o_ctr,
+            vec_add(
+                vec_scale(w, r_arc * phi.cos()),
+                vec_scale(u, r_arc * phi.sin()),
+            ),
+        );
+        out.push(pt);
+    }
+    if let (Some(&t2), Some(&prev)) = (out.last(), if out.len() >= 2 { Some(&out[out.len() - 2]) } else { Some(&t1) }) {
+        let arc_chord = dist3(prev, t2);
+        let u_out = vec_sub(vec_scale(w, phi_t2.sin()), vec_scale(u, phi_t2.cos()));
+        if arc_chord > 0.8 && dist3(t2, target) > arc_chord * 2.2 {
+            let guide = vec_add(t2, vec_scale(u_out, arc_chord));
+            if dist3(guide, target) > arc_chord * 0.9 {
+                out.push(guide);
+            }
+        }
+    }
+    out
+}
+
 /// 3차 클램프 균일 B-스플라인(`sketch.spline3d.control_point`)의 볼록 껍질 성질을 이용해
 /// 단자가 부착된 시작/끝단에서 **4개의 엄격히 공선(collinear)인 제어점**을 단자 배럴 축(`exit_dir`)에 배치하여,
 /// 전선이 단자 배럴·절연 칼라·페룰을 통과하고 칼라 뒤 직선 구간(`straight_end_mm`)까지
 /// **곡률 0 / 편심 0.000mm의 완전한 직선 동축**을 유지한 뒤 C² 연속으로 부드럽게 휘어지도록 제어점 열을 생성합니다.
 /// 반환값: `Some((points, use_control_spline))` (`use_control_spline == false`이면 완전 직선 `sketch.line3d`).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn build_terminal_aligned_control_points(
     samples: &[[f64; 3]],
     cum_s: &[f64],
@@ -352,6 +451,26 @@ pub(crate) fn build_terminal_aligned_control_points(
     e_spec: TerminalLeadSpec,
     dir_s: [f64; 3],
     dir_e: [f64; 3],
+) -> Option<(Vec<[f64; 3]>, bool)> {
+    build_terminal_aligned_control_points_with_bend(
+        samples, cum_s, frames, s_spec, e_spec, dir_s, dir_e, 0.0,
+    )
+}
+
+/// v1.2.1: `min_bend_r` (목표 최소 곡률반경, mm)을 반영하는 단자 직선 동축 + 원호 전이 B-스플라인 생성기.
+/// - 단자 배럴·절연 칼라 구간은 4점 공선 제어점으로 0.000mm 편심 직선을 유지하고,
+/// - 직선 끝점(`Q3`) 이후 급꺾임이 감지되면 `build_tangent_circle_arc_3d`로 목표 곡률반경 원호를 삽입하며,
+/// - 중간 구간도 거친 22mm 재샘플링 대신 곡률 보존 간격(`3.5~9mm`)으로 샘플링해 기존 코너 원호를 그대로 유지합니다.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_terminal_aligned_control_points_with_bend(
+    samples: &[[f64; 3]],
+    cum_s: &[f64],
+    frames: &[([f64; 3], [f64; 3], [f64; 3])],
+    s_spec: TerminalLeadSpec,
+    e_spec: TerminalLeadSpec,
+    dir_s: [f64; 3],
+    dir_e: [f64; 3],
+    min_bend_r: f64,
 ) -> Option<(Vec<[f64; 3]>, bool)> {
     let total_len = cum_s.last().copied().unwrap_or(0.0);
     if samples.len() < 2 || total_len < 3.0 {
@@ -431,25 +550,131 @@ pub(crate) fn build_terminal_aligned_control_points(
         }
     }
 
-    let mut ctrl: Vec<[f64; 3]> = Vec::with_capacity(24);
-    if s_spec.active && lead_s >= 2.4 {
+    let mut ctrl: Vec<[f64; 3]> = Vec::with_capacity(48);
+    let q_lead_s = if s_spec.active && lead_s >= 2.4 {
+        let q3 = vec_add(s_entry, vec_scale(dir_s, lead_s));
         ctrl.push(s_entry);
         ctrl.push(vec_add(s_entry, vec_scale(dir_s, lead_s / 3.0)));
         ctrl.push(vec_add(s_entry, vec_scale(dir_s, 2.0 * lead_s / 3.0)));
-        ctrl.push(vec_add(s_entry, vec_scale(dir_s, lead_s)));
+        ctrl.push(q3);
+        q3
     } else {
         ctrl.push(s_entry);
+        s_entry
+    };
+    let q_lead_e = if e_spec.active && lead_e >= 2.4 {
+        vec_add(e_entry, vec_scale(dir_e, lead_e))
+    } else {
+        e_entry
+    };
+
+    // 중간 구간:
+    // 1) 이미 원호 보정된 경로라면 원호 형상이 무너지지 않도록 조밀한 간격(step = 3.5~9mm)으로 보존 샘플링
+    // 2) 단자 직진 끝점(Q3/Q_lead_e)에서 원 경로로 급꺾임(>= 25°)이 감지되면 목표 min_bend_r 원호 접선을 직접 삽입!
+    let eff_r = if min_bend_r.is_finite() && min_bend_r > 0.5 { min_bend_r } else { 0.0 };
+    let arc_step_hint = if eff_r > 0.5 {
+        (eff_r * 0.34).clamp(4.0, 9.5)
+    } else {
+        (lead_s.max(lead_e) * 0.30).clamp(3.0, 10.0)
+    };
+    let mut mid_s0 = trim_s + lead_s + if s_spec.active { (arc_step_hint * 0.85).clamp(2.5, 6.5) } else { 0.0 };
+    let mut mid_s1 = total_len - trim_e - lead_e - if e_spec.active { (arc_step_hint * 0.85).clamp(2.5, 6.5) } else { 0.0 };
+    let min_gap = if eff_r > 0.5 {
+        (eff_r * 0.16).clamp(1.6, 4.5)
+    } else {
+        ((lead_s.max(lead_e)) / 3.5).clamp(2.0, 6.0)
+    };
+
+    // 시작 단자 직후 급꺾임 검사 및 목표 곡률반경 원호 자동 보강
+    let mut arc_start_pt = q_lead_s;
+    let d0_s = if s_spec.active && lead_s >= 2.4 { lead_s / 3.0 } else { 0.0 };
+    if s_spec.active && lead_s >= 2.4 && eff_r > 0.5 && mid_s1 > mid_s0 + 3.0 {
+        let (p_near, _, _, _) = eval_curve_frame(samples, cum_s, frames, mid_s0);
+        let to_near = vec_sub(p_near, q_lead_s);
+        let sharp_exit = vec_norm(to_near)
+            .map(|u| vec_dot(dir_s, u).clamp(-1.0, 1.0).acos().to_degrees() > 20.0)
+            .unwrap_or(false)
+            || dist3(q_lead_s, p_near) > (lead_s * 0.38).max(7.0);
+        if sharp_exit {
+            let s_aim = (mid_s0 + (eff_r * 1.45).clamp(12.0, 55.0)).min(0.5 * (mid_s0 + mid_s1).max(mid_s0));
+            let (p_aim, _, _, _) = eval_curve_frame(samples, cum_s, frames, s_aim);
+            let probe_arc = build_tangent_circle_arc_3d(q_lead_s, dir_s, p_aim, eff_r, 1.5);
+            if let Some(&first_a) = probe_arc.first() {
+                let c_arc = dist3(q_lead_s, first_a);
+                // 직선 구간(d0_s)에서 짧은 원호 간격(c_arc)으로 전환 시 속도 급감(반경 축소)을 방지하기 위해
+                // 원호 간격과 동일한 직선 정합점을 1개 추가한 뒤 원호를 시작합니다.
+                if c_arc > 1.0 && d0_s > c_arc * 1.25 {
+                    let q_match = vec_add(q_lead_s, vec_scale(dir_s, c_arc));
+                    if dist3(q_match, q_lead_e) > c_arc * 2.5 {
+                        ctrl.push(q_match);
+                        arc_start_pt = q_match;
+                    }
+                }
+                let arc = if dist3(arc_start_pt, q_lead_s) > 0.1 {
+                    build_tangent_circle_arc_3d(arc_start_pt, dir_s, p_aim, eff_r, 1.5)
+                } else {
+                    probe_arc
+                };
+                for ap in arc {
+                    if dist3(*ctrl.last().unwrap(), ap) >= 1.2 && dist3(ap, q_lead_e) >= min_gap {
+                        ctrl.push(ap);
+                    }
+                }
+                mid_s0 = s_aim;
+            }
+        }
     }
 
-    // 중간 구간: 양단 직선 리드 끝점 이후에서 원 경로를 부드럽게 샘플링
-    let trans_s = if s_spec.active { (lead_s * 0.35).clamp(3.0, 12.0) } else { 0.0 };
-    let trans_e = if e_spec.active { (lead_e * 0.35).clamp(3.0, 12.0) } else { 0.0 };
-    let mid_s0 = trim_s + lead_s + trans_s;
-    let mid_s1 = total_len - trim_e - lead_e - trans_e;
-    if mid_s1 > mid_s0 + 3.0 {
+    // 끝 단자 직전 급꺾임 검사 및 원호 예약 (역방향 생성 후 반전)
+    let mut end_arc_pts: Vec<[f64; 3]> = Vec::new();
+    let d0_e = if e_spec.active && lead_e >= 2.4 { lead_e / 3.0 } else { 0.0 };
+    if e_spec.active && lead_e >= 2.4 && eff_r > 0.5 && mid_s1 > mid_s0 + 3.0 {
+        let (p_near_e, _, _, _) = eval_curve_frame(samples, cum_s, frames, mid_s1);
+        let to_near_e = vec_sub(p_near_e, q_lead_e);
+        let sharp_exit_e = vec_norm(to_near_e)
+            .map(|u| vec_dot(dir_e, u).clamp(-1.0, 1.0).acos().to_degrees() > 20.0)
+            .unwrap_or(false)
+            || dist3(q_lead_e, p_near_e) > (lead_e * 0.38).max(7.0);
+        if sharp_exit_e {
+            let s_aim_e = (mid_s1 - (eff_r * 1.45).clamp(12.0, 55.0)).max(0.5 * (mid_s0 + mid_s1));
+            let (p_aim_e, _, _, _) = eval_curve_frame(samples, cum_s, frames, s_aim_e);
+            let probe_e = build_tangent_circle_arc_3d(q_lead_e, dir_e, p_aim_e, eff_r, 1.5);
+            if let Some(&first_ae) = probe_e.first() {
+                let c_arc_e = dist3(q_lead_e, first_ae);
+                let mut e_arc_origin = q_lead_e;
+                let mut rev_tail: Vec<[f64; 3]> = Vec::new();
+                if c_arc_e > 1.0 && d0_e > c_arc_e * 1.25 {
+                    let q_match_e = vec_add(q_lead_e, vec_scale(dir_e, c_arc_e));
+                    if dist3(q_match_e, arc_start_pt) > c_arc_e * 2.5 {
+                        e_arc_origin = q_match_e;
+                        rev_tail.push(q_match_e);
+                    }
+                }
+                let arc_e = if dist3(e_arc_origin, q_lead_e) > 0.1 {
+                    build_tangent_circle_arc_3d(e_arc_origin, dir_e, p_aim_e, eff_r, 1.5)
+                } else {
+                    probe_e
+                };
+                if !arc_e.is_empty() {
+                    let mut fwd: Vec<[f64; 3]> = arc_e.into_iter().rev().collect();
+                    fwd.extend(rev_tail);
+                    end_arc_pts = fwd;
+                    mid_s1 = s_aim_e;
+                }
+            }
+        }
+    }
+
+    if mid_s1 > mid_s0 + 2.5 {
         let mid_span = mid_s1 - mid_s0;
-        let n_mid = ((mid_span / 22.0).round() as usize).clamp(1, 14);
-        let min_gap = ((lead_s.max(lead_e)) / 3.5).clamp(2.0, 6.0);
+        let step_mm = if eff_r > 0.5 {
+            let base_step = (eff_r * 0.34).clamp(4.2, 9.5);
+            if d0_s > 0.0 { base_step.max((d0_s * 0.72).min(9.5)) } else { base_step }
+        } else {
+            16.0
+        };
+        let n_mid = ((mid_span / step_mm).round() as usize).clamp(1, 44);
+        let end_guard = end_arc_pts.first().copied().unwrap_or(q_lead_e);
         for k in 0..=n_mid {
             let s = if n_mid == 1 {
                 0.5 * (mid_s0 + mid_s1)
@@ -457,19 +682,20 @@ pub(crate) fn build_terminal_aligned_control_points(
                 mid_s0 + mid_span * (k as f64) / (n_mid as f64)
             };
             let (pm, _, _, _) = eval_curve_frame(samples, cum_s, frames, s);
-            let e_anchor = if e_spec.active && lead_e >= 2.4 {
-                vec_add(e_entry, vec_scale(dir_e, lead_e))
-            } else {
-                e_entry
-            };
-            if dist3(*ctrl.last().unwrap(), pm) >= min_gap && dist3(pm, e_anchor) >= min_gap {
+            if dist3(*ctrl.last().unwrap(), pm) >= min_gap && dist3(pm, end_guard) >= min_gap {
                 ctrl.push(pm);
             }
         }
     }
 
+    for ep in end_arc_pts {
+        if dist3(*ctrl.last().unwrap(), ep) >= 1.2 && dist3(ep, q_lead_e) >= 1.2 {
+            ctrl.push(ep);
+        }
+    }
+
     if e_spec.active && lead_e >= 2.4 {
-        let q_lead = vec_add(e_entry, vec_scale(dir_e, lead_e));
+        let q_lead = q_lead_e;
         let q_23 = vec_add(e_entry, vec_scale(dir_e, 2.0 * lead_e / 3.0));
         let q_13 = vec_add(e_entry, vec_scale(dir_e, lead_e / 3.0));
         if dist3(*ctrl.last().unwrap(), q_lead) >= 1.2 {
