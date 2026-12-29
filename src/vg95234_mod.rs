@@ -340,7 +340,32 @@ pub(crate) fn update_vg95234_dialog_fields(
                     format!("삭제할 커넥터 바디 클릭 또는 ID 입력 | 포트({}개): {}", p_ids.len(), p_ids.join(", "))
                 };
                 patch.insert("selected_info".to_string(), json!({ "value": sanitize_dialog_text(&summary, 260) }));
+                if action == "delete" {
+                    let p_choices = crate::harness_mod::build_port_dropdown_choices(&ports, Some(&guides), manual_id, 64);
+                    crate::harness_mod::merge_field_choices(&mut patch, "connector_id", p_choices, 64);
+                }
+            } else if action == "auto_discover_terminals" {
+                for fk in [
+                    "port_kind", "mate_face", "port_face", "shell_size", "style", "gender",
+                    "mate_x", "mate_y", "mate_z", "mate_dir_x", "mate_dir_y", "mate_dir_z",
+                    "port_x", "port_y", "port_z", "port_dir_x", "port_dir_y", "port_dir_z",
+                    "insert_depth_mm",
+                ] {
+                    patch.insert(fk.to_string(), json!({ "visible": false }));
+                }
+                crate::harness_mod::merge_field_choices(&mut patch, "connector_id", Vec::new(), 64);
+                let picked_body = extract_body_from_pick(&body_pick)
+                    .or_else(|| extract_body_from_pick(&mate_pick))
+                    .or_else(|| extract_body_from_pick(&port_pick));
+                let summary = if let Some(bname) = picked_body {
+                    patch.insert("body_name".to_string(), json!({ "value": sanitize_dialog_text(&bname, 120) }));
+                    format!("단자 자동 탐색 준비: '{bname}' (소켓·핀·단자면 일괄 검출 → 포트 자동 등록, ID 미입력 시 바디명 접두사 사용)")
+                } else {
+                    "STEP 임포트 커넥터·단자대 바디를 클릭하세요 → inspect.terminals로 소켓·핀·단자면을 자동 검출해 포트로 일괄 등록합니다.".to_string()
+                };
+                patch.insert("selected_info".to_string(), json!({ "value": sanitize_dialog_text(&summary, 260) }));
             } else {
+                crate::harness_mod::merge_field_choices(&mut patch, "connector_id", Vec::new(), 64);
                 let mut info_parts: Vec<String> = Vec::new();
                 let picked_body = extract_body_from_pick(&body_pick)
                     .or_else(|| extract_body_from_pick(&mate_pick))
@@ -401,6 +426,10 @@ pub(crate) fn update_vg95234_dialog_fields(
                 _ => format!("뷰포트에서 플러그·리셉터클을 클릭하세요 | 등록됨 ({}개): {}", ids.len(), ids.join(", ")),
             };
             patch.insert("selected_info".to_string(), json!({ "value": sanitize_dialog_text(&summary, 260) }));
+            let p_choices = crate::harness_mod::build_port_dropdown_choices(&ports, None, p_man, 64);
+            let r_choices = crate::harness_mod::build_port_dropdown_choices(&ports, None, r_man, 64);
+            crate::harness_mod::merge_field_choices(&mut patch, "plug_id", p_choices, 64);
+            crate::harness_mod::merge_field_choices(&mut patch, "receptacle_id", r_choices, 64);
         }
         "unmate-connectors" => {
             let p_pick = vals.get("plug_target").and_then(|v| v.as_array()).cloned().unwrap_or_default();
@@ -424,6 +453,8 @@ pub(crate) fn update_vg95234_dialog_fields(
                 format!("분리할 플러그를 클릭하세요 | 등록됨 ({}개): {}", ids.len(), ids.join(", "))
             };
             patch.insert("selected_info".to_string(), json!({ "value": sanitize_dialog_text(&summary, 260) }));
+            let p_choices = crate::harness_mod::build_port_dropdown_choices(&ports, None, p_man, 64);
+            crate::harness_mod::merge_field_choices(&mut patch, "plug_id", p_choices, 64);
         }
         "list-ports" => {
             let mut entries_desc: Vec<String> = Vec::new();
@@ -538,6 +569,169 @@ fn register_port(p: &RegisterPortParams) -> Result<String, PluginError> {
             log_msg(Level::Info, &format!("[VG95234] 커넥터 포트 등록 해제 완료: {del_id} (3D 바디 삭제는 '3D 커넥터·글랜드·단자대' 삭제 이용)"));
             return Ok(json!({ "status": "ok", "mode": "delete_port", "deleted_id": del_id }).to_string());
         }
+    }
+
+    // 0-B) SolidCraft 0.76.0+ `inspect.terminals` 기반 임포트 커넥터·단자대 소켓/핀/단자면 일괄 자동 탐색 & 포트 등록
+    if p.action == "auto_discover_terminals" {
+        let picked_body = extract_body_from_pick(&p.connector_body)
+            .or_else(|| extract_body_from_pick(&p.port_face))
+            .or_else(|| extract_body_from_pick(&p.mate_face));
+        let body_name = if !p.body_name.trim().is_empty() {
+            p.body_name.trim().to_string()
+        } else if let Some(b) = picked_body {
+            b
+        } else {
+            return Err(invalid_input(
+                "connector_body",
+                "단자를 탐색할 임포트 커넥터·단자대 바디를 뷰포트에서 클릭하거나 바디 이름을 입력해 주세요.",
+            ));
+        };
+
+        let term_res = run_cmd(
+            "inspect.terminals",
+            json!({
+                "bodies": [body_name],
+                "max_area": 60.0,
+                "max_diameter": 16.0
+            }),
+        )?;
+
+        let body_entry = term_res
+            .get("bodies")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|b| b.get("body").and_then(|n| n.as_str()) == Some(body_name.as_str()))
+                    .or_else(|| arr.first())
+            });
+
+        // (kind, point, dir, radius_or_area_hint)
+        let mut raw_cands: Vec<(&'static str, [f64; 3], [f64; 3], f64)> = Vec::new();
+        if let Some(be) = body_entry {
+            for (arr_key, kind_tag) in [("sockets", "socket"), ("pins", "pin")] {
+                if let Some(items) = be.get(arr_key).and_then(|v| v.as_array()) {
+                    for it in items {
+                        let Some(orig) = parse_vec3(it.get("origin")) else { continue; };
+                        let axis = vec_norm(parse_vec3(it.get("axis")).unwrap_or([0.0, 0.0, 1.0]));
+                        let len = it.get("length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+                        let rad = it.get("radius_mm").and_then(|v| v.as_f64()).unwrap_or(1.5).max(0.2);
+                        let tip = [
+                            orig[0] + axis[0] * len,
+                            orig[1] + axis[1] * len,
+                            orig[2] + axis[2] * len,
+                        ];
+                        raw_cands.push((kind_tag, tip, axis, rad));
+                    }
+                }
+            }
+            for (arr_key, kind_tag) in [("tips", "tip"), ("floors", "floor")] {
+                if let Some(items) = be.get(arr_key).and_then(|v| v.as_array()) {
+                    for it in items {
+                        let Some(pt) = parse_vec3(it.get("center")).or_else(|| parse_vec3(it.get("point_inside"))) else {
+                            continue;
+                        };
+                        let nrm = vec_norm(parse_vec3(it.get("normal")).unwrap_or([0.0, 0.0, 1.0]));
+                        let area = it.get("area_mm2").and_then(|v| v.as_f64()).unwrap_or(4.0).max(0.1);
+                        raw_cands.push((kind_tag, pt, nrm, (area / std::f64::consts::PI).sqrt()));
+                    }
+                }
+            }
+        }
+
+        // 1.0mm 이내 중복 단자 통합 후 공간 좌표 순(X→Y→Z)으로 안정 정렬 (최대 24개)
+        let mut dedup: Vec<(&'static str, [f64; 3], [f64; 3], f64)> = Vec::new();
+        for c in raw_cands {
+            let near = dedup.iter().any(|e| {
+                let dx = e.1[0] - c.1[0];
+                let dy = e.1[1] - c.1[1];
+                let dz = e.1[2] - c.1[2];
+                (dx * dx + dy * dy + dz * dz).sqrt() < 1.0
+            });
+            if !near {
+                dedup.push(c);
+            }
+        }
+        dedup.sort_by(|a, b| {
+            let ka = ((a.1[0] * 2.0).round() as i64, (a.1[1] * 2.0).round() as i64, (a.1[2] * 2.0).round() as i64);
+            let kb = ((b.1[0] * 2.0).round() as i64, (b.1[1] * 2.0).round() as i64, (b.1[2] * 2.0).round() as i64);
+            ka.cmp(&kb)
+        });
+        dedup.truncate(24);
+
+        if dedup.is_empty() {
+            return Err(invalid_input(
+                "connector_body",
+                format!("'{body_name}'에서 자동 검출 가능한 소켓·핀·단자면을 찾지 못했습니다. 수동 '등록/갱신' 모드를 사용해 주세요."),
+            ));
+        }
+
+        let prefix: String = if !p.connector_id.trim().is_empty() {
+            p.connector_id.trim().chars().take(32).collect()
+        } else {
+            let clean: String = body_name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .take(24)
+                .collect();
+            if clean.is_empty() { "TERM".to_string() } else { clean }
+        };
+
+        let mut created_ids: Vec<String> = Vec::with_capacity(dedup.len());
+        let mut patch_map = serde_json::Map::new();
+        let stub_mm = p.default_stub_mm.clamp(5.0, 120.0);
+
+        for (i, (kind, pt, dir, rad)) in dedup.iter().enumerate() {
+            let pid = format!("{prefix}_P{}", i + 1);
+            let pt_r = [round3(pt[0]), round3(pt[1]), round3(pt[2])];
+            let dir_r = [round3(dir[0]), round3(dir[1]), round3(dir[2])];
+            let gender = if *kind == "socket" || *kind == "floor" { "receptacle" } else { "plug" };
+            let rec = json!({
+                "connector_id": pid,
+                "body_name": body_name,
+                "hardware_family": "imported_terminal",
+                "shell_size": format!("{kind}(r{:.1})", rad),
+                "style": "discovered",
+                "gender": gender,
+                "mate_anchor": { "xyz_mm": pt_r, "dir_xyz": dir_r },
+                "cable_port": { "xyz_mm": pt_r, "dir_xyz": dir_r },
+                "default_stub_mm": stub_mm,
+                "insert_depth_mm": 0.0,
+                "mated_to": null
+            });
+            if is_preview_mode() {
+                let _ = run_cmd(
+                    "solid.sphere",
+                    json!({ "radius": rad.clamp(0.8, 3.0), "center": pt_r, "operation": "new", "body_name": format!("{pid}_TermMk") }),
+                );
+            } else {
+                patch_map.insert(pid.clone(), rec);
+            }
+            created_ids.push(pid);
+        }
+
+        if !is_preview_mode() && !patch_map.is_empty() {
+            let _ = run_cmd(
+                "storage.patch",
+                json!({ "patch": { "connectors": Value::Object(patch_map) } }),
+            );
+        }
+
+        log_msg(
+            Level::Info,
+            &format!(
+                "[Terminals] '{body_name}' 단자 자동 탐색 완료: {}개 포트 등록 ({})",
+                created_ids.len(),
+                created_ids.join(", ")
+            ),
+        );
+        return Ok(json!({
+            "status": "ok",
+            "mode": "auto_discover_terminals",
+            "body_name": body_name,
+            "count": created_ids.len(),
+            "registered_ids": created_ids
+        })
+        .to_string());
     }
 
     // 배선 클립/덕트 통과 가이드 등록 모드 (`port_kind == "clip_guide"`)

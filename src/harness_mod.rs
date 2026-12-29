@@ -5553,9 +5553,10 @@ fn is_harness_or_helper_body_name(name: &str) -> bool {
         || name.starts_with("H_R")
 }
 
-/// v1.1.0 `inspect.classify_points` 기반 3D 장애물 자동 회피:
-/// 씬의 솔리드 바디(하네스/커넥터 제외, 최대 12개)에 대해 경로 내부 샘플점을 정밀 판정하고,
-/// `inside`/`on` 충돌 구간이 발견되면 법선/외곽 방향(+Z 우선)으로 외경 반경+여유(3.5mm)만큼 우회 경유점을 삽입합니다.
+/// v1.2.0 `inspect.distance_to_body` 우선 + `inspect.classify_points` 폴백 기반 3D 장애물 자동 회피:
+/// - SolidCraft 0.76.0+ `inspect.distance_to_body`로 관통(`d < 0`)뿐 아니라 스침 간섭(`d < OD/2 + 2.5mm`)까지
+///   한 번의 배치 호출로 정밀 검출하고, 최근접 표면(`closest`)에서 외곽 방향으로 안전 여유만큼 우회합니다.
+/// - 구버전 호스트나 미지원 바디에서는 기존 `inspect.classify_points` 경로로 자동 폴백합니다.
 fn avoid_scene_obstacles(
     spline_pts: &mut Vec<[f64; 3]>,
     use_control: bool,
@@ -5587,8 +5588,10 @@ fn avoid_scene_obstacles(
         return (0, 0);
     }
 
+    let safe_margin = (bundle_od * 0.5 + 2.5).clamp(3.0, 30.0);
     let clearance = (bundle_od * 0.5 + 3.5).clamp(4.0, 35.0);
     let mut total_hits = 0usize;
+    let mut used_distance_api = false;
     let mut mesh_skip: HashSet<String> = HashSet::new();
 
     for _pass in 0..3 {
@@ -5632,6 +5635,135 @@ fn avoid_scene_obstacles(
             if mesh_skip.contains(bname) {
                 continue;
             }
+
+            // 1) SolidCraft 0.76.0+ 정밀 부호 거리 검사 (`inspect.distance_to_body`) 우선 시도
+            let dist_results: Option<Vec<Value>> = run_cmd(
+                "inspect.distance_to_body",
+                json!({ "body": bname, "points": probe_json }),
+            )
+            .ok()
+            .and_then(|v| v.get("results").and_then(|r| r.as_array()).cloned())
+            .filter(|arr| {
+                !arr.is_empty()
+                    && arr.iter().any(|it| it.get("distance_mm").and_then(|d| d.as_f64()).is_some())
+            });
+
+            if let Some(dresults) = dist_results {
+                used_distance_api = true;
+                let n_check = dresults.len().min(probe_pts.len());
+                let mut i = 0usize;
+                while i < n_check {
+                    let d0 = dresults[i]
+                        .get("distance_mm")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(f64::INFINITY);
+                    if !d0.is_finite() || d0 >= safe_margin {
+                        i += 1;
+                        continue;
+                    }
+                    let run_start = i;
+                    let mut deep_idx = i;
+                    let mut deep_d = d0;
+                    while i < n_check {
+                        let di = dresults[i]
+                            .get("distance_mm")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(f64::INFINITY);
+                        if !di.is_finite() || di >= safe_margin {
+                            break;
+                        }
+                        if di < deep_d {
+                            deep_d = di;
+                            deep_idx = i;
+                        }
+                        i += 1;
+                    }
+                    let run_end = i - 1;
+                    let p_hit = probe_pts[deep_idx];
+                    let closest = dresults[deep_idx]
+                        .get("closest")
+                        .and_then(parse_vec3)
+                        .unwrap_or(p_hit);
+                    let prev_p = probe_pts[run_start.saturating_sub(1)];
+                    let next_p = probe_pts[(run_end + 1).min(probe_pts.len() - 1)];
+                    let t_hat = vec_norm(vec_sub(next_p, prev_p)).unwrap_or([1.0, 0.0, 0.0]);
+
+                    let mut dirs: Vec<[f64; 3]> = Vec::new();
+                    if deep_d > 1e-4 {
+                        if let Some(out_n) = vec_norm(vec_sub(p_hit, closest)) {
+                            dirs.push(out_n);
+                        }
+                    } else if deep_d < -1e-4 {
+                        if let Some(out_n) = vec_norm(vec_sub(closest, p_hit)) {
+                            dirs.push(out_n);
+                        }
+                    }
+                    let up_ref = if t_hat[2].abs() < 0.85 {
+                        [0.0, 0.0, 1.0]
+                    } else {
+                        [0.0, 1.0, 0.0]
+                    };
+                    if let Some(side) = vec_norm(vec_cross(t_hat, up_ref)) {
+                        let up = vec_norm(vec_cross(side, t_hat)).unwrap_or(up_ref);
+                        dirs.push(up);
+                        dirs.push(side);
+                        dirs.push(vec_scale(side, -1.0));
+                        dirs.push(vec_scale(up, -1.0));
+                    }
+                    if !dirs.iter().any(|d| d[2] > 0.9) {
+                        dirs.push([0.0, 0.0, 1.0]);
+                    }
+
+                    let target_offset = clearance + 1.5;
+                    let mut cand_pts: Vec<[f64; 3]> = Vec::with_capacity(dirs.len() * 3);
+                    for &d in &dirs {
+                        cand_pts.push(vec_add(closest, vec_scale(d, target_offset)));
+                    }
+                    for &mult in &[2.0_f64, 4.0_f64] {
+                        for &d in &dirs {
+                            cand_pts.push(vec_add(closest, vec_scale(d, clearance * mult)));
+                        }
+                    }
+                    let cand_json: Vec<Value> = cand_pts
+                        .iter()
+                        .map(|q| json!([q[0], q[1], q[2]]))
+                        .collect();
+
+                    let mut chosen_pt = cand_pts[0];
+                    if let Ok(cres) = run_cmd(
+                        "inspect.distance_to_body",
+                        json!({ "body": bname, "points": cand_json }),
+                    ) {
+                        if let Some(carr) = cres.get("results").and_then(|v| v.as_array()) {
+                            let mut best_d = f64::NEG_INFINITY;
+                            for (ci, item) in carr.iter().enumerate() {
+                                let cd = item
+                                    .get("distance_mm")
+                                    .and_then(|v| v.as_f64())
+                                    .unwrap_or(f64::NEG_INFINITY);
+                                if let Some(&q) = cand_pts.get(ci) {
+                                    if cd >= safe_margin {
+                                        chosen_pt = q;
+                                        best_d = cd;
+                                        break;
+                                    }
+                                    if cd > best_d {
+                                        best_d = cd;
+                                        chosen_pt = q;
+                                    }
+                                }
+                            }
+                            let _ = best_d;
+                        }
+                    }
+                    let run_frac = 0.10 + 0.80 * (deep_idx as f64) / ((n_probe - 1) as f64);
+                    detours.push((run_frac, chosen_pt));
+                    total_hits += 1;
+                }
+                continue;
+            }
+
+            // 2) 폴백: `inspect.classify_points` (구버전 호스트 또는 distance_to_body 미응답 시)
             let res = match run_cmd(
                 "inspect.classify_points",
                 json!({ "body": bname, "points": probe_json }),
@@ -5766,18 +5898,23 @@ fn avoid_scene_obstacles(
     }
 
     let checked_count = obstacle_bodies.len().saturating_sub(mesh_skip.len());
+    let engine_tag = if used_distance_api {
+        "inspect.distance_to_body"
+    } else {
+        "inspect.classify_points"
+    };
     if total_hits > 0 {
         log_msg(
             Level::Info,
             &format!(
-                "[Harness-Auto] 3D 장애물 자동 회피(inspect.classify_points): {checked_count}개 바디 검사 → 충돌 {total_hits}곳 우회 완료 (여유 {clearance:.1}mm)"
+                "[Harness-Auto] 3D 장애물 자동 회피({engine_tag}): {checked_count}개 바디 검사 → 충돌·근접 {total_hits}곳 우회 완료 (여유 {clearance:.1}mm)"
             ),
         );
     } else {
         log_msg(
             Level::Info,
             &format!(
-                "[Harness-Auto] 3D 장애물 자동 회피(inspect.classify_points): {checked_count}개 바디 검사 → 경로 간섭 없음"
+                "[Harness-Auto] 3D 장애물 자동 회피({engine_tag}): {checked_count}개 바디 검사 → 경로 간섭 없음"
             ),
         );
     }
@@ -9430,6 +9567,200 @@ fn format_polarity_summary(hid: &str, rec: &Value) -> String {
     )
 }
 
+fn natural_id_sort_key(id: &str) -> (u64, String) {
+    if let Some(pos) = id.rfind("_R") {
+        let digits: String = id[pos + 2..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<u64>() {
+            return (n, id.to_string());
+        }
+    }
+    let trailing: String = id.chars().rev().take_while(|c| c.is_ascii_digit()).collect::<String>().chars().rev().collect();
+    if let Ok(n) = trailing.parse::<u64>() {
+        return (n, id.to_string());
+    }
+    (u64::MAX, id.to_string())
+}
+
+/// v1.2.0 (`x-solidcraft-choices: "hook"`): 저장된 하네스 목록을 동적 드롭다운 항목으로 변환합니다.
+/// 저장된 항목이 없고 수동 ID도 비어 있으면 빈 배열(`[]`)을 반환해 텍스트 상자로 유지합니다.
+pub(crate) fn build_harness_dropdown_choices(
+    map: &serde_json::Map<String, Value>,
+    extra: Option<&serde_json::Map<String, Value>>,
+    manual_id: &str,
+    max_const_len: usize,
+) -> Vec<Value> {
+    let mut keys: Vec<(String, &Value)> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    for (k, v) in map {
+        if k.len() <= max_const_len && seen_keys.insert(k.clone()) {
+            keys.push((k.clone(), v));
+        }
+    }
+    if let Some(ex) = extra {
+        for (k, v) in ex {
+            if k.len() <= max_const_len && seen_keys.insert(k.clone()) {
+                keys.push((k.clone(), v));
+            }
+        }
+    }
+    let manual = manual_id.trim();
+    if keys.is_empty() && manual.is_empty() {
+        return Vec::new();
+    }
+    keys.sort_by(|a, b| natural_id_sort_key(&a.0).cmp(&natural_id_sort_key(&b.0)));
+
+    let mut out: Vec<Value> = Vec::with_capacity(keys.len().min(254) + 2);
+    out.push(json!({ "const": "", "title": "(뷰포트 클릭 / 자동 선택)" }));
+    let mut seen_consts: HashSet<String> = HashSet::new();
+    seen_consts.insert(String::new());
+
+    for (hid, rec) in keys {
+        if out.len() >= 254 {
+            break;
+        }
+        let spec = rec
+            .get("wire_spec")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("custom");
+        let wc = rec.get("wire_count").and_then(|v| v.as_u64()).unwrap_or(1);
+        let len = rec
+            .get("measured_length_mm")
+            .or_else(|| rec.get("total_length_mm"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let parent_tag = rec
+            .get("parent_harness_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|p| format!(" ↳{p}"))
+            .unwrap_or_default();
+        let raw_title = if len > 0.1 {
+            format!("{hid}{parent_tag} · {spec}×{wc} · {len:.0}mm")
+        } else {
+            format!("{hid}{parent_tag} · {spec}×{wc}")
+        };
+        let title = sanitize_dialog_text(&raw_title, 120);
+        if seen_consts.insert(hid.clone()) {
+            out.push(json!({ "const": hid, "title": title }));
+        }
+    }
+    if !manual.is_empty() && manual.len() <= max_const_len && !seen_consts.contains(manual) && out.len() < 256 {
+        let title = sanitize_dialog_text(&format!("{manual} (직접 지정)"), 120);
+        out.push(json!({ "const": manual, "title": title }));
+    }
+    out
+}
+
+/// v1.2.0 (`x-solidcraft-choices: "hook"`): 저장된 커넥터 포트(및 선택적 클립 가이드)를 드롭다운으로 변환합니다.
+pub(crate) fn build_port_dropdown_choices(
+    ports: &serde_json::Map<String, Value>,
+    guides: Option<&serde_json::Map<String, Value>>,
+    manual_id: &str,
+    max_const_len: usize,
+) -> Vec<Value> {
+    let mut items: Vec<(String, String)> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    for (k, v) in ports {
+        if k.len() <= max_const_len && seen_keys.insert(k.clone()) {
+            let fam = v
+                .get("hardware_family")
+                .or_else(|| v.get("shell_size"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("port");
+            let body = v.get("body_name").and_then(|x| x.as_str()).unwrap_or("");
+            let mated = v
+                .get("mated_to")
+                .and_then(|x| x.as_str())
+                .map(|m| format!(" ↔{m}"))
+                .unwrap_or_default();
+            let raw = if body.is_empty() {
+                format!("{k} · {fam}{mated}")
+            } else {
+                format!("{k} · {fam} ({body}){mated}")
+            };
+            items.push((k.clone(), sanitize_dialog_text(&raw, 120)));
+        }
+    }
+    if let Some(gs) = guides {
+        for (k, v) in gs {
+            if k.len() <= max_const_len && seen_keys.insert(k.clone()) {
+                let body = v.get("body_name").and_then(|x| x.as_str()).unwrap_or("");
+                let raw = if body.is_empty() {
+                    format!("{k} · 클립 가이드")
+                } else {
+                    format!("{k} · 클립 ({body})")
+                };
+                items.push((k.clone(), sanitize_dialog_text(&raw, 120)));
+            }
+        }
+    }
+    let manual = manual_id.trim();
+    if items.is_empty() && manual.is_empty() {
+        return Vec::new();
+    }
+    items.sort_by(|a, b| natural_id_sort_key(&a.0).cmp(&natural_id_sort_key(&b.0)));
+
+    let mut out: Vec<Value> = Vec::with_capacity(items.len().min(254) + 2);
+    out.push(json!({ "const": "", "title": "(뷰포트 클릭 / 자동 선택)" }));
+    let mut seen_consts: HashSet<String> = HashSet::new();
+    seen_consts.insert(String::new());
+
+    for (cid, title) in items {
+        if out.len() >= 254 {
+            break;
+        }
+        if seen_consts.insert(cid.clone()) {
+            out.push(json!({ "const": cid, "title": title }));
+        }
+    }
+    if !manual.is_empty() && manual.len() <= max_const_len && !seen_consts.contains(manual) && out.len() < 256 {
+        let title = sanitize_dialog_text(&format!("{manual} (직접 지정)"), 120);
+        out.push(json!({ "const": manual, "title": title }));
+    }
+    out
+}
+
+/// 기존 필드 패치(`value`/`default`/`visible`)를 보존하면서 `choices` 배열을 안전하게 병합합니다.
+/// SolidCraft 0.76 규칙상 `choices`가 비어 있지 않을 때 `value`/`default`도 반드시 `choices`에 포함되도록 보장합니다.
+pub(crate) fn merge_field_choices(
+    patch: &mut serde_json::Map<String, Value>,
+    field: &str,
+    mut choices: Vec<Value>,
+    max_const_len: usize,
+) {
+    if !choices.is_empty() {
+        let mut needed: Vec<String> = Vec::new();
+        if let Some(obj) = patch.get(field).and_then(|v| v.as_object()) {
+            for k in ["value", "default"] {
+                if let Some(s) = obj.get(k).and_then(|v| v.as_str()) {
+                    if s.len() <= max_const_len {
+                        needed.push(s.to_string());
+                    }
+                }
+            }
+        }
+        for s in needed {
+            let exists = choices
+                .iter()
+                .any(|c| c.get("const").and_then(|v| v.as_str()) == Some(s.as_str()));
+            if !exists && choices.len() < 256 {
+                let title = if s.is_empty() {
+                    "(뷰포트 클릭 / 자동 선택)".to_string()
+                } else {
+                    sanitize_dialog_text(&format!("{s} (선택됨)"), 120)
+                };
+                choices.push(json!({ "const": s, "title": title }));
+            }
+        }
+    }
+    if let Some(obj) = patch.get_mut(field).and_then(|v| v.as_object_mut()) {
+        obj.insert("choices".to_string(), Value::Array(choices));
+    } else {
+        patch.insert(field.to_string(), json!({ "choices": choices }));
+    }
+}
+
 /// `dialog@0.1` 다이얼로그 실시간 훅: 뷰포트에서 하네스를 클릭하면 선택 정보를 즉시 표시하고 기존 설정을 자동 채웁니다.
 pub(crate) fn update_harness_dialog_fields(
     entry: &str,
@@ -9658,6 +9989,14 @@ pub(crate) fn update_harness_dialog_fields(
             json!({ "value": sanitize_dialog_text(&msg, 260) }),
         );
     }
+
+    let extra_map = if entry == "delete-harness" || entry == "inspect-harness" {
+        Some(&pmap)
+    } else {
+        None
+    };
+    let choices = build_harness_dropdown_choices(&map, extra_map, manual_id, 120);
+    merge_field_choices(&mut patch, "harness_id", choices, 120);
 
     Ok(Value::Object(patch).to_string())
 }

@@ -476,6 +476,16 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
             "selected_info".to_string(),
             json!({ "value": sanitize_dialog_text(&msg, 260) }),
         );
+        let sl_hint = if sleeves.is_empty() {
+            "현재 등록된 피복 없음".to_string()
+        } else {
+            sanitize_dialog_text(&format!("0=자동(최근) | {sl_summary}"), 220)
+        };
+        if let Some(obj) = patch.get_mut("sleeve_index").and_then(|v| v.as_object_mut()) {
+            obj.insert("hint".to_string(), json!(sl_hint));
+        } else {
+            patch.insert("sleeve_index".to_string(), json!({ "hint": sl_hint }));
+        }
     } else {
         let hint = match action {
             "replace" | "delete" => format!("수정·삭제할 피복(또는 해당 전선)을 뷰포트에서 클릭하세요 (저장됨 {}개)", map.len()),
@@ -487,6 +497,8 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
             json!({ "value": sanitize_dialog_text(&hint, 260) }),
         );
     }
+    let h_choices = crate::harness_mod::build_harness_dropdown_choices(&map, None, manual_id, 120);
+    crate::harness_mod::merge_field_choices(&mut patch, "harness_id", h_choices, 120);
     Ok(Value::Object(patch).to_string())
 }
 
@@ -1292,6 +1304,8 @@ pub(crate) fn update_branch_dialog_fields(values_str: &str) -> Result<String, Pl
             json!({ "value": sanitize_dialog_text(&format!("이어서 연결할 기존 하네스를 뷰포트에서 클릭하세요 (저장됨 {}개)", map.len()), 260) }),
         );
     }
+    let p_choices = crate::harness_mod::build_harness_dropdown_choices(&map, None, manual_id, 80);
+    crate::harness_mod::merge_field_choices(&mut patch, "parent_harness_id", p_choices, 80);
     Ok(Value::Object(patch).to_string())
 }
 
@@ -2391,6 +2405,10 @@ pub(crate) fn update_port_route_dialog_fields(values_str: &str) -> Result<String
         _ => format!("시작·끝 커넥터를 클릭하거나 ID 입력 | 등록 포트 ({}개): {}", ids.len(), ids.join(", ")),
     };
     patch.insert("selected_info".to_string(), json!({ "value": sanitize_dialog_text(&summary, 260) }));
+    let f_choices = crate::harness_mod::build_port_dropdown_choices(&ports, None, f_man, 80);
+    let t_choices = crate::harness_mod::build_port_dropdown_choices(&ports, None, t_man, 80);
+    crate::harness_mod::merge_field_choices(&mut patch, "from_port_id", f_choices, 80);
+    crate::harness_mod::merge_field_choices(&mut patch, "to_port_id", t_choices, 80);
     Ok(Value::Object(patch).to_string())
 }
 

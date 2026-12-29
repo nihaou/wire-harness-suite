@@ -1,4 +1,4 @@
-//! SolidCraft WIT host adapter (real WASM component bindings on wasm32, mockable host on native tests)
+//! SolidCraft WIT host adapter (real WASM component bindings on wasm32 against v0.76.0 panel-dialog-plugin-v2, mockable host on native tests)
 
 #[derive(Debug, Clone, PartialEq)]
 #[allow(dead_code)]
@@ -43,7 +43,7 @@ mod imp {
     use super::{HostUiEvent, UiDatum, UiEventKind, UiValue};
 
     wit_bindgen::generate!({
-        world: "panel-dialog-plugin",
+        world: "panel-dialog-plugin-v2",
         path: "wit/plugin.wit",
     });
 
@@ -125,19 +125,19 @@ mod imp {
                 value: to_wit_value(&d.value),
             })
             .collect();
-        craft::plugin::ui::set_data(panel, &wit_updates)
+        craft::plugin::ui_v2::set_data(panel, &wit_updates)
     }
 
     pub fn ui_clear_data(panel: &str) -> Result<(), PluginError> {
-        craft::plugin::ui::clear_data(panel)
+        craft::plugin::ui_v2::clear_data(panel)
     }
 
     pub fn ui_show_panel(panel: &str, visible: bool) -> Result<(), PluginError> {
-        craft::plugin::ui::show_panel(panel, visible)
+        craft::plugin::ui_v2::show_panel(panel, visible)
     }
 
-    fn build_wit_declarations() -> craft::plugin::ui::Declarations {
-        use craft::plugin::ui as w;
+    fn build_wit_declarations() -> craft::plugin::ui_v2::Declarations {
+        use craft::plugin::ui_v2 as w;
         let desc = crate::panel_mod::panel_declaration();
         let panels = desc
             .panels
@@ -169,6 +169,10 @@ mod imp {
                                             label: b.label,
                                             icon: b.icon,
                                             entry: b.entry,
+                                            enabled: b.enabled.map(|e| match e {
+                                                crate::panel_mod::BindableBool::Literal(v) => w::BindableBool::Literal(v),
+                                                crate::panel_mod::BindableBool::Binding { bind } => w::BindableBool::Bind(bind),
+                                            }),
                                         })
                                         .collect(),
                                 ),
@@ -242,13 +246,13 @@ mod imp {
         }
     }
 
-    impl exports::craft::plugin::ui_provider::Guest for WasmHarnessPlugin {
-        fn describe() -> craft::plugin::ui::Declarations {
+    impl exports::craft::plugin::ui_provider_v2::Guest for WasmHarnessPlugin {
+        fn describe() -> craft::plugin::ui_v2::Declarations {
             build_wit_declarations()
         }
 
-        fn on_event(event: craft::plugin::ui::UiEvent) -> Result<(), PluginError> {
-            use craft::plugin::ui::EventKind as WK;
+        fn on_event(event: craft::plugin::ui_v2::UiEvent) -> Result<(), PluginError> {
+            use craft::plugin::ui_v2::EventKind as WK;
             let host_ev = HostUiEvent {
                 panel: event.panel,
                 event: match event.event {

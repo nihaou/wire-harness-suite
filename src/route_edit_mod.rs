@@ -1612,6 +1612,12 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
         patch.insert("action".to_string(), json!({ "default": "sync_all_sketches" }));
     }
 
+    let finalize = |mut p: serde_json::Map<String, Value>| -> Result<String, PluginError> {
+        let choices = crate::harness_mod::build_harness_dropdown_choices(&map, None, manual_id, 120);
+        crate::harness_mod::merge_field_choices(&mut p, "harness_id", choices, 120);
+        Ok(Value::Object(p).to_string())
+    };
+
     if action == "sync_all_sketches" {
         let msg = if pending_drag.is_empty() {
             "열려 있는 3D 드래그 선이 없습니다. 먼저 '② 마우스 3D 드래그 시작(1단계)'을 실행하세요."
@@ -1628,7 +1634,7 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
             "waypoints_summary".to_string(),
             json!({ "value": if pending_drag.is_empty() { "대기 스케치 없음".to_string() } else { pending_drag.join(", ") } }),
         );
-        return Ok(Value::Object(patch).to_string());
+        return finalize(patch);
     }
 
     let multi = resolve_multiple_harnesses(&target_harness, manual_id, &map);
@@ -1649,7 +1655,7 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
         };
         patch.insert("selected_info".to_string(), json!({ "value": sanitize_dialog_text(&msg, 260) }));
         patch.insert("waypoints_summary".to_string(), json!({ "value": if ids.is_empty() { "2개 이상 선택 필요".to_string() } else { ids.join(", ") } }));
-        return Ok(Value::Object(patch).to_string());
+        return finalize(patch);
     }
     if multi.len() > 1 && matches!(action, "show_edit_sketch" | "sync_from_sketch") {
         let ids: Vec<String> = multi.iter().map(|(id, _)| id.clone()).collect();
@@ -1667,7 +1673,7 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
             "waypoints_summary".to_string(),
             json!({ "value": format!("선택 대상: {}", ids.join(", ")) }),
         );
-        return Ok(Value::Object(patch).to_string());
+        return finalize(patch);
     }
 
     if let Some((hid, rec)) = resolve_harness_selection(&target_harness, manual_id, &map) {
@@ -1733,6 +1739,19 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
             "waypoints_summary".to_string(),
             json!({ "value": format_waypoints_summary(&pts) }),
         );
+        if n >= 2 {
+            let pt_list: Vec<String> = pts
+                .iter()
+                .enumerate()
+                .take(8)
+                .map(|(i, p)| format!("{}:P{}({:.0},{:.0},{:.0})", i + 1, i + 1, p[0], p[1], p[2]))
+                .collect();
+            let extra = if n > 8 { format!(" 외 {}점", n - 8) } else { String::new() };
+            let pt_hint = sanitize_dialog_text(&format!("0=자동 | {}{extra}", pt_list.join(" · ")), 220);
+            if let Some(obj) = patch.get_mut("point_index").and_then(|v| v.as_object_mut()) {
+                obj.insert("hint".to_string(), json!(pt_hint));
+            }
+        }
     } else {
         let mut ids: Vec<String> = map.keys().cloned().collect();
         ids.sort();
@@ -1761,7 +1780,7 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
             json!({ "value": "배선을 클릭하면 현재 경유점(P1 → P2 → …)이 표시됩니다." }),
         );
     }
-    Ok(Value::Object(patch).to_string())
+    finalize(patch)
 }
 
 struct RebuildResult {

@@ -1412,6 +1412,8 @@ pub(crate) fn update_create_vg95234_dialog(values_str: &str) -> Result<String, P
                 patch.insert("mount_axis".to_string(), json!({ "visible": false }));
                 let msg = format!("삭제 대상: {cid} ({fam} / {sh}, 바디 {bcnt}개) → [확인] 시 3D 바디·타임라인·포트 완전 삭제");
                 patch.insert("selected_info".to_string(), json!({ "value": sanitize_dialog_text(&msg, 280) }));
+                let p_choices = crate::harness_mod::build_port_dropdown_choices(&ports, None, manual_cid, 64);
+                crate::harness_mod::merge_field_choices(&mut patch, "connector_id", p_choices, 64);
                 return Ok(Value::Object(patch).to_string());
             }
 
@@ -1447,6 +1449,8 @@ pub(crate) fn update_create_vg95234_dialog(values_str: &str) -> Result<String, P
             }
             let msg = format!("교체 대상: {cid} ({fam} / {sh}) → 규격·방향·오프셋 변경 후 [확인] (위치 미지정 시 기존 위치 유지)");
             patch.insert("selected_info".to_string(), json!({ "value": sanitize_dialog_text(&msg, 280) }));
+            let p_choices = crate::harness_mod::build_port_dropdown_choices(&ports, None, manual_cid, 64);
+            crate::harness_mod::merge_field_choices(&mut patch, "connector_id", p_choices, 64);
             return Ok(Value::Object(patch).to_string());
         } else {
             if action == "delete" {
@@ -1458,9 +1462,13 @@ pub(crate) fn update_create_vg95234_dialog(values_str: &str) -> Result<String, P
                 format!("뷰포트에서 수정·삭제할 커넥터/글랜드/단자대를 클릭하세요 | 등록됨 ({}개): {}", ids.len(), ids.join(", "))
             };
             patch.insert("selected_info".to_string(), json!({ "value": sanitize_dialog_text(&msg, 280) }));
+            let p_choices = crate::harness_mod::build_port_dropdown_choices(&ports, None, manual_cid, 64);
+            crate::harness_mod::merge_field_choices(&mut patch, "connector_id", p_choices, 64);
             return Ok(Value::Object(patch).to_string());
         }
     }
+    // create 모드에서는 새 ID를 자유 입력할 수 있도록 동적 목록을 빈 배열로 초기화
+    crate::harness_mod::merge_field_choices(&mut patch, "connector_id", Vec::new(), 64);
 
     let shell_sz = vals.get("shell_size").and_then(|v| v.as_str()).unwrap_or("18");
     let ctype = vals.get("connector_type").and_then(|v| v.as_str()).unwrap_or("plug");

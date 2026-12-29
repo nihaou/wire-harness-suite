@@ -1,17 +1,30 @@
-# SolidCraft 와이어 하네스 통합 스위트 (v1.1.0)
+# SolidCraft 와이어 하네스 통합 스위트 (v1.2.0 · SolidCraft 0.76.0+)
 
-상용 와이어 하네스 전문 CAD(SOLIDWORKS Electrical 3D · Siemens Capital/NX · Creo Cabling · Zuken E3 · EPLAN Harness proD) 수준의 핵심 워크플로우를 **단일 SolidCraft 플러그인(`wire-harness-suite`)**으로 통합했습니다. **Model 리본의 전용 도킹 패널 버튼 + 4개 한글 드롭다운 그룹(`ribbon_groups`)**에서 총 29개 엔트리를 실행할 수 있습니다.
+상용 와이어 하네스 전문 CAD(SOLIDWORKS Electrical 3D · Siemens Capital/NX · Creo Cabling · Zuken E3 · EPLAN Harness proD) 수준의 핵심 워크플로우를 **단일 SolidCraft 플러그인(`wire-harness-suite`)**으로 통합했습니다. **Model 리본의 1-클릭 원스톱 도킹 패널 버튼 + 4개 한글 드롭다운 그룹(`ribbon_groups`)**에서 총 32개 엔트리를 실행할 수 있습니다. *(최소 지원 호스트: **SolidCraft 0.76.0+**)*
 
 ## 설치 방법
 - **GitHub URL 설치 (권장 · 자동 업데이트 지원):** SolidCraft `Preferences > Plugins > Install from URL…` → `nihaou/wire-harness-suite`
-- **ZIP 수동 설치:** [Releases](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 `wire-harness-suite-1.1.0.zip` 다운로드 후 `Preferences > Plugins > Install plugin…`
+- **ZIP 수동 설치:** [Releases](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 `wire-harness-suite-1.2.0.zip` 다운로드 후 `Preferences > Plugins > Install plugin…`
 
-## 포함된 엔트리 (도킹 패널 + 4개 리본 그룹)
-- **하네스 관리 패널 (`open-harness-panel`)**: 리본 1-클릭 도킹 패널 열기 (`ui@0.1` + `forms@0.1` + `design@0.1`)
+## 포함된 엔트리 (원스톱 도킹 패널 + 4개 리본 그룹)
+- **하네스 관리 패널 (`open-harness-panel`)**: 팝업 없이 리본 1-클릭 즉시 열기 (`x-solidcraft-dialog: false`, `ui-v2` + `forms@0.1` + `design@0.1`)
 1. **1. 배선 라우팅** (6): `auto-spline-harness`, `branch-harness`, `edit-route-points`, `route-between-ports`, `route-harness`, `connect-points`
 2. **2. 편집·피복·DRC** (6): `edit-harness`, `add-sleeve-cover`, `check-harness-drc`, `route-split-cores`, `add-branch-core`, `delete-harness`
 3. **3. BOM·전개도** (5): `create-formboard`, `export-harness-bom`, `inspect-harness`, `import-wire-netlist`, `manage-wire-specs`
 4. **4. 커넥터·클립** (5): `create-vg95234`, `register-port`, `mate-connectors`, `unmate-connectors`, `list-ports`
+
+## v1.2.0 SolidCraft 0.76.0 전용 원스톱 인라인 수정 · 동적 드롭다운 · 정밀 거리 회피 · STEP 단자 자동탐색
+- **① 팝업 없는 인라인 빠른 수정 & 1-클릭 3D 드래그 원스톱 도킹 패널 (`panel-dialog-plugin-v2` / `ui-v2`)**:
+  - 리본의 **`하네스 관리 패널`** 버튼에 `"x-solidcraft-dialog": false`를 적용해 빈 대화상자 없이 클릭 즉시 패널이 열립니다.
+  - 패널 테이블에 **부모 트렁크 → 소묶음 → 개별 심선 계층 트리 들여쓰기(`indent`)** 및 **다중 행 선택(`select: "multi"`)**을 지원하며, `ui-v2` 상태 연동 버튼(`enabled: {"bind": "/has_sel" | "/has_drag" | "/has_multi"}`)으로 현재 실행 가능한 작업만 자동으로 활성화됩니다.
+  - **인라인 빠른 수정 폼(`on_change: "panel-quick-edit"`)**: 행을 선택하고 패널 안에서 **빠른 규격 · 심수 · 외피 색상 · 시작 단자 · 끝 단자 · 양단 탈피**를 바꾸면 팝업 다이얼로그 없이 3D 케이블이 즉시 재생성됩니다.
+  - **원클릭 3D 마우스 드래그 & 병렬 정렬**: 패널 툴바에서 **`[3D 드래그]`** → 뷰포트 점 이동 → 자동 활성화된 **`[드래그 반영]`** 클릭만으로 경로 편집이 끝나며, 2개 이상 행 선택 시 **`[병렬 정렬]`** 원클릭 정렬 및 **`[피복·타이]`** 공통구간 자동 결속을 지원합니다.
+- **② 동적 실시간 드롭다운 (`x-solidcraft-choices: "hook"`) · 맞춤 실행 버튼 · 접이식 섹션 기본 펼침 제어**:
+  - `edit-harness`, `delete-harness`, `inspect-harness`, `edit-route-points`, `add-sleeve-cover`, `branch-harness`, `route-between-ports`, `create-vg95234`(교체·삭제), `register-port`(삭제), `mate-connectors`, `unmate-connectors`의 ID 입력란이 문서 내 저장된 실제 하네스·포트 목록을 실시간 드롭다운으로 자동 표시합니다.
+  - `point_index`·`sleeve_index` 필드에 현재 경유점 좌표 및 기존 피복 목록 실시간 `hint`를 표시하고, 주요 다이얼로그에 한글 실행 버튼(`x-solidcraft-submit-label`), 1번 섹션만 펼치고 고급 섹션을 기본 접는 `x-solidcraft-section-open`, 주요 옵션 툴팁(`description`)을 적용했습니다.
+- **③ SolidCraft 0.76.0 정밀 엔진 활용 (`inspect.distance_to_body` + `inspect.terminals`)**:
+  - `장애물 자동 회피`가 `inspect.distance_to_body`를 우선 사용해 **관통(`d < 0`)뿐 아니라 스침 근접 간섭(`d < OD/2 + 2.5mm`)까지** 한 번의 배치 호출로 정밀 검출하고 최근접 표면 외곽 방향으로 우회합니다(구형 바디는 `inspect.classify_points` 자동 폴백).
+  - `커넥터 포트 등록(register-port)`에 **`임포트 부품 단자 자동 탐색 (STEP)`** 작업을 추가해 외부 STEP 커넥터·단자대 바디를 클릭하면 `inspect.terminals`로 소켓·핀·단자면을 일괄 검출해 포트로 자동 등록합니다.
 
 ## v1.1.0 도킹 관리 패널 · 3D 직진 리드 잠금 · 실제 색상 스워치 · 3D 장애물 회피 · Bunch/Dress · 독립 컴포넌트
 - **① 하네스 통합 관리 도킹 패널 (`ui@0.1` + `forms@0.1` + `design@0.1`)**:
