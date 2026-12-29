@@ -1418,6 +1418,7 @@ pub(crate) fn execute_branch_harness(params: &str) -> Result<String, PluginError
         p.wire_count,
         &p.ring_bolt_size,
         p.terminal_length_mm,
+        2.0,
         &p.vg_conn_kind,
         &p.vg_shell_size,
         run_id,
@@ -1575,6 +1576,7 @@ pub(crate) fn execute_branch_harness(params: &str) -> Result<String, PluginError
         end_core_finishes: &[],
         start_core_targets: &[],
         end_core_targets: &[],
+        straight_margin_mm: Some(2.0),
     };
 
     let (core_color_tag, core_color_hex) = resolve_branch_core_color(&p.core_color, used_cores as usize);
@@ -2539,6 +2541,7 @@ pub(crate) fn route_between_ports_core(
         end_core_finishes: &[],
         start_core_targets: &[],
         end_core_targets: &[],
+        straight_margin_mm: Some(2.0),
     };
     let built = build_stripped_from_points(
         &spline_pts,

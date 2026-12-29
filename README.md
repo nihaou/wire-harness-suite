@@ -1,10 +1,10 @@
-# SolidCraft 와이어 하네스 통합 스위트 (v1.2.2 · SolidCraft 0.76.0+)
+# SolidCraft 와이어 하네스 통합 스위트 (v1.2.3 · SolidCraft 0.76.0+)
 
 상용 와이어 하네스 전문 CAD(SOLIDWORKS Electrical 3D · Siemens Capital/NX · Creo Cabling · Zuken E3 · EPLAN Harness proD) 수준의 핵심 워크플로우를 **단일 SolidCraft 플러그인(`wire-harness-suite`)**으로 통합했습니다. **Model 리본의 1-클릭 원스톱 도킹 패널 버튼 + 4개 한글 드롭다운 그룹(`ribbon_groups`)**에서 총 32개 엔트리를 실행할 수 있습니다. *(최소 지원 호스트: **SolidCraft 0.76.0+**)*
 
 ## 설치 방법
 - **GitHub URL 설치 (권장 · 자동 업데이트 지원):** SolidCraft `Preferences > Plugins > Install from URL…` → `nihaou/wire-harness-suite`
-- **ZIP 수동 설치:** [Releases](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 `wire-harness-suite-1.2.2.zip` 다운로드 후 `Preferences > Plugins > Install plugin…`
+- **ZIP 수동 설치:** [Releases](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 `wire-harness-suite-1.2.3.zip` 다운로드 후 `Preferences > Plugins > Install plugin…`
 
 ## 포함된 엔트리 (원스톱 도킹 패널 + 4개 리본 그룹)
 - **하네스 관리 패널 (`open-harness-panel`)**: 팝업 없이 리본 1-클릭 즉시 열기 (`x-solidcraft-dialog: false`, `ui-v2` + `forms@0.1` + `design@0.1`)
@@ -12,6 +12,14 @@
 2. **2. 편집·피복·DRC** (6): `edit-harness`, `add-sleeve-cover`, `check-harness-drc`, `route-split-cores`, `add-branch-core`, `delete-harness`
 3. **3. BOM·전개도** (5): `create-formboard`, `export-harness-bom`, `inspect-harness`, `import-wire-netlist`, `manage-wire-specs`
 4. **4. 커넥터·클립** (5): `create-vg95234`, `register-port`, `mate-connectors`, `unmate-connectors`, `list-ports`
+
+## v1.2.3 로그 1,024바이트 한도 초과 차단 & `단자 후단 직선 (mm)` 자유 조절 (기본 2mm)
+- **SolidCraft 1,024바이트 단일 로그 제한 원천 차단 (`host::log`)**:
+  - 장애물 회피·다중 원호 제어점 생성 시 `[Harness-Auto] 진단:` 로그가 1,024바이트를 넘어 실행이 중단되던 문제를 해결했습니다.
+  - `host::log` 공통 진입점에서 모든 로그를 UTF-8 문자 경계 기준 **960바이트 이하**로 자동 보호하고, 진단 로그의 좌표 요약도 핵심점 위주로 간결하게 정리했습니다.
+- **`단자 후단 직선 (mm)` (`terminal_straight_mm`) 옵션 신설 & 기본값 `2.0 mm` 자연화**:
+  - `원클릭 3D 스플라인` 및 `하네스 수정(edit-harness)`의 `끝단 단자` 바로 아래에 **`단자 후단 직선 (mm)` (`0~50 mm`, 기본 `2.0 mm`)** 옵션을 추가했습니다.
+  - 절연 칼라 내부까지는 0.000 mm 동축 직선을 유지하고, 칼라 끝단 이후 직선 구간을 `0 mm`(칼라 끝에서 즉시 곡선 시작) ~ `50 mm`(열수축 튜브·스트레인 릴리프용)까지 실시간으로 조절할 수 있습니다.
 
 ## v1.2.2 근거리(35mm 6홀 플랜지) 수직 핀단자 급꺾임 완전 해결 (원호 이진탐색 + 수직 리드 클램프 해제)
 - **근거리 경유점 원호 생략 버그 해결 (`build_tangent_circle_arc_3d`)**: 수직 핀단자 위쪽 직진 끝단(`Q3`)에서 바로 아래 근거리 경유점(예: 35 mm 간격 인접 홀)으로 내려갈 때 요청 반경의 원 지름이 홀 간격보다 커서 원호가 생략되던 현상을 제거하고, 전진 접선을 만족하는 **물리 최대 허용 반경을 이진 탐색으로 자동 산출**해 항상 부드러운 원호를 유지합니다.

@@ -2078,6 +2078,11 @@ fn rebuild_single_harness_route(
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
         .unwrap_or_default();
 
+    let saved_term_straight = old_rec
+        .get("terminal_straight_mm")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+
     let term_opts = TerminalOptions {
         start_finish: eff_start_fin_build,
         end_finish: eff_end_fin_build,
@@ -2095,6 +2100,7 @@ fn rebuild_single_harness_route(
         end_core_finishes: &saved_e_fins,
         start_core_targets: &[],
         end_core_targets: &[],
+        straight_margin_mm: saved_term_straight,
     };
 
     let mut path_sketch: Value = json!(null);
@@ -2497,6 +2503,7 @@ fn rebuild_single_harness_route(
         "terminal_orient": terminal_orient,
         "terminal_anchor": terminal_anchor,
         "terminal_length_mm": terminal_length_mm,
+        "terminal_straight_mm": saved_term_straight.unwrap_or(2.0),
         "start_face_normal": saved_start_nf,
         "end_face_normal": saved_end_nf,
         "start_exit_dir": saved_start_exit,

@@ -15,7 +15,7 @@ use crate::strip_engine::{
     build_tangent_circle_arc_3d, build_terminal_aligned_control_points_with_bend,
     compute_bishop_frames, compute_min_curvature_radius, resolve_strip_specs,
     resolve_terminal_axis, sample_3d_arc_points, sample_centerline, sample_centerline_for_kind,
-    sample_subcurve_points, terminal_end_lead_spec, terminal_lead_q3_mm, trim_polyline_ends,
+    sample_subcurve_points, terminal_end_lead_spec_ex, terminal_lead_q3_mm, trim_polyline_ends,
     CoreFanoutTarget, TerminalLeadSpec, TerminalOptions, JACKET_COLOR_HEX,
 };
 use crate::vg95234_builder::{
@@ -302,6 +302,8 @@ struct AutoSplineParams {
     terminal_anchor: String,
     #[serde(default = "default_terminal_len")]
     terminal_length_mm: f64,
+    #[serde(default = "default_terminal_straight_mm")]
+    terminal_straight_mm: f64,
     #[serde(default)]
     add_marker_sleeves: bool,
     #[serde(default)]
@@ -435,6 +437,8 @@ struct EditHarnessParams {
     terminal_anchor: String,
     #[serde(default = "default_terminal_len")]
     terminal_length_mm: f64,
+    #[serde(default = "default_terminal_straight_mm")]
+    terminal_straight_mm: f64,
     #[serde(default)]
     add_marker_sleeves: bool,
     #[serde(default)]
@@ -505,6 +509,7 @@ fn default_strip_len() -> f64 { 15.0 }
 fn default_jacket_wall() -> f64 { 0.8 }
 fn default_strip_spread() -> f64 { 1.5 }
 fn default_terminal_len() -> f64 { 8.0 }
+fn default_terminal_straight_mm() -> f64 { 2.0 }
 fn default_clamp_pitch() -> f64 { 80.0 }
 fn default_solid() -> String { "solid".to_string() }
 fn default_wire_mode() -> String { "wire".to_string() }
@@ -4603,25 +4608,27 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
     let s_anchor = if term_opts.start_face_normal.is_some() { "bolt_center" } else { term_opts.anchor };
     let e_anchor = if term_opts.end_face_normal.is_some() { "bolt_center" } else { term_opts.anchor };
     let s_lead = if attach_terminals {
-        terminal_end_lead_spec(
+        terminal_end_lead_spec_ex(
             term_opts.start_finish,
             term_opts.area_sq,
             eff_term_od,
             term_opts.bolt_size,
             s_anchor,
             term_opts.length_mm,
+            term_opts.straight_margin_mm,
         )
     } else {
         TerminalLeadSpec { trim_mm: 0.0, collar_back_mm: 0.0, straight_end_mm: 0.0, active: false }
     };
     let e_lead = if attach_terminals {
-        terminal_end_lead_spec(
+        terminal_end_lead_spec_ex(
             term_opts.effective_end(),
             term_opts.area_sq,
             eff_term_od,
             term_opts.bolt_size,
             e_anchor,
             term_opts.length_mm,
+            term_opts.straight_margin_mm,
         )
     } else {
         TerminalLeadSpec { trim_mm: 0.0, collar_back_mm: 0.0, straight_end_mm: 0.0, active: false }
@@ -5061,25 +5068,27 @@ pub(crate) fn build_stripped_from_points_kind(
         && term_opts.effective_end() != "none";
     let eff_dir_od = jacket_od.max(single_core_od);
     let direct_s_lead = if direct_s {
-        terminal_end_lead_spec(
+        terminal_end_lead_spec_ex(
             term_opts.start_finish,
             term_opts.area_sq,
             eff_dir_od,
             term_opts.bolt_size,
             if term_opts.start_face_normal.is_some() { "bolt_center" } else { term_opts.anchor },
             term_opts.length_mm,
+            term_opts.straight_margin_mm,
         )
     } else {
         TerminalLeadSpec { trim_mm: 0.0, collar_back_mm: 0.0, straight_end_mm: 0.0, active: false }
     };
     let direct_e_lead = if direct_e {
-        terminal_end_lead_spec(
+        terminal_end_lead_spec_ex(
             term_opts.effective_end(),
             term_opts.area_sq,
             eff_dir_od,
             term_opts.bolt_size,
             if term_opts.end_face_normal.is_some() { "bolt_center" } else { term_opts.anchor },
             term_opts.length_mm,
+            term_opts.straight_margin_mm,
         )
     } else {
         TerminalLeadSpec { trim_mm: 0.0, collar_back_mm: 0.0, straight_end_mm: 0.0, active: false }
@@ -5331,6 +5340,7 @@ pub(crate) fn build_stripped_from_points_kind(
             end_core_finishes: term_opts.end_core_finishes,
             start_core_targets: term_opts.start_core_targets,
             end_core_targets: term_opts.end_core_targets,
+            straight_margin_mm: term_opts.straight_margin_mm,
         };
         attach_direct_terminals_if_requested(
             &mut built_out,
@@ -5457,6 +5467,7 @@ pub(crate) fn resolve_end_termination_mount(
     wire_count: u32,
     ring_bolt_size: &str,
     terminal_length_mm: f64,
+    terminal_straight_mm: f64,
     vg_conn_kind: &str,
     vg_shell_size: &str,
     run_id: u64,
@@ -5592,11 +5603,11 @@ pub(crate) fn resolve_end_termination_mount(
                 };
                 let is_fork = finish == "fork_terminal";
                 let spec = resolve_jor_ring_spec(area_sq, single_core_od, ring_bolt_size, is_fork);
-                let lead = terminal_end_lead_spec(finish, area_sq, single_core_od, ring_bolt_size, "bolt_center", terminal_length_mm);
+                let lead = terminal_end_lead_spec_ex(finish, area_sq, single_core_od, ring_bolt_size, "bolt_center", terminal_length_mm, Some(terminal_straight_mm));
                 // 링단자 뒷면이 p_mount(선택 면 또는 자동감지 면)에 0mm 밀착되도록 전선 중심선을 +nf * barrel_od/2 만큼 평행 부양
                 out.wire_anchor = Some(vec_add(p_mount, vec_scale(nf, spec.barrel_od_mm * 0.5)));
                 out.forced_stub_dir = Some(exit_dir);
-                out.min_stub_len = terminal_lead_q3_mm(lead).max(lead.straight_end_mm).max(20.0);
+                out.min_stub_len = terminal_lead_q3_mm(lead).max(lead.collar_back_mm + 1.0);
                 out.face_normal = Some(nf);
                 out.exit_dir = Some(exit_dir);
             }
@@ -5605,10 +5616,10 @@ pub(crate) fn resolve_end_termination_mount(
             if let Some(nf) = face_nrm {
                 if has_explicit_face || auto_has_face || wp_end.normal.is_some() {
                     let spec = resolve_jop_pin_spec(area_sq, single_core_od);
-                    let lead = terminal_end_lead_spec(finish, area_sq, single_core_od, ring_bolt_size, "bolt_center", terminal_length_mm);
+                    let lead = terminal_end_lead_spec_ex(finish, area_sq, single_core_od, ring_bolt_size, "bolt_center", terminal_length_mm, Some(terminal_straight_mm));
                     out.wire_anchor = Some(vec_sub(p_mount, vec_scale(nf, spec.pin_len_f_mm)));
                     out.forced_stub_dir = Some(nf);
-                    out.min_stub_len = terminal_lead_q3_mm(lead).max(spec.pin_len_f_mm + spec.collar_len_e_mm + 12.0);
+                    out.min_stub_len = terminal_lead_q3_mm(lead).max(spec.pin_len_f_mm + spec.collar_len_e_mm + 1.0);
                     out.face_normal = Some(nf);
                     out.exit_dir = Some(nf);
                 }
@@ -5618,10 +5629,10 @@ pub(crate) fn resolve_end_termination_mount(
             if let Some(nf) = face_nrm {
                 if has_explicit_face || auto_has_face {
                     let flen = terminal_length_mm.clamp(2.0, 50.0);
-                    let lead = terminal_end_lead_spec(finish, area_sq, single_core_od, ring_bolt_size, "bolt_center", terminal_length_mm);
+                    let lead = terminal_end_lead_spec_ex(finish, area_sq, single_core_od, ring_bolt_size, "bolt_center", terminal_length_mm, Some(terminal_straight_mm));
                     out.wire_anchor = Some(vec_sub(p_mount, vec_scale(nf, flen)));
                     out.forced_stub_dir = Some(nf);
-                    out.min_stub_len = terminal_lead_q3_mm(lead).max(flen + 15.0);
+                    out.min_stub_len = terminal_lead_q3_mm(lead).max(flen + 2.0);
                     out.face_normal = Some(nf);
                     out.exit_dir = Some(nf);
                 }
@@ -6309,6 +6320,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             p.wire_count,
             &p.ring_bolt_size,
             p.terminal_length_mm,
+            p.terminal_straight_mm,
             &p.vg_conn_kind,
             &p.vg_shell_size,
             run_id,
@@ -6336,6 +6348,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             p.wire_count,
             &p.ring_bolt_size,
             p.terminal_length_mm,
+            p.terminal_straight_mm,
             &p.vg_conn_kind,
             &p.vg_shell_size,
             run_id,
@@ -6971,11 +6984,25 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
     let r_str = est_min_r
         .map(|r| format!("{r:.1}mm"))
         .unwrap_or_else(|| "직선".to_string());
-    let pts_summary: String = spline_pts
-        .iter()
-        .map(|pt| format!("({:.1},{:.1},{:.1})", pt[0], pt[1], pt[2]))
-        .collect::<Vec<String>>()
-        .join("->");
+    let pts_summary: String = if spline_pts.len() <= 8 {
+        spline_pts
+            .iter()
+            .map(|pt| format!("({:.1},{:.1},{:.1})", pt[0], pt[1], pt[2]))
+            .collect::<Vec<String>>()
+            .join("->")
+    } else {
+        let head = spline_pts[..3]
+            .iter()
+            .map(|pt| format!("({:.1},{:.1},{:.1})", pt[0], pt[1], pt[2]))
+            .collect::<Vec<String>>()
+            .join("->");
+        let tail = spline_pts[spline_pts.len() - 2..]
+            .iter()
+            .map(|pt| format!("({:.1},{:.1},{:.1})", pt[0], pt[1], pt[2]))
+            .collect::<Vec<String>>()
+            .join("->");
+        format!("{head}->..({}점)..->{tail}", spline_pts.len())
+    };
     let pipe_radius = bundle_od * 0.5;
     let straight_dist_mm: f64 = resolved
         .windows(2)
@@ -7127,6 +7154,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         end_core_finishes: &end_core_finishes,
         start_core_targets: &start_fanout_targets,
         end_core_targets: &end_fanout_targets,
+        straight_margin_mm: Some(p.terminal_straight_mm),
     };
 
     let mut built = if do_strip {
@@ -7372,6 +7400,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             "terminal_orient": p.terminal_orient,
             "terminal_anchor": p.terminal_anchor,
             "terminal_length_mm": p.terminal_length_mm,
+            "terminal_straight_mm": p.terminal_straight_mm,
             "start_face_normal": start_mount.face_normal,
             "end_face_normal": end_mount.face_normal,
             "start_exit_dir": start_mount.exit_dir.or_else(|| start_exit_resolved.map(|(d, _, _)| d)),
@@ -7935,6 +7964,7 @@ fn route_harness(p: &HarnessParams) -> Result<String, PluginError> {
                 end_core_finishes: &[],
                 start_core_targets: &[],
                 end_core_targets: &[],
+                straight_margin_mm: None,
             };
 
             let built = if do_strip && ordered_poly.len() >= 2 {
@@ -8183,6 +8213,7 @@ fn route_harness(p: &HarnessParams) -> Result<String, PluginError> {
                 end_core_finishes: &[],
                 start_core_targets: &[],
                 end_core_targets: &[],
+                straight_margin_mm: None,
             };
 
             let built = if do_strip && ordered_poly.len() >= 2 {
@@ -8798,6 +8829,7 @@ fn connect_points_line(p: &ConnectPointsParams) -> Result<String, PluginError> {
             end_core_finishes: &[],
             start_core_targets: &[],
             end_core_targets: &[],
+            straight_margin_mm: None,
         };
 
         let mut built = if do_strip {
@@ -10003,6 +10035,11 @@ pub(crate) fn update_harness_dialog_fields(
                     patch.insert("terminal_length_mm".to_string(), json!({ "default": tl.clamp(2.0, 50.0) }));
                 }
             }
+            if let Some(ts) = rec.get("terminal_straight_mm").and_then(|v| v.as_f64()) {
+                if ts.is_finite() {
+                    patch.insert("terminal_straight_mm".to_string(), json!({ "default": ts.clamp(0.0, 50.0) }));
+                }
+            }
             if let Some(es) = rec.get("end_slack_mm").and_then(|v| v.as_f64()) {
                 if es.is_finite() {
                     patch.insert("end_slack_mm".to_string(), json!({ "default": es.clamp(0.0, 500.0) }));
@@ -10452,6 +10489,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     let old_brm = old_rec.get("bend_radius_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let old_term_s = old_rec.get("terminal_finish").and_then(|v| v.as_str()).unwrap_or("none");
     let old_term_e = old_rec.get("terminal_end_finish").and_then(|v| v.as_str()).unwrap_or("same");
+    let old_term_st = old_rec.get("terminal_straight_mm").and_then(|v| v.as_f64()).unwrap_or(2.0);
     let bend_changed = old_req_r_mm
         .map(|r| (r - req_r_mm).abs() > 0.25)
         .unwrap_or(true)
@@ -10459,7 +10497,8 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         || (p.routing_duty == "custom" && (old_bmo - p.bend_mult_override).abs() > 0.05)
         || (p.routing_duty == "radius_mm" && (old_brm - p.bend_radius_mm).abs() > 0.1)
         || old_term_s != p.terminal_finish
-        || old_term_e != p.terminal_end_finish;
+        || old_term_e != p.terminal_end_finish
+        || (old_term_st - p.terminal_straight_mm).abs() > 0.1;
 
     let saved_start_exit_pre = old_rec.get("start_exit_dir").and_then(parse_vec3).and_then(vec_norm);
     let saved_end_exit_pre = old_rec.get("end_exit_dir").and_then(parse_vec3).and_then(vec_norm);
@@ -10505,10 +10544,18 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         });
 
         let eff_end_fin_name = resolve_effective_end_finish(&p.terminal_finish, &p.terminal_end_finish);
-        let s_lead_edit = terminal_end_lead_spec(&p.terminal_finish, area_edit, bundle_od.max(single_core_od), &p.ring_bolt_size, &p.terminal_anchor, p.terminal_length_mm);
-        let e_lead_edit = terminal_end_lead_spec(eff_end_fin_name, area_edit, bundle_od.max(single_core_od), &p.ring_bolt_size, &p.terminal_anchor, p.terminal_length_mm);
-        let s_min = saved_start_min_stub.max(if s_lead_edit.active { terminal_lead_q3_mm(s_lead_edit).max(20.0) } else { 0.0 });
-        let e_min = saved_end_min_stub.max(if e_lead_edit.active { terminal_lead_q3_mm(e_lead_edit).max(20.0) } else { 0.0 });
+        let s_lead_edit = terminal_end_lead_spec_ex(&p.terminal_finish, area_edit, bundle_od.max(single_core_od), &p.ring_bolt_size, &p.terminal_anchor, p.terminal_length_mm, Some(p.terminal_straight_mm));
+        let e_lead_edit = terminal_end_lead_spec_ex(eff_end_fin_name, area_edit, bundle_od.max(single_core_od), &p.ring_bolt_size, &p.terminal_anchor, p.terminal_length_mm, Some(p.terminal_straight_mm));
+        let s_min = if s_lead_edit.active {
+            terminal_lead_q3_mm(s_lead_edit).max(s_lead_edit.collar_back_mm + 1.0)
+        } else {
+            saved_start_min_stub
+        };
+        let e_min = if e_lead_edit.active {
+            terminal_lead_q3_mm(e_lead_edit).max(e_lead_edit.collar_back_mm + 1.0)
+        } else {
+            saved_end_min_stub
+        };
         let s_forced = s_min > 0.5;
         let e_forced = e_min > 0.5;
 
@@ -10754,6 +10801,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         end_core_finishes: &saved_e_fins,
         start_core_targets: &[],
         end_core_targets: &[],
+        straight_margin_mm: Some(p.terminal_straight_mm),
     };
 
     let mut built = if do_strip {
@@ -11066,6 +11114,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "terminal_orient": p.terminal_orient,
         "terminal_anchor": p.terminal_anchor,
         "terminal_length_mm": p.terminal_length_mm,
+        "terminal_straight_mm": p.terminal_straight_mm,
         "start_face_normal": saved_start_nf,
         "end_face_normal": saved_end_nf,
         "start_exit_dir": saved_start_exit,

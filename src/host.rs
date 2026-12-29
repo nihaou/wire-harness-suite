@@ -488,8 +488,31 @@ mod imp {
     }
 }
 
+/// SolidCraft 호스트 단일 로그 메시지 상한(1,024 bytes) 초과를 원천 차단합니다.
+/// UTF-8 멀티바이트 문자 경계를 안전하게 지키며 최대 `max_bytes` 이하로 자릅니다.
+pub fn truncate_log_message_utf8(message: &str, max_bytes: usize) -> std::borrow::Cow<'_, str> {
+    if message.len() <= max_bytes {
+        return std::borrow::Cow::Borrowed(message);
+    }
+    let suffix = "...";
+    let limit = max_bytes.saturating_sub(suffix.len());
+    let mut end = limit.min(message.len());
+    while end > 0 && !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + suffix.len());
+    out.push_str(&message[..end]);
+    out.push_str(suffix);
+    std::borrow::Cow::Owned(out)
+}
+
+pub fn log(level: Level, message: &str) {
+    let safe = truncate_log_message_utf8(message, 960);
+    imp::log(level, &safe);
+}
+
 pub use imp::{
-    forms_open, log, put_blob, read_file, run_command, ui_clear_data, ui_set_data, ui_show_panel,
+    forms_open, put_blob, read_file, run_command, ui_clear_data, ui_set_data, ui_show_panel,
     user_storage_get, user_storage_set, write_file, CommandFailure, FieldFailure, Level,
     PluginError,
 };

@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.2.2, SolidCraft 0.76.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.2.3, SolidCraft 0.76.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -119,7 +119,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.2.2");
+        assert_eq!(manifest["version"], "1.2.3");
         assert_eq!(manifest["min_host_version"], "0.76.0");
         assert_eq!(manifest["$defs"]["z"]["default"], json!(1), "wire_count default must be 1");
         assert_eq!(manifest["$defs"]["n"]["default"], json!("none"), "terminal_finish default must be none");
@@ -147,9 +147,11 @@ mod tests {
             let p_br = slice.find("\"bend_radius_mm\":").unwrap();
             let p_bm = slice.find("\"bend_mult_override\":").unwrap();
             let p_tf = slice.find("\"terminal_finish\":").unwrap();
+            let p_te = slice.find("\"terminal_end_finish\":").unwrap();
+            let p_ts = slice.find("\"terminal_straight_mm\":").unwrap();
             assert!(
-                p_ws < p_wc && p_wc < p_rd && p_rd < p_br && p_br < p_bm && p_bm < p_tf,
-                "{ename} must declare routing_duty, bend_radius_mm, bend_mult_override directly below wire_spec/wire_count"
+                p_ws < p_wc && p_wc < p_rd && p_rd < p_br && p_br < p_bm && p_bm < p_tf && p_tf < p_te && p_te < p_ts,
+                "{ename} must declare bend radius below wire_count and terminal_straight_mm below terminal_end_finish"
             );
         }
         assert_eq!(
@@ -7749,5 +7751,124 @@ mod tests {
             },
         );
         res.expect("v1.2.2 compact 35mm 6-hole flange pin-to-ring test must pass");
+    }
+
+    #[test]
+    fn test_v123_log_utf8_byte_guard_and_terminal_straight_mm_adjustment() {
+        // 1) UTF-8 multi-byte log truncation must ALWAYS stay <= 960 bytes (< 1024B SolidCraft host cap)
+        let huge_kr = "가나다라마바사(123.4,567.8,901.2)->".repeat(80);
+        assert!(huge_kr.len() > 2000);
+        let safe = host::truncate_log_message_utf8(&huge_kr, 960);
+        assert!(safe.len() <= 960, "truncated UTF-8 log must be <= 960 bytes, got {}", safe.len());
+        assert!(safe.ends_with("..."));
+
+        // 2) Long multi-point route with obstacle avoidance & rounded corners must NEVER emit any log >= 1024 bytes,
+        //    AND terminal_straight_mm (0mm vs 2mm vs 18mm) must adjust vertical pin straight height smoothly!
+        let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({ "document": { "harnesses": {}, "connectors": {} } })));
+        let sr = saved_doc.clone();
+        let next_sk = Rc::new(RefCell::new(960u64));
+        let nsk = next_sk.clone();
+
+        let (res, logs) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "model.faces" => Ok(json!({
+                        "body": "Flange",
+                        "faces": [{ "index": 0, "surface_type": "plane", "centroid": [0.0, 0.0, 10.0], "plane_normal": [0.0, 0.0, 1.0] }]
+                    }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": ["Flange"], "timeline": [], "sketches": [] }).to_string()),
+                    "storage.get" => Ok(sr.borrow().to_string()),
+                    "storage.patch" => {
+                        if let Some(hm) = v.pointer("/patch/harnesses").and_then(|x| x.as_object()) {
+                            let mut d = sr.borrow_mut();
+                            for (k, val) in hm {
+                                d["document"]["harnesses"][k] = val.clone();
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = { let mut n = nsk.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d.control_point" | "sketch.spline3d" | "sketch.line3d" | "sketch.circle.center" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" => Ok(json!({ "feature": 990, "created_bodies": [v["body_name"]] }).to_string()),
+                    "construct.plane.offset" | "construct.plane.three_points" | "construct.plane.along_path" => {
+                        Ok(json!({ "plane": "P1" }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                // Create 8-waypoint zig-zag route with rounded corners -> produces 35+ control points
+                let wps: Vec<Value> = (0..8)
+                    .map(|i| json!({
+                        "type": "vertex",
+                        "body": "Flange",
+                        "point": [(i as f64) * 35.0, if i % 2 == 0 { -25.0 } else { 25.0 }, 10.0]
+                    }))
+                    .collect();
+                let r_long: Value = serde_json::from_str(&execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": wps,
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "routing_duty": "fixed",
+                        "terminal_finish": "pin_terminal",
+                        "terminal_end_finish": "ring_terminal",
+                        "terminal_straight_mm": 0.0,
+                        "auto_bend_radius": true
+                    }).to_string(),
+                )?).unwrap();
+                let hid = r_long["harness_id"].as_str().unwrap().to_string();
+                // Inspect Q3 height (ctrl[3][2]) when terminal_straight_mm == 0.0
+                let q3_z_0 = saved_doc.borrow()["document"]["harnesses"][&hid]["cable_points"][3][2]
+                    .as_f64().unwrap();
+
+                // Edit same harness to terminal_straight_mm = 18.0 -> Q3 height must increase significantly!
+                let _r_edit: Value = serde_json::from_str(&execute_entry(
+                    "edit-harness",
+                    &json!({
+                        "harness_id": hid,
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "routing_duty": "fixed",
+                        "terminal_finish": "pin_terminal",
+                        "terminal_end_finish": "ring_terminal",
+                        "terminal_straight_mm": 18.0,
+                        "mid_bulge_mode": "keep"
+                    }).to_string(),
+                )?).unwrap();
+                let q3_z_18 = saved_doc.borrow()["document"]["harnesses"][&hid]["cable_points"][3][2]
+                    .as_f64().unwrap();
+                assert!(
+                    q3_z_18 > q3_z_0 + 20.0,
+                    "terminal_straight_mm=18mm must visibly raise vertical pin straight section vs 0mm: z0={q3_z_0:.2} -> z18={q3_z_18:.2}"
+                );
+
+                // Dialog hook must restore terminal_straight_mm = 18.0
+                let dlg: Value = serde_json::from_str(&update_dialog_fields(
+                    "edit-harness",
+                    &json!({ "harness_id": hid }).to_string(),
+                )?).unwrap();
+                assert_eq!(dlg["terminal_straight_mm"]["default"], json!(18.0));
+
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("v1.2.3 log guard & terminal_straight_mm test must pass");
+        for (_lvl, msg) in &logs {
+            assert!(
+                msg.len() <= 960,
+                "every log line must stay <= 960 bytes (< 1024B SolidCraft cap), got {}B: {msg}",
+                msg.len()
+            );
+        }
     }
 }

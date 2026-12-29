@@ -1092,6 +1092,7 @@ fn build_inline_edit_payload(hid: &str, rec: &Value, field_path: &str, new_val: 
         "terminal_orient": rec.get("terminal_orient").and_then(|v| v.as_str()).unwrap_or("auto"),
         "terminal_anchor": rec.get("terminal_anchor").and_then(|v| v.as_str()).unwrap_or("bolt_center"),
         "terminal_length_mm": rec.get("terminal_length_mm").and_then(|v| v.as_f64()).unwrap_or(10.0),
+        "terminal_straight_mm": rec.get("terminal_straight_mm").and_then(|v| v.as_f64()).unwrap_or(2.0),
         "add_marker_sleeves": rec.get("add_marker_sleeves").and_then(|v| v.as_bool()).unwrap_or(false),
         "add_clamps": rec.get("add_clamps").and_then(|v| v.as_bool()).unwrap_or(false),
         "clamp_mode": rec.get("clamp_mode").and_then(|v| v.as_str()).unwrap_or("ends"),

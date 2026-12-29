@@ -61,6 +61,8 @@ pub(crate) struct TerminalOptions<'a> {
     pub start_core_targets: &'a [CoreFanoutTarget],
     /// 끝단 심선별 개별 목표 위치 (비어 있으면 기본 묶음 벌어짐)
     pub end_core_targets: &'a [CoreFanoutTarget],
+    /// 단자 절연 칼라 후단 직선 유지 길이(mm). `None`이면 기존 자동 여유(7~18mm), `Some(v)`이면 0~50mm 지정값 사용.
+    pub straight_margin_mm: Option<f64>,
 }
 
 pub(crate) fn parse_core_finish_token(tok: &str) -> Option<&'static str> {
@@ -220,6 +222,20 @@ pub(crate) fn terminal_end_lead_spec(
     anchor: &str,
     term_len_mm: f64,
 ) -> TerminalLeadSpec {
+    terminal_end_lead_spec_ex(finish, area_sq, core_od_mm, bolt_size, anchor, term_len_mm, None)
+}
+
+/// v1.2.3: 사용자 지정 단자 후단 직선 길이(`straight_margin_override`: 0~50mm)를 반영해
+/// 단자 칼라 내부 직선 동축성을 유지하면서 칼라 끝 이후 직선 길이를 자유롭게 조절합니다.
+pub(crate) fn terminal_end_lead_spec_ex(
+    finish: &str,
+    area_sq: f64,
+    core_od_mm: f64,
+    bolt_size: &str,
+    anchor: &str,
+    term_len_mm: f64,
+    straight_margin_override: Option<f64>,
+) -> TerminalLeadSpec {
     if finish.is_empty() || finish == "none" || crate::specs::is_vg95234_finish(finish) {
         return TerminalLeadSpec {
             trim_mm: 0.0,
@@ -228,7 +244,10 @@ pub(crate) fn terminal_end_lead_spec(
             active: false,
         };
     }
-    let strain_margin = (core_od_mm * 2.5).clamp(7.0, 18.0);
+    let strain_margin = match straight_margin_override {
+        Some(v) if v.is_finite() && v >= 0.0 => v.clamp(0.0, 50.0),
+        _ => (core_od_mm * 2.5).clamp(7.0, 18.0),
+    };
     let is_wire_tip = anchor == "wire_tip";
     match finish {
         "ring_terminal" | "fork_terminal" => {
@@ -346,8 +365,8 @@ pub(crate) fn terminal_lead_q3_mm(spec: TerminalLeadSpec) -> f64 {
         return 0.0;
     }
     let trim = spec.trim_mm.max(0.0);
-    let req_straight = (spec.straight_end_mm.max(spec.collar_back_mm + 4.0) - trim).max(6.0);
-    let lead = (req_straight / 0.62).clamp(9.0, 42.0);
+    let req_straight = (spec.straight_end_mm.max(spec.collar_back_mm + 0.2) - trim).max(2.0);
+    let lead = (req_straight / 0.62).clamp(3.0, 80.0);
     trim + lead
 }
 
@@ -546,14 +565,14 @@ pub(crate) fn build_terminal_aligned_control_points_with_bend(
     // 원하는 완전 직선 거리(straight_end_mm - trim_mm)를 0.62로 나누어 L을 잡으면
     // 절연 칼라 전체 + 칼라 후단 직선 여유 구간까지 100.000% 수학적 직선이 보장됩니다.
     let mut lead_s = if s_spec.active {
-        let req_straight = (s_spec.straight_end_mm.max(s_spec.collar_back_mm + 4.0) - trim_s).max(6.0);
-        (req_straight / 0.62).clamp(9.0, 42.0)
+        let req_straight = (s_spec.straight_end_mm.max(s_spec.collar_back_mm + 0.2) - trim_s).max(2.0);
+        (req_straight / 0.62).clamp(3.0, 80.0)
     } else {
         0.0
     };
     let mut lead_e = if e_spec.active {
-        let req_straight = (e_spec.straight_end_mm.max(e_spec.collar_back_mm + 4.0) - trim_e).max(6.0);
-        (req_straight / 0.62).clamp(9.0, 42.0)
+        let req_straight = (e_spec.straight_end_mm.max(e_spec.collar_back_mm + 0.2) - trim_e).max(2.0);
+        (req_straight / 0.62).clamp(3.0, 80.0)
     } else {
         0.0
     };
