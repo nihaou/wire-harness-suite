@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::harness_mod::{
-    attach_collar_tracked, build_nonstripped_cable_with_terminals, build_stripped_from_points,
+    attach_collar_on_frame_tracked, build_nonstripped_cable_with_terminals, build_stripped_from_points,
     dedup_preserve_endpoints, dist3, estimate_spline3d_length, extract_created_curves_3d,
     extract_scalar_sketch_ref, group_harness_bodies, group_harness_timeline,
     hide_sketches_in_browser, invalid_input, is_preview_mode, load_harness_records, log_msg,
@@ -825,42 +825,19 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
         .to_string());
     }
 
-    let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_name }))?;
-    let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
-    let draw_res = if span_pts.len() == 2 || is_sleeve_collinear(&span_pts, 0.05) {
-        let line_pts = vec![
-            json!([span_pts[0][0], span_pts[0][1], span_pts[0][2]]),
-            json!([span_pts[span_pts.len() - 1][0], span_pts[span_pts.len() - 1][1], span_pts[span_pts.len() - 1][2]]),
-        ];
-        run_cmd("sketch.line3d", json!({ "points": line_pts }))
-    } else if use_ctrl_spline {
-        let pts_json: Vec<Value> = span_pts.iter().map(|pt| json!([pt[0], pt[1], pt[2]])).collect();
-        run_cmd("sketch.spline3d.control_point", json!({ "points": pts_json }))
-    } else {
-        let pts_json: Vec<Value> = span_pts.iter().map(|pt| json!([pt[0], pt[1], pt[2]])).collect();
-        run_cmd("sketch.spline3d", json!({ "points": pts_json }))
-    };
-    let fin_res = run_cmd("sketch.finish", json!({}));
-    let crv_val = draw_res?;
-    let fin_val = fin_res?;
-    if sk_ref.is_string() {
-        if let Some(fin_id) = extract_scalar_sketch_ref(&fin_val).filter(|v| v.is_number()) {
-            sk_ref = fin_id;
-        }
-    }
-    let curves = extract_created_curves_3d(&crv_val);
-    let mut new_feats: Vec<u64> = Vec::new();
-    let mut new_sketches: Vec<Value> = vec![sk_ref.clone()];
-    let mut new_bodies: Vec<String> = Vec::new();
-    if let Some(sid) = sk_ref.as_u64() {
-        push_unique_u64(&mut new_feats, sid);
-    }
+    let span_kind = if use_ctrl_spline { "control_spline_3d" } else { "auto_spline_3d" };
+    let (span_samples, span_cum_s) = sample_centerline_for_kind(&span_pts, span_kind);
+    let span_frames = compute_bishop_frames(&span_samples);
+    let span_total = span_cum_s.last().copied().unwrap_or(0.0);
 
+    let mut new_feats: Vec<u64> = Vec::new();
+    let mut new_sketches: Vec<Value> = Vec::new();
+    let mut new_bodies: Vec<String> = Vec::new();
     let mut tie_bodies: Vec<String> = Vec::new();
     let sleeve_body: String;
 
     if p.sleeve_kind == "panel_grommet" {
-        // 패널 관통 고무 그로밋: start_pct 지점에 양측 플랜지 + 중앙 넥 이중 단차 칼라 배치
+        // 패널 관통 고무 그로밋: 데이텀 평면 없이 Bishop 프레임 위 양측 플랜지 + 중앙 넥 이중 단차 칼라 배치
         let grom_od = (base_od + 2.0 * wall.max(2.5)).max(base_od + 6.0);
         let mut built_names: Vec<String> = Vec::new();
         for (gi, (t_loc, w_col, th_col, suffix)) in [
@@ -871,10 +848,13 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
         .iter()
         .enumerate()
         {
-            if !curves.is_empty() {
-                if let Ok((gb, gf, gs)) = attach_collar_tracked(
-                    json!({ "sketch": sk_ref, "curve": curves[0] }),
-                    *t_loc,
+            if span_samples.len() >= 2 {
+                let (origin, _t, u, v) =
+                    eval_curve_frame(&span_samples, &span_cum_s, &span_frames, span_total * (*t_loc));
+                if let Ok((gb, gf, gs)) = attach_collar_on_frame_tracked(
+                    origin,
+                    u,
+                    v,
                     base_od,
                     *w_col,
                     *th_col,
@@ -894,7 +874,7 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             .unwrap_or_else(|| format!("{hid}_Grommet_R{run_id}"));
         let _ = grom_od;
     } else if matches!(p.sleeve_kind.as_str(), "spot_tape_pitch" | "ties_only") {
-        // 일정 간격 스팟 테이핑 또는 케이블타이만 단독 배치 (전체 외피 튜브 미생성)
+        // 일정 간격 스팟 테이핑 또는 케이블타이만 단독 배치 (데이텀·불필요 3D 경로 스케치 미생성)
         let pitch = if p.add_ties_pitch_mm >= 15.0 { p.add_ties_pitch_mm } else { 80.0 };
         let is_tape = p.sleeve_kind == "spot_tape_pitch";
         let band_w = if is_tape { 15.0 } else { 4.5 };
@@ -902,17 +882,17 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
         let span_len = (s1 - s0).max(0.0);
         let n_bands = ((span_len / pitch).floor() as usize).clamp(2, 10);
         for i in 0..n_bands {
-            if curves.is_empty() {
+            if span_samples.len() < 2 {
                 break;
             }
             let frac = 0.06 + 0.88 * (i as f64) / ((n_bands - 1) as f64);
-            let scaled = frac * (curves.len() as f64);
-            let c_idx = (scaled.floor() as usize).min(curves.len() - 1);
-            let local_t = (scaled - (c_idx as f64)).clamp(0.05, 0.95);
+            let (origin, _t, u, v) =
+                eval_curve_frame(&span_samples, &span_cum_s, &span_frames, span_total * frac);
             let b_nm = format!("{hid}_{tag}_R{run_id}_{}", i + 1);
-            if let Ok((tb, tfeats, tsks)) = attach_collar_tracked(
-                json!({ "sketch": sk_ref, "curve": curves[c_idx] }),
-                local_t,
+            if let Ok((tb, tfeats, tsks)) = attach_collar_on_frame_tracked(
+                origin,
+                u,
+                v,
                 base_od,
                 band_w,
                 band_th,
@@ -930,6 +910,35 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             .cloned()
             .unwrap_or_else(|| format!("{hid}_{tag}_R{run_id}"));
     } else {
+        let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_name }))?;
+        let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
+        let draw_res = if span_pts.len() == 2 || is_sleeve_collinear(&span_pts, 0.05) {
+            let line_pts = vec![
+                json!([span_pts[0][0], span_pts[0][1], span_pts[0][2]]),
+                json!([span_pts[span_pts.len() - 1][0], span_pts[span_pts.len() - 1][1], span_pts[span_pts.len() - 1][2]]),
+            ];
+            run_cmd("sketch.line3d", json!({ "points": line_pts }))
+        } else if use_ctrl_spline {
+            let pts_json: Vec<Value> = span_pts.iter().map(|pt| json!([pt[0], pt[1], pt[2]])).collect();
+            run_cmd("sketch.spline3d.control_point", json!({ "points": pts_json }))
+        } else {
+            let pts_json: Vec<Value> = span_pts.iter().map(|pt| json!([pt[0], pt[1], pt[2]])).collect();
+            run_cmd("sketch.spline3d", json!({ "points": pts_json }))
+        };
+        let fin_res = run_cmd("sketch.finish", json!({}));
+        let crv_val = draw_res?;
+        let fin_val = fin_res?;
+        if sk_ref.is_string() {
+            if let Some(fin_id) = extract_scalar_sketch_ref(&fin_val).filter(|v| v.is_number()) {
+                sk_ref = fin_id;
+            }
+        }
+        let curves = extract_created_curves_3d(&crv_val);
+        push_unique_val(&mut new_sketches, &sk_ref);
+        if let Some(sid) = sk_ref.as_u64() {
+            push_unique_u64(&mut new_feats, sid);
+        }
+
         let req_body = format!("{hid}_{tag}_R{run_id}");
         let pipe_res = match run_cmd(
             "solid.pipe",
@@ -979,18 +988,18 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             push_unique_u64(&mut new_feats, fid);
         }
 
-        // 선택: 지정 피치 간격으로 케이블타이 배치
-        if p.add_ties_pitch_mm >= 15.0 && !curves.is_empty() {
+        // 선택: 지정 피치 간격으로 케이블타이 배치 (데이텀 평면 미생성)
+        if p.add_ties_pitch_mm >= 15.0 && span_samples.len() >= 2 {
             let span_len = (s1 - s0).max(0.0);
             let n_ties = ((span_len / p.add_ties_pitch_mm).floor() as usize).clamp(2, 8);
             for i in 0..n_ties {
                 let frac = 0.08 + 0.84 * (i as f64) / ((n_ties - 1) as f64);
-                let scaled = frac * (curves.len() as f64);
-                let c_idx = (scaled.floor() as usize).min(curves.len() - 1);
-                let local_t = (scaled - (c_idx as f64)).clamp(0.05, 0.95);
-                if let Ok((tb, tfeats, tsks)) = attach_collar_tracked(
-                    json!({ "sketch": sk_ref, "curve": curves[c_idx] }),
-                    local_t,
+                let (origin, _t, u, v) =
+                    eval_curve_frame(&span_samples, &span_cum_s, &span_frames, span_total * frac);
+                if let Ok((tb, tfeats, tsks)) = attach_collar_on_frame_tracked(
+                    origin,
+                    u,
+                    v,
                     sleeve_od,
                     4.5,
                     1.4,
@@ -1745,11 +1754,16 @@ pub(crate) fn execute_branch_harness(params: &str) -> Result<String, PluginError
                     built.all_bodies.push(actual_b.clone());
                     y_boot_body = Some(actual_b);
                 }
-                // 스플라이스 중앙 동 압착 배럴 링 표시
-                if is_splice && !bcurves.is_empty() {
-                    if let Ok((cb, cf, cs)) = attach_collar_tracked(
-                        json!({ "sketch": bsk_ref, "curve": bcurves[0] }),
-                        0.5,
+                // 스플라이스 중앙 동 압착 배럴 링 표시 (데이텀 평면 미생성)
+                if is_splice && boot_pts.len() >= 2 {
+                    let (bs, bc) = sample_centerline(&boot_pts, false);
+                    let bf = compute_bishop_frames(&bs);
+                    let btot = bc.last().copied().unwrap_or(0.0);
+                    let (origin, _t, u, v) = eval_curve_frame(&bs, &bc, &bf, btot * 0.5);
+                    if let Ok((cb, cf, cs)) = attach_collar_on_frame_tracked(
+                        origin,
+                        u,
+                        v,
                         boot_od * 0.92,
                         6.0,
                         0.8,

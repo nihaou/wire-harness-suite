@@ -28,7 +28,8 @@ use crate::specs::{
     estimate_area_sq, evaluate_feasibility, is_vg95234_finish,
 };
 use crate::strip_engine::{
-    compute_min_curvature_radius, estimate_path_length_for_kind, resolve_strip_specs,
+    compute_bishop_frames, compute_min_curvature_radius, estimate_path_length_for_kind,
+    eval_curve_frame, resolve_strip_specs,
     sample_centerline_for_kind, stabilize_route_points_for_sweep, TerminalOptions,
 };
 
@@ -368,19 +369,21 @@ fn handle_merge_bundles(
         push_unique_u64(&mut owned_feats, fid);
     }
 
-    // 일정 간격 클램프/결속 칼라 자동 배치
+    // 일정 간격 클램프/결속 칼라 자동 배치 (데이텀 평면 미생성)
     let measured_len = estimate_path_length_for_kind(&mid_pts, "auto_spline_3d");
     let mut clamps: Vec<String> = Vec::new();
-    if p.merge_clamp_pitch_mm >= 15.0 && !curves.is_empty() && measured_len >= 20.0 {
+    if p.merge_clamp_pitch_mm >= 15.0 && mid_pts.len() >= 2 && measured_len >= 20.0 {
+        let (msamp, mcum) = sample_centerline_for_kind(&mid_pts, "auto_spline_3d");
+        let mframes = compute_bishop_frames(&msamp);
+        let mtot = mcum.last().copied().unwrap_or(0.0);
         let n_cl = ((measured_len / p.merge_clamp_pitch_mm).floor() as usize).clamp(2, 6);
         for i in 0..n_cl {
             let frac = 0.08 + 0.84 * (i as f64) / ((n_cl - 1) as f64);
-            let scaled = frac * (curves.len() as f64);
-            let c_idx = (scaled.floor() as usize).min(curves.len() - 1);
-            let local_t = (scaled - (c_idx as f64)).clamp(0.05, 0.95);
-            if let Ok((cb, cf, cs)) = crate::harness_mod::attach_collar_tracked(
-                json!({ "sketch": sk_ref, "curve": curves[c_idx] }),
-                local_t,
+            let (origin, _t, u, v) = eval_curve_frame(&msamp, &mcum, &mframes, mtot * frac);
+            if let Ok((cb, cf, cs)) = crate::harness_mod::attach_collar_on_frame_tracked(
+                origin,
+                u,
+                v,
                 merged_od,
                 6.0,
                 1.8,
@@ -394,6 +397,7 @@ fn handle_merge_bundles(
             }
         }
     }
+    hide_sketches_in_browser(&owned_sks);
 
     let bg = group_harness_bodies(&format!("{hid} · Merged({total_cores}C)"), &all_bodies, in_preview);
     let rec = json!({
@@ -983,59 +987,59 @@ fn handle_dress_shared_run(
             continue;
         }
 
-        let sk_name = format!("Harness3D_Dress_R{run_id}_Iv{}", iv_i + 1);
-        let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_name }))?;
-        let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
-        let pts_json: Vec<Value> = ipts.iter().map(|q| json!([q[0], q[1], q[2]])).collect();
-        let draw_res = if ipts.len() == 2 {
-            run_cmd("sketch.line3d", json!({ "points": pts_json }))
-        } else {
-            run_cmd("sketch.spline3d", json!({ "points": pts_json }))
-        };
-        let fin_res = run_cmd("sketch.finish", json!({}));
-        let sp_res = draw_res?;
-        let curves = extract_created_curves_3d(&sp_res);
-        let fin_val = fin_res?;
-        if sk_ref.is_string() {
-            if let Some(id) = extract_scalar_sketch_ref(&fin_val).filter(|v| v.is_number()) {
-                sk_ref = id;
-            }
-        }
-        if let Some(sid) = sk_ref.as_u64() {
-            push_unique_u64(&mut created_feats, sid);
-        }
-        push_unique_val(&mut created_sks, &sk_ref);
-
         if matches!(style, "ties" | "tape") {
             let (w_mm, t_mm, lbl) = if style == "tape" {
                 (12.0, 1.0, "Tape")
             } else {
                 (4.8, 1.6, "Tie")
             };
+            let (isamp, icum) = sample_centerline_for_kind(ipts, "auto_spline_3d");
+            let iframes = compute_bishop_frames(&isamp);
+            let itot = icum.last().copied().unwrap_or(0.0);
             let n_col = ((iv_len / pitch_mm).floor() as usize + 1).clamp(2, 8);
             for ci in 0..n_col {
                 let frac = 0.06 + 0.88 * (ci as f64) / ((n_col - 1) as f64);
-                let scaled = frac * (curves.len() as f64);
-                let c_idx = (scaled.floor() as usize).min(curves.len().saturating_sub(1));
-                let lt = (scaled - (c_idx as f64)).clamp(0.05, 0.95);
-                if let Some(cname) = curves.get(c_idx) {
-                    if let Ok((cb, cf, cs)) = crate::harness_mod::attach_collar_tracked(
-                        json!({ "sketch": sk_ref, "curve": cname }),
-                        lt,
-                        *env_od,
-                        w_mm,
-                        t_mm,
-                        &format!("Harness_Dress_R{run_id}_{lbl}{}_{}", iv_i + 1, ci + 1),
-                    ) {
-                        let _ = run_cmd("appearance.assign", json!({ "bodies": [&cb], "color": color_hex }));
-                        created_bodies.push(cb);
-                        for f in cf { push_unique_u64(&mut created_feats, f); }
-                        for s in cs { push_unique_val(&mut created_sks, &s); }
-                    }
+                let (origin, _t, u, v) = eval_curve_frame(&isamp, &icum, &iframes, itot * frac);
+                if let Ok((cb, cf, cs)) = crate::harness_mod::attach_collar_on_frame_tracked(
+                    origin,
+                    u,
+                    v,
+                    *env_od,
+                    w_mm,
+                    t_mm,
+                    &format!("Harness_Dress_R{run_id}_{lbl}{}_{}", iv_i + 1, ci + 1),
+                ) {
+                    let _ = run_cmd("appearance.assign", json!({ "bodies": [&cb], "color": color_hex }));
+                    created_bodies.push(cb);
+                    for f in cf { push_unique_u64(&mut created_feats, f); }
+                    for s in cs { push_unique_val(&mut created_sks, &s); }
                 }
             }
         } else {
             // jacket / braid
+            let sk_name = format!("Harness3D_Dress_R{run_id}_Iv{}", iv_i + 1);
+            let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_name }))?;
+            let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
+            let pts_json: Vec<Value> = ipts.iter().map(|q| json!([q[0], q[1], q[2]])).collect();
+            let draw_res = if ipts.len() == 2 {
+                run_cmd("sketch.line3d", json!({ "points": pts_json }))
+            } else {
+                run_cmd("sketch.spline3d", json!({ "points": pts_json }))
+            };
+            let fin_res = run_cmd("sketch.finish", json!({}));
+            let sp_res = draw_res?;
+            let curves = extract_created_curves_3d(&sp_res);
+            let fin_val = fin_res?;
+            if sk_ref.is_string() {
+                if let Some(id) = extract_scalar_sketch_ref(&fin_val).filter(|v| v.is_number()) {
+                    sk_ref = id;
+                }
+            }
+            if let Some(sid) = sk_ref.as_u64() {
+                push_unique_u64(&mut created_feats, sid);
+            }
+            push_unique_val(&mut created_sks, &sk_ref);
+
             let tag = if style == "braid" { "Braid" } else { "Jacket" };
             let req_b = format!("Harness_Dress_R{run_id}_{tag}{}", iv_i + 1);
             let pr = run_cmd(
@@ -1063,6 +1067,7 @@ fn handle_dress_shared_run(
             }
         }
     }
+    hide_sketches_in_browser(&created_sks);
 
     // 생성된 공통 드레싱 바디/피처를 대표 하네스 레코드의 sleeves에 등록해 일괄 삭제·관리 지원
     let owner_hid = ref_wire.hid.clone();

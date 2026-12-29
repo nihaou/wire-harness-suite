@@ -13,7 +13,7 @@ use crate::specs::{
 use crate::strip_engine::{
     build_direct_end_terminals, build_per_core_finishes, build_stripped_cores_and_colors,
     build_tangent_circle_arc_3d, build_terminal_aligned_control_points_with_bend,
-    compute_bishop_frames, compute_min_curvature_radius, resolve_strip_specs,
+    compute_bishop_frames, compute_min_curvature_radius, eval_curve_frame, resolve_strip_specs,
     resolve_terminal_axis, sample_3d_arc_points, sample_centerline, sample_centerline_for_kind,
     sample_subcurve_points, terminal_end_lead_spec_ex, terminal_lead_q3_mm, trim_polyline_ends,
     CoreFanoutTarget, TerminalLeadSpec, TerminalOptions, JACKET_COLOR_HEX,
@@ -349,6 +349,10 @@ struct AutoSplineParams {
     #[serde(default)]
     avoid_obstacles: bool,
     #[serde(default)]
+    obstacle_targets: Vec<Value>,
+    #[serde(default = "default_obstacle_clearance")]
+    obstacle_clearance_mm: f64,
+    #[serde(default)]
     own_component: bool,
     #[serde(default)]
     hide_helper_sketches: bool,
@@ -473,6 +477,12 @@ struct EditHarnessParams {
     #[serde(default = "default_auto")]
     jacket_color: String,
     #[serde(default)]
+    avoid_obstacles: bool,
+    #[serde(default)]
+    obstacle_targets: Vec<Value>,
+    #[serde(default = "default_obstacle_clearance")]
+    obstacle_clearance_mm: f64,
+    #[serde(default)]
     own_component: bool,
     #[serde(default)]
     hide_helper_sketches: bool,
@@ -510,6 +520,7 @@ fn default_jacket_wall() -> f64 { 0.8 }
 fn default_strip_spread() -> f64 { 1.5 }
 fn default_terminal_len() -> f64 { 8.0 }
 fn default_terminal_straight_mm() -> f64 { 2.0 }
+fn default_obstacle_clearance() -> f64 { 2.5 }
 fn default_clamp_pitch() -> f64 { 80.0 }
 fn default_solid() -> String { "solid".to_string() }
 fn default_wire_mode() -> String { "wire".to_string() }
@@ -2425,38 +2436,34 @@ fn resolve_bundle_spec(
     }
 }
 
-/// 경로 위 파라미터 `t` 위치에 단일 평면 + 단일 동심원 스케치 + 대칭 돌출로 중공 클램프 칼라를 생성하고 생성된 피처/스케치 ID도 함께 반환합니다.
-pub(crate) fn attach_collar_tracked(
-    path_ref: Value,
-    t: f64,
+/// 접선 벡터 `t`에 수직인 직교 평면 기저 `(x_dir, y_dir)`를 계산합니다 (데이텀 평면 미생성용).
+pub(crate) fn ortho_frame_from_tangent(t: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let tn = vec_norm(t).unwrap_or([1.0, 0.0, 0.0]);
+    let ref_v = if tn[2].abs() < 0.9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let u = vec_norm(vec_cross(tn, ref_v)).unwrap_or([0.0, 1.0, 0.0]);
+    let v = vec_norm(vec_cross(tn, u)).unwrap_or([0.0, 0.0, 1.0]);
+    (u, v)
+}
+
+/// v1.2.4: `construct.plane.along_path`(데이텀/구성 평면)을 생성하지 않고,
+/// Bishop 프레임 `(origin, x_dir, y_dir)` 위 직접 동심원 스케치 + 대칭 돌출로 중공 클램프/타이/그로밋 칼라를 생성합니다.
+pub(crate) fn attach_collar_on_frame_tracked(
+    origin: [f64; 3],
+    x_dir: [f64; 3],
+    y_dir: [f64; 3],
     inner_od: f64,
     width: f64,
     thickness: f64,
     label: &str,
 ) -> Result<(String, Vec<u64>, Vec<Value>), PluginError> {
-    let base_plane = format!("{label}_Pl");
     let collar_sk_name = format!("{label}_Sk");
     let collar_body = format!("{label}_Collar");
     let mut created_features: Vec<u64> = Vec::new();
     let mut created_sketches: Vec<Value> = Vec::new();
-
-    let base_res = run_cmd(
-        "construct.plane.along_path",
-        json!({
-            "path": path_ref,
-            "t": t,
-            "name": base_plane
-        }),
-    )?;
-    if let Some(fid) = base_res.get("feature").and_then(|v| v.as_u64()) {
-        created_features.push(fid);
-    }
-    let actual_base = base_res
-        .get("name")
-        .or_else(|| base_res.get("plane"))
-        .and_then(|v| v.as_str())
-        .unwrap_or(&base_plane)
-        .to_string();
 
     let inner_r = inner_od * 0.5 + 0.1;
     let outer_r = inner_r + thickness.max(0.5);
@@ -2464,7 +2471,14 @@ pub(crate) fn attach_collar_tracked(
 
     let sk_res = run_cmd(
         "sketch.create",
-        json!({ "plane": actual_base, "name": collar_sk_name }),
+        json!({
+            "plane": {
+                "origin": origin,
+                "x_dir": x_dir,
+                "y_dir": y_dir
+            },
+            "name": collar_sk_name
+        }),
     )?;
     let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(collar_sk_name));
 
@@ -2520,15 +2534,16 @@ pub(crate) fn attach_collar_tracked(
 }
 
 #[cfg(test)]
-pub(crate) fn attach_collar(
-    path_ref: Value,
-    t: f64,
+pub(crate) fn attach_collar_on_frame(
+    origin: [f64; 3],
+    x_dir: [f64; 3],
+    y_dir: [f64; 3],
     inner_od: f64,
     width: f64,
     thickness: f64,
     label: &str,
 ) -> Result<String, PluginError> {
-    let (body, _, _) = attach_collar_tracked(path_ref, t, inner_od, width, thickness, label)?;
+    let (body, _, _) = attach_collar_on_frame_tracked(origin, x_dir, y_dir, inner_od, width, thickness, label)?;
     Ok(body)
 }
 
@@ -2537,9 +2552,37 @@ fn clamp_pitch_count(seg_count: usize) -> usize {
     seg_count.max(5).min(8)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_pipe_and_clamps_tracked(
     pipe_path: PipePath<'_>,
+    req_body: &str,
+    bundle_od: f64,
+    harness_style: &str,
+    tube_wall_mm: f64,
+    add_clamps: bool,
+    clamp_mode: &str,
+    clamp_width_mm: f64,
+    clamp_thickness_mm: f64,
+) -> Result<(String, bool, Vec<String>, Vec<u64>, Vec<Value>), PluginError> {
+    build_pipe_and_clamps_with_centerline_tracked(
+        pipe_path,
+        None,
+        req_body,
+        bundle_od,
+        harness_style,
+        tube_wall_mm,
+        add_clamps,
+        clamp_mode,
+        clamp_width_mm,
+        clamp_thickness_mm,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_pipe_and_clamps_with_centerline_tracked(
+    pipe_path: PipePath<'_>,
+    centerline: Option<(&[[f64; 3]], &str)>,
     req_body: &str,
     bundle_od: f64,
     harness_style: &str,
@@ -2624,81 +2667,94 @@ pub(crate) fn build_pipe_and_clamps_tracked(
 
     let mut clamps_created: Vec<String> = Vec::new();
     if add_clamps {
-        let spots: Vec<(Value, f64, String)> = match pipe_path {
-            PipePath::Sketch { sketch, curves } if !curves.is_empty() => {
-                if clamp_mode == "pitch" {
-                    let count = clamp_pitch_count(curves.len());
-                    let mut v = Vec::with_capacity(count);
-                    for i in 0..count {
-                        let frac = if count <= 1 {
-                            0.5
-                        } else {
-                            0.06 + 0.88 * (i as f64) / ((count - 1) as f64)
-                        };
-                        let scaled = frac * (curves.len() as f64);
-                        let c_idx = (scaled.floor() as usize).min(curves.len() - 1);
-                        let local_t = (scaled - (c_idx as f64)).clamp(0.05, 0.95);
-                        v.push((
-                            json!({ "sketch": sketch, "curve": curves[c_idx] }),
-                            local_t,
-                            format!("Tie{}", i + 1),
-                        ));
-                    }
-                    v
-                } else {
-                    let mut v = vec![
-                        (json!({ "sketch": sketch, "curve": curves[0] }), 0.05, "Start".to_string()),
-                        (json!({ "sketch": sketch, "curve": curves[curves.len() - 1] }), 0.95, "End".to_string()),
-                    ];
-                    if clamp_mode == "ends_and_mid" {
-                        let mid_idx = curves.len() / 2;
-                        v.push((json!({ "sketch": sketch, "curve": curves[mid_idx] }), 0.5, "Mid".to_string()));
-                    }
-                    v
-                }
+        // v1.2.4: 데이텀 평면(`construct.plane.along_path`) 없이 중심선 Bishop 프레임 위 직접 칼라 생성
+        let seg_count_hint = match pipe_path {
+            PipePath::Sketch { curves, .. } => curves.len(),
+            PipePath::BodyEdges { edge_points, .. } => edge_points.len(),
+        };
+        let frac_spots: Vec<(f64, String)> = if clamp_mode == "pitch" {
+            let count = clamp_pitch_count(seg_count_hint);
+            (0..count)
+                .map(|i| {
+                    let frac = if count <= 1 {
+                        0.5
+                    } else {
+                        0.06 + 0.88 * (i as f64) / ((count - 1) as f64)
+                    };
+                    (frac, format!("Tie{}", i + 1))
+                })
+                .collect()
+        } else {
+            let mut v = vec![(0.05_f64, "Start".to_string()), (0.95_f64, "End".to_string())];
+            if clamp_mode == "ends_and_mid" {
+                v.push((0.5_f64, "Mid".to_string()));
             }
-            PipePath::BodyEdges { body, edge_points } if !edge_points.is_empty() => {
-                if clamp_mode == "pitch" {
-                    let count = clamp_pitch_count(edge_points.len());
-                    let mut v = Vec::with_capacity(count);
-                    for i in 0..count {
-                        let frac = if count <= 1 {
-                            0.5
-                        } else {
-                            0.06 + 0.88 * (i as f64) / ((count - 1) as f64)
-                        };
-                        let scaled = frac * (edge_points.len() as f64);
-                        let e_idx = (scaled.floor() as usize).min(edge_points.len() - 1);
-                        let local_t = (scaled - (e_idx as f64)).clamp(0.05, 0.95);
-                        let ep = edge_points[e_idx];
-                        v.push((
-                            json!({ "edge": [ep[0], ep[1], ep[2]], "body": body }),
-                            local_t,
-                            format!("Tie{}", i + 1),
-                        ));
-                    }
-                    v
-                } else {
-                    let first = edge_points[0];
-                    let last = edge_points[edge_points.len() - 1];
-                    let mut v = vec![
-                        (json!({ "edge": [first[0], first[1], first[2]], "body": body }), 0.05, "Start".to_string()),
-                        (json!({ "edge": [last[0], last[1], last[2]], "body": body }), 0.95, "End".to_string()),
-                    ];
-                    if clamp_mode == "ends_and_mid" {
-                        let mid = edge_points[edge_points.len() / 2];
-                        v.push((json!({ "edge": [mid[0], mid[1], mid[2]], "body": body }), 0.5, "Mid".to_string()));
-                    }
-                    v
-                }
-            }
-            _ => Vec::new(),
+            v
         };
 
-        for (path_ref, t, suffix) in spots {
-            match attach_collar_tracked(
-                path_ref,
-                t,
+        let frame_spots: Vec<([f64; 3], [f64; 3], [f64; 3], String)> =
+            if let Some((cpts, ckind)) = centerline.filter(|(pts, _)| pts.len() >= 2) {
+                let (samples, cum_s) = sample_centerline_for_kind(cpts, ckind);
+                let frames = compute_bishop_frames(&samples);
+                let total = cum_s.last().copied().unwrap_or(0.0);
+                frac_spots
+                    .iter()
+                    .map(|(frac, suffix)| {
+                        let (origin, _t, u, v) = eval_curve_frame(&samples, &cum_s, &frames, total * frac);
+                        (origin, u, v, suffix.clone())
+                    })
+                    .collect()
+            } else {
+                match pipe_path {
+                    PipePath::BodyEdges { edge_points, .. } if !edge_points.is_empty() => {
+                        let n_e = edge_points.len();
+                        frac_spots
+                            .iter()
+                            .map(|(frac, suffix)| {
+                                let idx = (((*frac) * (n_e as f64)).floor() as usize).min(n_e - 1);
+                                let origin = edge_points[idx];
+                                let tan = if n_e >= 2 {
+                                    let other = if idx + 1 < n_e { edge_points[idx + 1] } else { edge_points[idx - 1] };
+                                    if idx + 1 < n_e { vec_sub(other, origin) } else { vec_sub(origin, other) }
+                                } else {
+                                    [1.0, 0.0, 0.0]
+                                };
+                                let (u, v) = ortho_frame_from_tangent(tan);
+                                (origin, u, v, suffix.clone())
+                            })
+                            .collect()
+                    }
+                    PipePath::Sketch { sketch, curves } if !curves.is_empty() => {
+                        let mut ctx = ResolveContext::default();
+                        let cinfo = ctx
+                            .get_sketch_data(sketch)
+                            .and_then(|d| d.raw_inspect.as_ref().map(|r| collect_sketch_curve_map(r, d.plane.as_ref())))
+                            .unwrap_or_default();
+                        let poly = chain_sketch_curves_with_arcs(curves, &cinfo);
+                        if poly.len() >= 2 {
+                            let (samples, cum_s) = sample_centerline_for_kind(&poly, "polyline_fillet");
+                            let frames = compute_bishop_frames(&samples);
+                            let total = cum_s.last().copied().unwrap_or(0.0);
+                            frac_spots
+                                .iter()
+                                .map(|(frac, suffix)| {
+                                    let (origin, _t, u, v) = eval_curve_frame(&samples, &cum_s, &frames, total * frac);
+                                    (origin, u, v, suffix.clone())
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    _ => Vec::new(),
+                }
+            };
+
+        for (origin, u, v, suffix) in frame_spots {
+            match attach_collar_on_frame_tracked(
+                origin,
+                u,
+                v,
                 bundle_od,
                 clamp_width_mm,
                 clamp_thickness_mm,
@@ -3765,7 +3821,8 @@ pub(crate) fn push_unique_val(dst: &mut Vec<Value>, v: &Value) {
     }
 }
 
-/// 플러그인이 생성한 보조 3D 스케치를 뷰포트에서 숨겨 깔끔하게 유지합니다.
+/// 플러그인이 생성한 보조 2D/3D 스케치를 뷰포트에서 숨겨 깔끔하게 유지합니다.
+/// 배치 숨김 중 하나라도 실패할 경우 개별 숨김으로 폴백해 나머지 스케치가 노출되는 문제를 방지합니다.
 pub(crate) fn hide_sketches_in_browser(sketches: &[Value]) {
     let mut items: Vec<Value> = Vec::new();
     for sk in sketches {
@@ -3776,14 +3833,19 @@ pub(crate) fn hide_sketches_in_browser(sketches: &[Value]) {
     if items.is_empty() {
         return;
     }
-    if let Err(e) = run_cmd(
+    if run_cmd(
         "browser.visibility",
         json!({ "items": items, "visible": false }),
-    ) {
-        log_msg(
-            Level::Warn,
-            &format!("[Harness] 보조 스케치 숨김 경고: {e:?}"),
-        );
+    )
+    .is_err()
+        && items.len() > 1
+    {
+        for it in &items {
+            let _ = run_cmd(
+                "browser.visibility",
+                json!({ "items": [it], "visible": false }),
+            );
+        }
     }
 }
 
@@ -4495,11 +4557,12 @@ pub(crate) fn build_trimmed_polyline_jacket(
         (raw_curves, 0)
     };
 
-    let (actual_body, hollowed, clamps, pipe_feats, collar_sks) = build_pipe_and_clamps_tracked(
+    let (actual_body, hollowed, clamps, pipe_feats, collar_sks) = build_pipe_and_clamps_with_centerline_tracked(
         PipePath::Sketch {
             sketch: &sk_ref,
             curves: &curves,
         },
+        Some((jacket_poly, "polyline_fillet")),
         req_body,
         jacket_od,
         harness_style,
@@ -4734,11 +4797,13 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                         }
                     }
                     let jcurves = extract_created_curves_3d(&crv_val);
-                    let (jb, hol, cl, mut pf, mut cs) = build_pipe_and_clamps_tracked(
+                    let jkind_str = if use_ctrl { "control_spline_3d" } else { "auto_spline_3d" };
+                    let (jb, hol, cl, mut pf, mut cs) = build_pipe_and_clamps_with_centerline_tracked(
                         PipePath::Sketch {
                             sketch: &sk_ref,
                             curves: &jcurves,
                         },
+                        Some((&jpts, jkind_str)),
                         req_body,
                         bundle_od,
                         harness_style,
@@ -4780,8 +4845,10 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
     let mut b = if let Some(bt) = built_trimmed {
         bt
     } else if let Some(fp) = fallback_path {
-        let (actual_body, hollowed, clamps_created, pipe_feats, collar_sks) = build_pipe_and_clamps_tracked(
+        let cl_opt = (centerline_pts.len() >= 2).then_some((centerline_pts, route_kind));
+        let (actual_body, hollowed, clamps_created, pipe_feats, collar_sks) = build_pipe_and_clamps_with_centerline_tracked(
             fp,
+            cl_opt,
             req_body,
             bundle_od,
             harness_style,
@@ -4869,11 +4936,12 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
             }
         }
         let curves = extract_created_curves_3d(&crv_val);
-        let (actual_body, hollowed, cl, mut pipe_feats, mut collar_sks) = build_pipe_and_clamps_tracked(
+        let (actual_body, hollowed, cl, mut pipe_feats, mut collar_sks) = build_pipe_and_clamps_with_centerline_tracked(
             PipePath::Sketch {
                 sketch: &sk_ref,
                 curves: &curves,
             },
+            Some((centerline_pts, route_kind)),
             req_body,
             bundle_od,
             harness_style,
@@ -5222,11 +5290,13 @@ pub(crate) fn build_stripped_from_points_kind(
                 push_unique_val(&mut owned_sketches, &sk_ref);
 
                 let jcurves = extract_created_curves_3d(&crv_val);
-                let (jb, hol, cl, pf, cs) = build_pipe_and_clamps_tracked(
+                let jkind_str = if use_ctrl { "control_spline_3d" } else { "auto_spline_3d" };
+                let (jb, hol, cl, pf, cs) = build_pipe_and_clamps_with_centerline_tracked(
                     PipePath::Sketch {
                         sketch: &sk_ref,
                         curves: &jcurves,
                     },
+                    Some((&jpts, jkind_str)),
                     &req_jacket,
                     jacket_od,
                     harness_style,
@@ -5709,49 +5779,410 @@ fn is_harness_or_helper_body_name(name: &str) -> bool {
         || name.starts_with("H_R")
 }
 
-/// v1.2.0 `inspect.distance_to_body` 우선 + `inspect.classify_points` 폴백 기반 3D 장애물 자동 회피:
-/// - SolidCraft 0.76.0+ `inspect.distance_to_body`로 관통(`d < 0`)뿐 아니라 스침 간섭(`d < OD/2 + 2.5mm`)까지
-///   한 번의 배치 호출로 정밀 검출하고, 최근접 표면(`closest`)에서 외곽 방향으로 안전 여유만큼 우회합니다.
-/// - 구버전 호스트나 미지원 바디에서는 기존 `inspect.classify_points` 경로로 자동 폴백합니다.
+/// 사용자가 뷰포트에서 선택한 장애물(`obstacle_targets`: 바디 또는 면)에서 중복 없는 바디 이름 목록을 추출합니다.
+pub(crate) fn extract_obstacle_body_names(picks: &[Value], exclude: &HashSet<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in picks {
+        let bname = item
+            .get("body")
+            .or_else(|| item.get("name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(bn) = bname {
+            if !exclude.contains(bn) && !out.iter().any(|x| x == bn) {
+                out.push(bn.to_string());
+                if out.len() >= 16 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct MultiBodyDistHit {
+    min_dist: f64,
+    closest: [f64; 3],
+    exact_distance: bool,
+}
+
+/// 여러 장애물 바디에 대해 점 목록의 최소 부호 거리(`inspect.distance_to_body` 우선 + `inspect.classify_points` 폴백)를
+/// 한 번의 배치 호출로 계산합니다.
+fn query_min_distance_across_bodies(
+    bodies: &[String],
+    pts: &[[f64; 3]],
+    dist_unsupported: &mut HashSet<String>,
+    mesh_skip: &mut HashSet<String>,
+    safe_margin: f64,
+) -> (Vec<MultiBodyDistHit>, bool) {
+    let mut best: Vec<MultiBodyDistHit> = pts
+        .iter()
+        .map(|&p| MultiBodyDistHit {
+            min_dist: f64::INFINITY,
+            closest: p,
+            exact_distance: false,
+        })
+        .collect();
+    if pts.is_empty() || bodies.is_empty() {
+        return (best, false);
+    }
+    let pts_json: Vec<Value> = pts.iter().map(|q| json!([q[0], q[1], q[2]])).collect();
+    let mut any_dist_api = false;
+
+    for bname in bodies {
+        if mesh_skip.contains(bname) {
+            continue;
+        }
+        if !dist_unsupported.contains(bname) {
+            let dist_results: Option<Vec<Value>> = run_cmd(
+                "inspect.distance_to_body",
+                json!({ "body": bname, "points": pts_json }),
+            )
+            .ok()
+            .and_then(|v| v.get("results").and_then(|r| r.as_array()).cloned())
+            .filter(|arr| {
+                !arr.is_empty()
+                    && arr
+                        .iter()
+                        .any(|it| it.get("distance_mm").and_then(|d| d.as_f64()).is_some())
+            });
+
+            if let Some(dresults) = dist_results {
+                any_dist_api = true;
+                for (i, item) in dresults.iter().take(pts.len()).enumerate() {
+                    let d = item
+                        .get("distance_mm")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(f64::INFINITY);
+                    if d.is_finite() && d < best[i].min_dist {
+                        best[i].min_dist = d;
+                        best[i].closest = item.get("closest").and_then(parse_vec3).unwrap_or(pts[i]);
+                        best[i].exact_distance = true;
+                    }
+                }
+                continue;
+            } else {
+                dist_unsupported.insert(bname.clone());
+            }
+        }
+
+        // 폴백: inspect.classify_points (구버전 호스트 또는 distance_to_body 미지원 바디)
+        match run_cmd(
+            "inspect.classify_points",
+            json!({ "body": bname, "points": pts_json }),
+        ) {
+            Ok(v) => {
+                if let Some(arr) = v.get("results").and_then(|r| r.as_array()) {
+                    for (i, item) in arr.iter().take(pts.len()).enumerate() {
+                        let cls = item.get("class").and_then(|c| c.as_str()).unwrap_or("outside");
+                        let pseudo_d = match cls {
+                            "inside" => -safe_margin,
+                            "on" => 0.0,
+                            _ => safe_margin + 10.0,
+                        };
+                        if pseudo_d < best[i].min_dist {
+                            best[i].min_dist = pseudo_d;
+                            best[i].closest = pts[i];
+                            best[i].exact_distance = false;
+                            if let Some(n) = item.get("normal").and_then(parse_vec3).and_then(vec_norm) {
+                                best[i].closest = vec_sub(pts[i], vec_scale(n, 0.05));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                mesh_skip.insert(bname.clone());
+            }
+        }
+    }
+
+    (best, any_dist_api)
+}
+
+/// 바닥면 밀착(`d ≈ 0`), 모서리/보스 스침(`0 < d < safe_margin`), 내부 관통(`d < 0`) 지점에서
+/// 선택한 모든 장애물 바디로부터 `safe_margin` 이상 안전 이격되면서 이동 거리가 최소인 최적 우회점을 찾습니다.
+#[allow(clippy::too_many_arguments)]
+fn find_best_obstacle_escape_point(
+    p_hit: [f64; 3],
+    closest: [f64; 3],
+    deep_d: f64,
+    exact_dist: bool,
+    t_hat: [f64; 3],
+    obstacle_bodies: &[String],
+    dist_unsupported: &mut HashSet<String>,
+    mesh_skip: &mut HashSet<String>,
+    safe_margin: f64,
+    lift_target: f64,
+) -> [f64; 3] {
+    let tn = vec_norm(t_hat).unwrap_or([1.0, 0.0, 0.0]);
+    let mut dirs: Vec<[f64; 3]> = Vec::new();
+    let push_dir = |dirs: &mut Vec<[f64; 3]>, d: [f64; 3], allow_along_tangent: bool| {
+        if let Some(dn) = vec_norm(d) {
+            // 경로 진행축(±t_hat)과 거의 평행한 방향은 장애물을 둘러가지 못하고 직선 위 앞뒤로만 후퇴하므로 차단
+            if !allow_along_tangent && vec_dot(dn, tn).abs() > 0.72 {
+                return;
+            }
+            if !dirs.iter().any(|&ex| vec_dot(ex, dn) > 0.94) {
+                dirs.push(dn);
+            }
+        }
+    };
+
+    // 1) 표면 최근접점 기반 실제 외곽 법선 추출
+    let mut primary_out: Option<[f64; 3]> = None;
+    if exact_dist && deep_d > 1e-4 {
+        if let Some(n) = vec_norm(vec_sub(p_hit, closest)) {
+            primary_out = Some(n);
+            push_dir(&mut dirs, n, true);
+        }
+    } else if exact_dist && deep_d < -1e-4 {
+        if let Some(n) = vec_norm(vec_sub(closest, p_hit)) {
+            primary_out = Some(n);
+            push_dir(&mut dirs, n, false);
+        }
+    } else if exact_dist {
+        // 점이 바닥면/벽면 정중앙(d ≈ 0, p_hit ≈ closest)에 정확히 붙어 있을 때:
+        // 6축 미소 프로브(±1.5mm)로 실제 외곽 방향(가장 큰 양의 거리)을 정확히 감지합니다.
+        let axis_dirs = [
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+        ];
+        let tiny_pts: Vec<[f64; 3]> = axis_dirs
+            .iter()
+            .map(|&ad| vec_add(p_hit, vec_scale(ad, 1.5)))
+            .collect();
+        let (tiny_hits, _) = query_min_distance_across_bodies(
+            obstacle_bodies,
+            &tiny_pts,
+            dist_unsupported,
+            mesh_skip,
+            safe_margin,
+        );
+        let mut best_ad: Option<([f64; 3], f64)> = None;
+        for (ad, th) in axis_dirs.iter().zip(tiny_hits.iter()) {
+            if th.min_dist.is_finite() && th.min_dist > 0.05 {
+                if best_ad.map(|(_, bd)| th.min_dist > bd).unwrap_or(true) {
+                    best_ad = Some((*ad, th.min_dist));
+                }
+            }
+        }
+        if let Some((ad, _)) = best_ad {
+            primary_out = Some(ad);
+            push_dir(&mut dirs, ad, true);
+        }
+    } else if dist3(p_hit, closest) > 1e-4 {
+        if let Some(n) = vec_norm(vec_sub(p_hit, closest)) {
+            primary_out = Some(n);
+            push_dir(&mut dirs, n, false);
+        }
+    }
+
+    // 2) 경로 접선 직교 방향(상/좌/우/하) + 바닥·보스 오목 코너 45° 대각선 탈출 방향
+    let up_ref = if tn[2].abs() < 0.85 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    if let Some(side) = vec_norm(vec_cross(tn, up_ref)) {
+        let up = vec_norm(vec_cross(side, tn)).unwrap_or(up_ref);
+        push_dir(&mut dirs, up, false);
+        push_dir(&mut dirs, side, false);
+        push_dir(&mut dirs, vec_scale(side, -1.0), false);
+        push_dir(&mut dirs, vec_scale(up, -1.0), false);
+        if let Some(out_n) = primary_out {
+            push_dir(&mut dirs, vec_add(out_n, up), false);
+            push_dir(&mut dirs, vec_add(out_n, [0.0, 0.0, 1.0]), false);
+            push_dir(&mut dirs, vec_add(out_n, side), false);
+            push_dir(&mut dirs, vec_sub(out_n, side), false);
+        } else {
+            push_dir(&mut dirs, vec_add(up, side), false);
+            push_dir(&mut dirs, vec_sub(up, side), false);
+        }
+    }
+    push_dir(&mut dirs, [0.0, 0.0, 1.0], false);
+    if dirs.is_empty() {
+        push_dir(&mut dirs, [0.0, 0.0, 1.0], true);
+        push_dir(&mut dirs, [0.0, 1.0, 0.0], true);
+    }
+
+    let anchor = if exact_dist && deep_d.abs() < 50.0 { closest } else { p_hit };
+    let tiers = [
+        lift_target,
+        safe_margin * 2.0 + 1.5,
+        safe_margin * 3.5 + 3.0,
+        safe_margin * 6.0 + 5.0,
+    ];
+    let mut cand_pts: Vec<([f64; 3], [f64; 3])> = Vec::with_capacity(dirs.len() * tiers.len());
+    for &dist_off in &tiers {
+        for &d in &dirs {
+            cand_pts.push((vec_add(anchor, vec_scale(d, dist_off)), d));
+        }
+    }
+    let cand_only: Vec<[f64; 3]> = cand_pts.iter().map(|(q, _)| *q).collect();
+
+    let (chits, _) = query_min_distance_across_bodies(
+        obstacle_bodies,
+        &cand_only,
+        dist_unsupported,
+        mesh_skip,
+        safe_margin,
+    );
+
+    let mut best_clear: Option<([f64; 3], f64)> = None;
+    let mut best_fallback: Option<([f64; 3], f64)> = None;
+    for (ci, hit) in chits.iter().enumerate() {
+        let (mut q, d_dir) = cand_pts[ci];
+        let d = hit.min_dist;
+        if !d.is_finite() {
+            continue;
+        }
+        if d >= safe_margin - 1e-3 {
+            // classify_points 폴백은 경계 밖 여부만 판정하므로 탈출 직후 외경+여유만큼 추가 이격
+            if !hit.exact_distance {
+                q = vec_add(q, vec_scale(d_dir, safe_margin));
+            }
+            let move_cost = dist3(q, p_hit) - if q[2] > p_hit[2] { 0.15 } else { 0.0 };
+            if best_clear.map(|(_, bc)| move_cost < bc).unwrap_or(true) {
+                best_clear = Some((q, move_cost));
+            }
+        } else if best_fallback.map(|(_, bd)| d > bd).unwrap_or(true) {
+            best_fallback = Some((q, d));
+        }
+    }
+
+    if let Some((q, _)) = best_clear {
+        q
+    } else if let Some((q, _)) = best_fallback {
+        q
+    } else {
+        cand_pts[0].0
+    }
+}
+
+/// v1.2.4 선택형/자동 3D 장애물 회피 (`inspect.distance_to_body` 우선 + `inspect.classify_points` 폴백):
+/// - `explicit_bodies`가 비어 있지 않으면 **선택한 바디만** 정밀 검사해 회피합니다.
+/// - `explicit_bodies`가 비어 있으면 장면의 비-하네스 바디를 자동 스캔합니다(`exclude_bodies` 제외).
+/// - Phase A: 바닥면/벽면에 붙어 찍힌 내부 경유점을 직접 외곽으로 띄웁니다(단자 직선 리드 구간은 보호).
+/// - Phase B: 실제 평가 곡선(40점)을 최대 5패스 검사해 경로살 스침·보스 관통·B-스플라인 수축까지 완전 우회합니다.
+#[allow(clippy::too_many_arguments)]
 fn avoid_scene_obstacles(
     spline_pts: &mut Vec<[f64; 3]>,
     use_control: bool,
     bundle_od: f64,
-) -> (usize, usize) {
+    explicit_bodies: &[String],
+    exclude_bodies: &HashSet<&str>,
+    clearance_mm: f64,
+    protect_start: usize,
+    protect_end: usize,
+    start_exempt_mm: f64,
+    end_exempt_mm: f64,
+) -> (usize, usize, Vec<String>) {
     if spline_pts.len() < 2 {
-        return (0, 0);
+        return (0, 0, Vec::new());
     }
-    let Ok(doc) = run_cmd("document.inspect", json!({ "bodies": "names" })) else {
-        return (0, 0);
-    };
+    let selective_mode = !explicit_bodies.is_empty();
     let mut obstacle_bodies: Vec<String> = Vec::new();
-    if let Some(arr) = doc.get("bodies").and_then(|v| v.as_array()) {
-        for item in arr {
-            let bname = item
-                .as_str()
-                .or_else(|| item.get("name").and_then(|v| v.as_str()));
-            if let Some(bn) = bname.filter(|s| !s.is_empty() && !is_harness_or_helper_body_name(s)) {
-                if !obstacle_bodies.iter().any(|x| x == bn) {
-                    obstacle_bodies.push(bn.to_string());
-                    if obstacle_bodies.len() >= 12 {
-                        break;
+
+    if selective_mode {
+        for bn in explicit_bodies {
+            if !bn.is_empty() && !exclude_bodies.contains(bn.as_str()) && !obstacle_bodies.contains(bn) {
+                obstacle_bodies.push(bn.clone());
+            }
+        }
+    } else {
+        let Ok(doc) = run_cmd("document.inspect", json!({ "bodies": "names" })) else {
+            return (0, 0, Vec::new());
+        };
+        if let Some(arr) = doc.get("bodies").and_then(|v| v.as_array()) {
+            for item in arr {
+                let bname = item
+                    .as_str()
+                    .or_else(|| item.get("name").and_then(|v| v.as_str()));
+                if let Some(bn) = bname.filter(|s| {
+                    !s.is_empty()
+                        && !exclude_bodies.contains(*s)
+                        && !is_harness_or_helper_body_name(s)
+                }) {
+                    if !obstacle_bodies.iter().any(|x| x == bn) {
+                        obstacle_bodies.push(bn.to_string());
+                        if obstacle_bodies.len() >= 12 {
+                            break;
+                        }
                     }
                 }
             }
         }
     }
     if obstacle_bodies.is_empty() {
-        return (0, 0);
+        return (0, 0, Vec::new());
     }
 
-    let safe_margin = (bundle_od * 0.5 + 2.5).clamp(3.0, 30.0);
-    let clearance = (bundle_od * 0.5 + 3.5).clamp(4.0, 35.0);
+    let eff_clear = clearance_mm.clamp(0.5, 30.0);
+    let safe_margin = (bundle_od * 0.5 + eff_clear).clamp(1.2, 45.0);
+    let lift_base = safe_margin + 0.8;
+    let p_start_anchor = spline_pts[0];
+    let p_end_anchor = *spline_pts.last().unwrap();
     let mut total_hits = 0usize;
     let mut used_distance_api = false;
+    let mut dist_unsupported: HashSet<String> = HashSet::new();
     let mut mesh_skip: HashSet<String> = HashSet::new();
 
-    for _pass in 0..3 {
-        let kind = if use_control && spline_pts.len() >= 3 {
+    let prot_s = protect_start.max(1);
+    let prot_e = protect_end.max(1);
+
+    // Phase A: 바닥면/벽면에 직접 맞닿은 내부 경유점(단자 고정부 제외)을 우선 외곽으로 이격
+    if spline_pts.len() > prot_s + prot_e {
+        let interior_indices: Vec<usize> = (prot_s..(spline_pts.len() - prot_e))
+            .filter(|&idx| {
+                let q = spline_pts[idx];
+                dist3(q, p_start_anchor) >= start_exempt_mm
+                    && dist3(q, p_end_anchor) >= end_exempt_mm
+            })
+            .collect();
+        if !interior_indices.is_empty() {
+            let iq_pts: Vec<[f64; 3]> = interior_indices.iter().map(|&i| spline_pts[i]).collect();
+            let (ihits, d_api) = query_min_distance_across_bodies(
+                &obstacle_bodies,
+                &iq_pts,
+                &mut dist_unsupported,
+                &mut mesh_skip,
+                safe_margin,
+            );
+            used_distance_api |= d_api;
+            for (&sp_idx, hit) in interior_indices.iter().zip(ihits.iter()) {
+                if hit.min_dist.is_finite() && hit.min_dist < safe_margin - 0.05 {
+                    let prev_p = spline_pts[sp_idx.saturating_sub(1)];
+                    let next_p = spline_pts[(sp_idx + 1).min(spline_pts.len() - 1)];
+                    let t_hat = vec_norm(vec_sub(next_p, prev_p)).unwrap_or([1.0, 0.0, 0.0]);
+                    let lifted = find_best_obstacle_escape_point(
+                        spline_pts[sp_idx],
+                        hit.closest,
+                        hit.min_dist,
+                        hit.exact_distance,
+                        t_hat,
+                        &obstacle_bodies,
+                        &mut dist_unsupported,
+                        &mut mesh_skip,
+                        safe_margin,
+                        lift_base,
+                    );
+                    spline_pts[sp_idx] = lifted;
+                    total_hits += 1;
+                }
+            }
+        }
+    }
+
+    // Phase B: 실제 평가 곡선(40등분) 다중 패스 검사 — 바닥 스침·보스 모서리·B-스플라인 수축 완전 회피
+    for pass in 0..5usize {
+        let kind = if (use_control || total_hits > 0) && spline_pts.len() >= 3 {
             "control_spline_3d"
         } else {
             "auto_spline_3d"
@@ -5761,12 +6192,18 @@ fn avoid_scene_obstacles(
         if samples.len() < 2 || total_len < 6.0 {
             break;
         }
-        // 시작/끝 단자 진입부(각 10%)를 제외한 중앙 80% 구간을 24등분 샘플링
-        let n_probe = 24usize;
+
+        let s_lo = start_exempt_mm.max(total_len * 0.04).min(total_len * 0.25);
+        let s_hi = (total_len - end_exempt_mm.max(total_len * 0.04)).max(total_len * 0.75);
+        if s_hi <= s_lo + 1.0 {
+            break;
+        }
+
+        let n_probe = 40usize;
         let mut probe_pts: Vec<[f64; 3]> = Vec::with_capacity(n_probe);
+        let mut probe_fracs: Vec<f64> = Vec::with_capacity(n_probe);
         for k in 0..n_probe {
-            let frac = 0.10 + 0.80 * (k as f64) / ((n_probe - 1) as f64);
-            let s_tgt = total_len * frac;
+            let s_tgt = s_lo + (s_hi - s_lo) * (k as f64) / ((n_probe - 1) as f64);
             let mut idx = 0usize;
             while idx + 1 < cum_s.len() && cum_s[idx + 1] < s_tgt {
                 idx += 1;
@@ -5779,302 +6216,158 @@ fn avoid_scene_obstacles(
                 samples[idx][1] + (samples[ni][1] - samples[idx][1]) * lt,
                 samples[idx][2] + (samples[ni][2] - samples[idx][2]) * lt,
             ]);
+            probe_fracs.push((s_tgt / total_len).clamp(0.02, 0.98));
         }
 
-        let probe_json: Vec<Value> = probe_pts
-            .iter()
-            .map(|q| json!([q[0], q[1], q[2]]))
-            .collect();
-        let mut detours: Vec<(f64, [f64; 3])> = Vec::new();
+        let (phits, d_api) = query_min_distance_across_bodies(
+            &obstacle_bodies,
+            &probe_pts,
+            &mut dist_unsupported,
+            &mut mesh_skip,
+            safe_margin,
+        );
+        used_distance_api |= d_api;
 
-        for bname in &obstacle_bodies {
-            if mesh_skip.contains(bname) {
+        let mut detours: Vec<(f64, [f64; 3], [f64; 3])> = Vec::new();
+        let n_check = phits.len().min(probe_pts.len());
+        let mut i = 0usize;
+        while i < n_check {
+            if !phits[i].min_dist.is_finite() || phits[i].min_dist >= safe_margin - 0.05 {
+                i += 1;
                 continue;
             }
-
-            // 1) SolidCraft 0.76.0+ 정밀 부호 거리 검사 (`inspect.distance_to_body`) 우선 시도
-            let dist_results: Option<Vec<Value>> = run_cmd(
-                "inspect.distance_to_body",
-                json!({ "body": bname, "points": probe_json }),
-            )
-            .ok()
-            .and_then(|v| v.get("results").and_then(|r| r.as_array()).cloned())
-            .filter(|arr| {
-                !arr.is_empty()
-                    && arr.iter().any(|it| it.get("distance_mm").and_then(|d| d.as_f64()).is_some())
-            });
-
-            if let Some(dresults) = dist_results {
-                used_distance_api = true;
-                let n_check = dresults.len().min(probe_pts.len());
-                let mut i = 0usize;
-                while i < n_check {
-                    let d0 = dresults[i]
-                        .get("distance_mm")
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(f64::INFINITY);
-                    if !d0.is_finite() || d0 >= safe_margin {
-                        i += 1;
-                        continue;
-                    }
-                    let run_start = i;
-                    let mut deep_idx = i;
-                    let mut deep_d = d0;
-                    while i < n_check {
-                        let di = dresults[i]
-                            .get("distance_mm")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(f64::INFINITY);
-                        if !di.is_finite() || di >= safe_margin {
-                            break;
-                        }
-                        if di < deep_d {
-                            deep_d = di;
-                            deep_idx = i;
-                        }
-                        i += 1;
-                    }
-                    let run_end = i - 1;
-                    let p_hit = probe_pts[deep_idx];
-                    let closest = dresults[deep_idx]
-                        .get("closest")
-                        .and_then(parse_vec3)
-                        .unwrap_or(p_hit);
-                    let prev_p = probe_pts[run_start.saturating_sub(1)];
-                    let next_p = probe_pts[(run_end + 1).min(probe_pts.len() - 1)];
-                    let t_hat = vec_norm(vec_sub(next_p, prev_p)).unwrap_or([1.0, 0.0, 0.0]);
-
-                    let mut dirs: Vec<[f64; 3]> = Vec::new();
-                    if deep_d > 1e-4 {
-                        if let Some(out_n) = vec_norm(vec_sub(p_hit, closest)) {
-                            dirs.push(out_n);
-                        }
-                    } else if deep_d < -1e-4 {
-                        if let Some(out_n) = vec_norm(vec_sub(closest, p_hit)) {
-                            dirs.push(out_n);
-                        }
-                    }
-                    let up_ref = if t_hat[2].abs() < 0.85 {
-                        [0.0, 0.0, 1.0]
-                    } else {
-                        [0.0, 1.0, 0.0]
-                    };
-                    if let Some(side) = vec_norm(vec_cross(t_hat, up_ref)) {
-                        let up = vec_norm(vec_cross(side, t_hat)).unwrap_or(up_ref);
-                        dirs.push(up);
-                        dirs.push(side);
-                        dirs.push(vec_scale(side, -1.0));
-                        dirs.push(vec_scale(up, -1.0));
-                    }
-                    if !dirs.iter().any(|d| d[2] > 0.9) {
-                        dirs.push([0.0, 0.0, 1.0]);
-                    }
-
-                    let target_offset = clearance + 1.5;
-                    let mut cand_pts: Vec<[f64; 3]> = Vec::with_capacity(dirs.len() * 3);
-                    for &d in &dirs {
-                        cand_pts.push(vec_add(closest, vec_scale(d, target_offset)));
-                    }
-                    for &mult in &[2.0_f64, 4.0_f64] {
-                        for &d in &dirs {
-                            cand_pts.push(vec_add(closest, vec_scale(d, clearance * mult)));
-                        }
-                    }
-                    let cand_json: Vec<Value> = cand_pts
-                        .iter()
-                        .map(|q| json!([q[0], q[1], q[2]]))
-                        .collect();
-
-                    let mut chosen_pt = cand_pts[0];
-                    if let Ok(cres) = run_cmd(
-                        "inspect.distance_to_body",
-                        json!({ "body": bname, "points": cand_json }),
-                    ) {
-                        if let Some(carr) = cres.get("results").and_then(|v| v.as_array()) {
-                            let mut best_d = f64::NEG_INFINITY;
-                            for (ci, item) in carr.iter().enumerate() {
-                                let cd = item
-                                    .get("distance_mm")
-                                    .and_then(|v| v.as_f64())
-                                    .unwrap_or(f64::NEG_INFINITY);
-                                if let Some(&q) = cand_pts.get(ci) {
-                                    if cd >= safe_margin {
-                                        chosen_pt = q;
-                                        best_d = cd;
-                                        break;
-                                    }
-                                    if cd > best_d {
-                                        best_d = cd;
-                                        chosen_pt = q;
-                                    }
-                                }
-                            }
-                            let _ = best_d;
-                        }
-                    }
-                    let run_frac = 0.10 + 0.80 * (deep_idx as f64) / ((n_probe - 1) as f64);
-                    detours.push((run_frac, chosen_pt));
-                    total_hits += 1;
+            let run_start = i;
+            let mut deep_idx = i;
+            let mut deep_d = phits[i].min_dist;
+            while i < n_check {
+                let di = phits[i].min_dist;
+                if !di.is_finite() || di >= safe_margin - 0.05 {
+                    break;
                 }
+                if di < deep_d {
+                    deep_d = di;
+                    deep_idx = i;
+                }
+                i += 1;
+            }
+            let run_end = i - 1;
+            let p_hit = probe_pts[deep_idx];
+            if dist3(p_hit, p_start_anchor) < start_exempt_mm
+                || dist3(p_hit, p_end_anchor) < end_exempt_mm
+            {
                 continue;
             }
-
-            // 2) 폴백: `inspect.classify_points` (구버전 호스트 또는 distance_to_body 미응답 시)
-            let res = match run_cmd(
-                "inspect.classify_points",
-                json!({ "body": bname, "points": probe_json }),
-            ) {
-                Ok(v) => v,
-                Err(_) => {
-                    mesh_skip.insert(bname.clone());
-                    continue;
-                }
-            };
-            let Some(results) = res.get("results").and_then(|v| v.as_array()) else {
-                continue;
-            };
-
-            let mut i = 0usize;
-            while i < results.len().min(probe_pts.len()) {
-                let cls = results[i].get("class").and_then(|v| v.as_str()).unwrap_or("outside");
-                if cls == "outside" {
-                    i += 1;
-                    continue;
-                }
-                let run_start = i;
-                let mut hint_normal: Option<[f64; 3]> = None;
-                while i < results.len().min(probe_pts.len()) {
-                    let c = results[i].get("class").and_then(|v| v.as_str()).unwrap_or("outside");
-                    if c == "outside" {
-                        break;
-                    }
-                    if c == "on" && hint_normal.is_none() {
-                        hint_normal = results[i].get("normal").and_then(parse_vec3);
-                    }
-                    i += 1;
-                }
-                let run_end = i - 1;
-                let mid_idx = (run_start + run_end) / 2;
-                let p_mid = probe_pts[mid_idx];
-                let prev_p = probe_pts[run_start.saturating_sub(1)];
-                let next_p = probe_pts[(run_end + 1).min(probe_pts.len() - 1)];
-                let t_hat = vec_norm(vec_sub(next_p, prev_p)).unwrap_or([1.0, 0.0, 0.0]);
-
-                // 6개 직교 탈출 후보 방향 (+Z / 면법선 우선) × 4단계 거리 배치 검사
-                let mut dirs: Vec<[f64; 3]> = Vec::new();
-                if let Some(hn) = hint_normal.and_then(vec_norm) {
-                    dirs.push(hn);
-                }
-                let up_ref = if t_hat[2].abs() < 0.85 {
-                    [0.0, 0.0, 1.0]
-                } else {
-                    [0.0, 1.0, 0.0]
-                };
-                if let Some(side) = vec_norm(vec_cross(t_hat, up_ref)) {
-                    let up = vec_norm(vec_cross(side, t_hat)).unwrap_or(up_ref);
-                    dirs.push(up);
-                    dirs.push(side);
-                    dirs.push(vec_scale(side, -1.0));
-                    dirs.push(vec_scale(up, -1.0));
-                }
-                if !dirs.iter().any(|d| d[2] > 0.9) {
-                    dirs.push([0.0, 0.0, 1.0]);
-                }
-
-                let radii = [clearance, clearance * 2.0, clearance * 3.5, clearance * 6.0];
-                let mut cand_pts: Vec<[f64; 3]> = Vec::with_capacity(dirs.len() * radii.len());
-                for &r in &radii {
-                    for &d in &dirs {
-                        cand_pts.push(vec_add(p_mid, vec_scale(d, r)));
-                    }
-                }
-                let cand_json: Vec<Value> = cand_pts
-                    .iter()
-                    .map(|q| json!([q[0], q[1], q[2]]))
-                    .collect();
-
-                let mut chosen_pt = vec_add(p_mid, vec_scale(dirs[0], clearance * 2.0));
-                if let Ok(cres) = run_cmd(
-                    "inspect.classify_points",
-                    json!({ "body": bname, "points": cand_json }),
-                ) {
-                    if let Some(carr) = cres.get("results").and_then(|v| v.as_array()) {
-                        for (ci, item) in carr.iter().enumerate() {
-                            if item.get("class").and_then(|v| v.as_str()) == Some("outside") {
-                                if let Some(&q) = cand_pts.get(ci) {
-                                    // 탈출 경계에서 외경 여유(clearance)만큼 한 걸음 더 밖으로 확보
-                                    let dir_idx = ci % dirs.len();
-                                    chosen_pt = vec_add(q, vec_scale(dirs[dir_idx], bundle_od * 0.5 + 1.5));
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                let run_frac = 0.10 + 0.80 * (mid_idx as f64) / ((n_probe - 1) as f64);
-                detours.push((run_frac, chosen_pt));
-                total_hits += 1;
-            }
+            let prev_p = probe_pts[run_start.saturating_sub(1)];
+            let next_p = probe_pts[(run_end + 1).min(probe_pts.len() - 1)];
+            let t_hat = vec_norm(vec_sub(next_p, prev_p)).unwrap_or([1.0, 0.0, 0.0]);
+            let lift_now = lift_base + (pass as f64) * 1.1;
+            let chosen = find_best_obstacle_escape_point(
+                p_hit,
+                phits[deep_idx].closest,
+                deep_d,
+                phits[deep_idx].exact_distance,
+                t_hat,
+                &obstacle_bodies,
+                &mut dist_unsupported,
+                &mut mesh_skip,
+                safe_margin,
+                lift_now,
+            );
+            detours.push((probe_fracs[deep_idx], p_hit, chosen));
+            total_hits += 1;
         }
 
         if detours.is_empty() {
             break;
         }
-        // 진행 순서대로 정렬해 기존 경유점에 우회점 삽입 (기존 내부점이 가까우면 이동)
+
         detours.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        for (_frac, q) in detours {
-            // 가장 가까운 세그먼트에 삽입
-            let mut best_seg = 0usize;
-            let mut best_d2 = f64::INFINITY;
-            for si in 0..spline_pts.len().saturating_sub(1) {
-                let a = spline_pts[si];
-                let b = spline_pts[si + 1];
-                let ab = vec_sub(b, a);
-                let l2 = vec_dot(ab, ab).max(1e-9);
-                let t = (vec_dot(vec_sub(q, a), ab) / l2).clamp(0.0, 1.0);
-                let proj = vec_add(a, vec_scale(ab, t));
-                let diff = vec_sub(q, proj);
-                let d2 = vec_dot(diff, diff);
-                if d2 < best_d2 {
-                    best_d2 = d2;
-                    best_seg = si;
+        for (_frac, p_hit, q) in detours {
+            let n_cur = spline_pts.len();
+            let lo_edit = prot_s.min(n_cur.saturating_sub(1));
+            let hi_edit = n_cur.saturating_sub(prot_e);
+
+            let mut near_idx: Option<(usize, f64)> = None;
+            if lo_edit < hi_edit {
+                for idx in lo_edit..hi_edit {
+                    let d = dist3(spline_pts[idx], p_hit);
+                    if d < (safe_margin * 1.6).max(7.0) {
+                        if near_idx.map(|(_, bd)| d < bd).unwrap_or(true) {
+                            near_idx = Some((idx, d));
+                        }
+                    }
                 }
             }
-            if best_seg + 1 < spline_pts.len()
-                && spline_pts.len() > 2
-                && best_seg > 0
-                && dist3(spline_pts[best_seg], q) < clearance * 1.1
-            {
-                spline_pts[best_seg] = q;
+            if let Some((idx, _)) = near_idx {
+                spline_pts[idx] = q;
             } else {
+                let min_seg = prot_s.saturating_sub(1).min(n_cur.saturating_sub(2));
+                let max_seg = n_cur.saturating_sub(prot_e + 1).max(min_seg);
+                let mut best_seg = min_seg;
+                let mut best_d2 = f64::INFINITY;
+                for si in min_seg..=max_seg {
+                    let a = spline_pts[si];
+                    let b = spline_pts[si + 1];
+                    let ab = vec_sub(b, a);
+                    let l2 = vec_dot(ab, ab).max(1e-9);
+                    let t = (vec_dot(vec_sub(p_hit, a), ab) / l2).clamp(0.0, 1.0);
+                    let proj = vec_add(a, vec_scale(ab, t));
+                    let diff = vec_sub(p_hit, proj);
+                    let d2 = vec_dot(diff, diff);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_seg = si;
+                    }
+                }
                 spline_pts.insert(best_seg + 1, q);
             }
         }
-        *spline_pts = dedup_preserve_endpoints(spline_pts, 1.5);
+
+        if spline_pts.len() > prot_s + prot_e + 1 {
+            let mut cleaned: Vec<[f64; 3]> = Vec::with_capacity(spline_pts.len());
+            cleaned.extend_from_slice(&spline_pts[..prot_s]);
+            let mid_end = spline_pts.len() - prot_e;
+            for &pt in &spline_pts[prot_s..mid_end] {
+                if dist3(*cleaned.last().unwrap(), pt) >= 1.5 {
+                    cleaned.push(pt);
+                }
+            }
+            cleaned.extend_from_slice(&spline_pts[mid_end..]);
+            *spline_pts = cleaned;
+        }
     }
 
-    let checked_count = obstacle_bodies.len().saturating_sub(mesh_skip.len());
+    let checked_bodies: Vec<String> = obstacle_bodies
+        .into_iter()
+        .filter(|b| !mesh_skip.contains(b))
+        .collect();
+    let checked_count = checked_bodies.len();
     let engine_tag = if used_distance_api {
         "inspect.distance_to_body"
     } else {
         "inspect.classify_points"
     };
+    let mode_tag = if selective_mode { "선택 장애물" } else { "장면 전체" };
     if total_hits > 0 {
         log_msg(
             Level::Info,
             &format!(
-                "[Harness-Auto] 3D 장애물 자동 회피({engine_tag}): {checked_count}개 바디 검사 → 충돌·근접 {total_hits}곳 우회 완료 (여유 {clearance:.1}mm)"
+                "[Harness-Auto] 3D {mode_tag} 회피({engine_tag}): {}개 바디({}) 검사 → 충돌·바닥밀착·스침 {total_hits}곳 우회 완료 (표면 여유 {eff_clear:.1}mm, 중심 {safe_margin:.1}mm)",
+                checked_count,
+                checked_bodies.join(", ")
             ),
         );
-    } else {
+    } else if checked_count > 0 {
         log_msg(
             Level::Info,
             &format!(
-                "[Harness-Auto] 3D 장애물 자동 회피({engine_tag}): {checked_count}개 바디 검사 → 경로 간섭 없음"
+                "[Harness-Auto] 3D {mode_tag} 검사({engine_tag}): {}개 바디({}) 모두 안전 이격 충족 (표면 여유 {eff_clear:.1}mm)",
+                checked_count,
+                checked_bodies.join(", ")
             ),
         );
     }
-    (checked_count, total_hits)
+    (checked_count, total_hits, checked_bodies)
 }
 
 fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
@@ -6869,13 +7162,44 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         }
     }
 
-    // v1.1.0: `inspect.classify_points` 기반 3D 장애물 자동 회피 (`avoid_obstacles`)
+    // v1.2.4: 선택 장애물(`obstacle_targets`) 우선 + 전체 자동 회피(`avoid_obstacles`)
+    // 장애물 바디/면을 직접 선택한 경우 체크박스 없이도 자동 활성화되어 해당 물체만 정밀 회피합니다.
+    let empty_exclude: HashSet<&str> = HashSet::new();
+    let selected_obstacles = extract_obstacle_body_names(&p.obstacle_targets, &empty_exclude);
+    let obstacle_avoid_active = !selected_obstacles.is_empty() || p.avoid_obstacles;
     let mut obstacles_avoided_hits = 0usize;
     let mut obstacles_checked_bodies = 0usize;
-    if p.avoid_obstacles && p.create_pipe && spline_pts.len() >= 2 {
-        let (checked, hits) = avoid_scene_obstacles(&mut spline_pts, use_control, bundle_od);
+    let mut active_obstacle_bodies: Vec<String> = selected_obstacles.clone();
+    if obstacle_avoid_active && p.create_pipe && spline_pts.len() >= 2 {
+        let prot_s = if start_mount.min_stub_len > 0.5 && !start_lead_pts.is_empty() { 2 } else { 1 };
+        let prot_e = if end_mount.min_stub_len > 0.5 && !end_lead_pts.is_empty() { 2 } else { 1 };
+        let exempt_s = if start_mount.min_stub_len > 0.5 {
+            start_mount.min_stub_len.clamp(4.0, 28.0)
+        } else {
+            3.5
+        };
+        let exempt_e = if end_mount.min_stub_len > 0.5 {
+            end_mount.min_stub_len.clamp(4.0, 28.0)
+        } else {
+            3.5
+        };
+        let (checked, hits, bodies_used) = avoid_scene_obstacles(
+            &mut spline_pts,
+            use_control,
+            bundle_od,
+            &selected_obstacles,
+            &empty_exclude,
+            p.obstacle_clearance_mm,
+            prot_s,
+            prot_e,
+            exempt_s,
+            exempt_e,
+        );
         obstacles_checked_bodies = checked;
         obstacles_avoided_hits = hits;
+        if !selected_obstacles.is_empty() {
+            active_obstacle_bodies = bodies_used;
+        }
         if hits > 0 && spline_pts.len() >= 3 {
             use_control = true;
             if p.auto_bend_radius && req_r_mm > 0.5 {
@@ -6894,6 +7218,20 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
                 let (rpts, rcnt, _) = round_interior_corners_for_bend_radius(&spline_pts, req_r_mm, &prot);
                 if rcnt > 0 {
                     spline_pts = dedup_preserve_endpoints(&rpts, 0.5);
+                    // 라운딩 후 곡선이 다시 바닥/벽에 스치지 않도록 1회 재검증
+                    let (_, rehits, _) = avoid_scene_obstacles(
+                        &mut spline_pts,
+                        true,
+                        bundle_od,
+                        &selected_obstacles,
+                        &empty_exclude,
+                        p.obstacle_clearance_mm,
+                        prot_s,
+                        prot_e,
+                        exempt_s,
+                        exempt_e,
+                    );
+                    obstacles_avoided_hits += rehits;
                 }
             }
         }
@@ -7327,7 +7665,9 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         "hollowed": hollowed,
         "clamps": clamps_created,
         "jacket_color": p.jacket_color,
-        "avoid_obstacles": p.avoid_obstacles,
+        "avoid_obstacles": obstacle_avoid_active,
+        "obstacle_bodies": active_obstacle_bodies,
+        "obstacle_clearance_mm": p.obstacle_clearance_mm,
         "obstacles_checked": obstacles_checked_bodies,
         "obstacles_avoided": obstacles_avoided_hits,
         "own_component": p.own_component,
@@ -7388,7 +7728,9 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             "strip_spread_mm": p.strip_spread_mm,
             "assign_colors": p.assign_colors,
             "jacket_color": p.jacket_color,
-            "avoid_obstacles": p.avoid_obstacles,
+            "avoid_obstacles": obstacle_avoid_active,
+            "obstacle_bodies": active_obstacle_bodies,
+            "obstacle_clearance_mm": p.obstacle_clearance_mm,
             "own_component": p.own_component,
             "component_id": created_component_id,
             "terminal_finish": p.terminal_finish,
@@ -10085,6 +10427,14 @@ pub(crate) fn update_harness_dialog_fields(
             if let Some(ms) = rec.get("add_marker_sleeves").and_then(|v| v.as_bool()) {
                 patch.insert("add_marker_sleeves".to_string(), json!({ "default": ms }));
             }
+            if let Some(ao) = rec.get("avoid_obstacles").and_then(|v| v.as_bool()) {
+                patch.insert("avoid_obstacles".to_string(), json!({ "default": ao }));
+            }
+            if let Some(oc) = rec.get("obstacle_clearance_mm").and_then(|v| v.as_f64()) {
+                if oc.is_finite() {
+                    patch.insert("obstacle_clearance_mm".to_string(), json!({ "default": oc.clamp(0.5, 30.0) }));
+                }
+            }
         }
     } else if let Some((hid, rec)) = resolved_pol {
         let summary = format_polarity_summary(&hid, &rec);
@@ -10698,7 +11048,82 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         _ => {}
     }
 
-    let is_control_spline = rerounded_for_bend || (p.mid_bulge_mode == "keep" && old_route_kind == "control_spline_3d");
+    let mut is_control_spline = rerounded_for_bend || (p.mid_bulge_mode == "keep" && old_route_kind == "control_spline_3d");
+
+    // v1.2.4: 수정 단계에서도 선택한 장애물(`obstacle_targets`) 또는 자동 회피(`avoid_obstacles`) 지원
+    let mut self_body_exclude: HashSet<&str> = HashSet::new();
+    if let Some(b) = old_rec.get("body").and_then(|v| v.as_str()) {
+        self_body_exclude.insert(b);
+    }
+    if let Some(jb) = old_rec.get("jacket_body").and_then(|v| v.as_str()) {
+        self_body_exclude.insert(jb);
+    }
+    if let Some(arr) = old_rec.get("all_bodies").and_then(|v| v.as_array()) {
+        for b in arr.iter().filter_map(|v| v.as_str()) {
+            self_body_exclude.insert(b);
+        }
+    }
+    let mut edit_selected_obstacles = extract_obstacle_body_names(&p.obstacle_targets, &self_body_exclude);
+    if edit_selected_obstacles.is_empty() && p.avoid_obstacles {
+        if let Some(arr) = old_rec.get("obstacle_bodies").and_then(|v| v.as_array()) {
+            for bn in arr.iter().filter_map(|v| v.as_str()) {
+                if !bn.is_empty() && !self_body_exclude.contains(bn) && !edit_selected_obstacles.iter().any(|x| x == bn) {
+                    edit_selected_obstacles.push(bn.to_string());
+                }
+            }
+        }
+    }
+    let edit_obstacle_active = !edit_selected_obstacles.is_empty() || p.avoid_obstacles;
+    let mut edit_obstacles_checked = 0usize;
+    let mut edit_obstacles_avoided = 0usize;
+    let mut edit_obstacle_bodies_used = edit_selected_obstacles.clone();
+    if edit_obstacle_active && !is_polyline_route && pts.len() >= 2 {
+        let prot_s = if saved_start_min_stub > 0.5 && pts.len() >= 3 { 2 } else { 1 };
+        let prot_e = if saved_end_min_stub > 0.5 && pts.len() >= 3 { 2 } else { 1 };
+        let exempt_s = if saved_start_min_stub > 0.5 { saved_start_min_stub.clamp(4.0, 28.0) } else { 3.5 };
+        let exempt_e = if saved_end_min_stub > 0.5 { saved_end_min_stub.clamp(4.0, 28.0) } else { 3.5 };
+        let (checked, hits, bodies_used) = avoid_scene_obstacles(
+            &mut pts,
+            is_control_spline,
+            bundle_od,
+            &edit_selected_obstacles,
+            &self_body_exclude,
+            p.obstacle_clearance_mm,
+            prot_s,
+            prot_e,
+            exempt_s,
+            exempt_e,
+        );
+        edit_obstacles_checked = checked;
+        edit_obstacles_avoided = hits;
+        if !edit_selected_obstacles.is_empty() {
+            edit_obstacle_bodies_used = bodies_used;
+        }
+        if hits > 0 && pts.len() >= 3 {
+            is_control_spline = true;
+            if saved_auto_bend && req_r_mm > 0.5 {
+                let empty_prot: HashSet<usize> = HashSet::new();
+                let (rpts, rcnt, _) = round_interior_corners_for_bend_radius(&pts, req_r_mm, &empty_prot);
+                if rcnt > 0 {
+                    pts = dedup_preserve_endpoints(&rpts, 0.5);
+                    let (_, rehits, _) = avoid_scene_obstacles(
+                        &mut pts,
+                        true,
+                        bundle_od,
+                        &edit_selected_obstacles,
+                        &self_body_exclude,
+                        p.obstacle_clearance_mm,
+                        prot_s,
+                        prot_e,
+                        exempt_s,
+                        exempt_e,
+                    );
+                    edit_obstacles_avoided += rehits;
+                }
+            }
+        }
+    }
+
     let edit_route_kind_for_sample = if is_polyline_route {
         "polyline_fillet"
     } else if is_control_spline {
@@ -11103,6 +11528,11 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "strip_spread_mm": p.strip_spread_mm,
         "assign_colors": p.assign_colors,
         "jacket_color": eff_jacket_color,
+        "avoid_obstacles": edit_obstacle_active,
+        "obstacle_bodies": edit_obstacle_bodies_used,
+        "obstacle_clearance_mm": p.obstacle_clearance_mm,
+        "obstacles_checked": edit_obstacles_checked,
+        "obstacles_avoided": edit_obstacles_avoided,
         "own_component": p.own_component || old_rec.get("own_component").and_then(|v| v.as_bool()).unwrap_or(false),
         "component_id": old_rec.get("component_id").cloned().unwrap_or(Value::Null),
         "terminal_finish": p.terminal_finish,
@@ -11215,6 +11645,11 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "length_status": length_status,
         "bend_status": bend_status,
         "overall_status": overall_status,
+        "avoid_obstacles": edit_obstacle_active,
+        "obstacle_bodies": edit_obstacle_bodies_used,
+        "obstacle_clearance_mm": p.obstacle_clearance_mm,
+        "obstacles_checked": edit_obstacles_checked,
+        "obstacles_avoided": edit_obstacles_avoided,
         "hollowed": hollowed
     })
     .to_string())

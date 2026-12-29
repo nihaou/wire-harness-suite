@@ -1,10 +1,10 @@
-# SolidCraft 와이어 하네스 통합 스위트 (v1.2.3 · SolidCraft 0.76.0+)
+# SolidCraft 와이어 하네스 통합 스위트 (v1.2.4 · SolidCraft 0.76.0+)
 
 상용 와이어 하네스 전문 CAD(SOLIDWORKS Electrical 3D · Siemens Capital/NX · Creo Cabling · Zuken E3 · EPLAN Harness proD) 수준의 핵심 워크플로우를 **단일 SolidCraft 플러그인(`wire-harness-suite`)**으로 통합했습니다. **Model 리본의 1-클릭 원스톱 도킹 패널 버튼 + 4개 한글 드롭다운 그룹(`ribbon_groups`)**에서 총 32개 엔트리를 실행할 수 있습니다. *(최소 지원 호스트: **SolidCraft 0.76.0+**)*
 
 ## 설치 방법
 - **GitHub URL 설치 (권장 · 자동 업데이트 지원):** SolidCraft `Preferences > Plugins > Install from URL…` → `nihaou/wire-harness-suite`
-- **ZIP 수동 설치:** [Releases](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 `wire-harness-suite-1.2.3.zip` 다운로드 후 `Preferences > Plugins > Install plugin…`
+- **ZIP 수동 설치:** [Releases](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 `wire-harness-suite-1.2.4.zip` 다운로드 후 `Preferences > Plugins > Install plugin…`
 
 ## 포함된 엔트리 (원스톱 도킹 패널 + 4개 리본 그룹)
 - **하네스 관리 패널 (`open-harness-panel`)**: 팝업 없이 리본 1-클릭 즉시 열기 (`x-solidcraft-dialog: false`, `ui-v2` + `forms@0.1` + `design@0.1`)
@@ -12,6 +12,15 @@
 2. **2. 편집·피복·DRC** (6): `edit-harness`, `add-sleeve-cover`, `check-harness-drc`, `route-split-cores`, `add-branch-core`, `delete-harness`
 3. **3. BOM·전개도** (5): `create-formboard`, `export-harness-bom`, `inspect-harness`, `import-wire-netlist`, `manage-wire-specs`
 4. **4. 커넥터·클립** (5): `create-vg95234`, `register-port`, `mate-connectors`, `unmate-connectors`, `list-ports`
+
+## v1.2.4 데이텀 평면 생성 완전 제거 & 선택형 장애물 회피 (`회피할 장애물 선택` · 바닥 밀착/모서리 스침 자동 이격)
+- **데이텀(구성 평면) 생성 0건 달성**:
+  - 클램프·케이블타이·그로밋·스팟 테이핑·분기 스플라이스·병합 결속 시 생성되던 `construct.plane.along_path` 데이텀 평면을 전면 제거하고, 중심선 Bishop 프레임 위 직접 스케치 방식으로 전환했습니다(`runtime.commands`에서도 `construct.plane.along_path` 권한 제거).
+  - 보조 스케치 숨김(`hide_sketches_in_browser`)에 개별 폴백을 보강하고, 병합(`merge_harnesses`)·다중 묶음 드레싱(`panel_multi_bunch`)에도 보조 스케치 자동 숨김을 적용했습니다.
+- **선택형 장애물 회피 (`obstacle_targets` + `obstacle_clearance_mm`) 신설**:
+  - `원클릭 3D 스플라인` 및 `하네스 수정(edit-harness)`의 **1번 기본 펼침 섹션**에 **`회피할 장애물 선택`**(바디/면 다중 선택)과 **`장애물 이격 여유 (mm)`**(기본 `2.5 mm`, `0.5~30 mm`)를 추가했습니다.
+  - 피하고 싶은 모델링(플랜지·바닥·보스·브래킷 등)을 클릭하면 체크박스 없이도 즉시 활성화되어 **선택한 물체만** 정밀 회피합니다(미선택 시 기존 `장면 전체 장애물 자동 회피` 사용 가능).
+  - **2단계 바닥 밀착·경로살 스침 회피 엔진**: 바닥면에 딱 붙은 내부 경유점을 6축 미소 프로브로 실제 외곽 법선 방향(`+Z` 등)을 판별해 직접 띄우고(Phase A), 실제 평가 곡선(40등분·최대 5패스)에서 45° 오목 코너 대각선 탈출과 B-스플라인 수축 보정까지 수행해 전선이 바닥에 붙거나 보스 경로살에 살짝 걸치는 현상을 자동으로 우회합니다(Phase B, 단자 직선 리드 구간 자동 보호).
 
 ## v1.2.3 로그 1,024바이트 한도 초과 차단 & `단자 후단 직선 (mm)` 자유 조절 (기본 2mm)
 - **SolidCraft 1,024바이트 단일 로그 제한 원천 차단 (`host::log`)**:
