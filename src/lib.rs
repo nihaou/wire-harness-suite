@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.4.5, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.4.6, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.4.5");
+        assert_eq!(manifest["version"], "1.4.6");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -10889,7 +10889,7 @@ mod tests {
                     &json!({ "action": "add", "harness_id": "H_R1", "sleeve_kind": "heat_shrink" }).to_string(),
                 )?)
                 .unwrap();
-                assert_eq!(p_hs["wall_thickness_mm"]["value"], json!(1.2));
+                assert_eq!(p_hs["wall_thickness_mm"]["value"], json!(0.5));
                 Ok::<(), PluginError>(())
             },
         );
@@ -11112,5 +11112,161 @@ mod tests {
             },
         );
         r1.expect("v1.4.5 step_output_dir persistence & clean inspect card must pass");
+    }
+
+    #[test]
+    fn test_v146_directory_picker_realistic_all_sleeves_and_tape_resolution() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let entries = manifest["runtime"]["entries"].as_array().unwrap();
+        let fb = entries.iter().find(|e| e["name"] == "create-formboard").unwrap();
+        assert_eq!(fb["input_schema"]["properties"]["step_output_dir"]["format"], json!("directory"));
+        let slv = entries.iter().find(|e| e["name"] == "add-sleeve-cover").unwrap();
+        assert_eq!(slv["input_schema"]["properties"]["wall_thickness_mm"]["default"], json!(0.5));
+
+        let saved_doc = json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "body": "Harness_R1_KIV",
+                        "bundle_od_mm": 3.0,
+                        "route_kind": "auto_spline_3d",
+                        "spline_points": [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]],
+                        "all_bodies": ["Harness_R1_KIV"],
+                        "owned_features": [10, 11],
+                        "owned_sketches": [10],
+                        "sleeves": []
+                    }
+                },
+                "polarity_harnesses": {}
+            }
+        });
+
+        // 1) Per-sleeve auto-recommended wall thicknesses: heat_shrink=0.50, marker_white=0.45, braided_mesh=0.60, tape_wrap=0.35
+        let d1 = saved_doc.clone();
+        let (dh, _) = host::with_mock_host(
+            move |cmd, _| match cmd {
+                "storage.get" => Ok(d1.to_string()),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || {
+                for (kind, expected_w) in [
+                    ("heat_shrink", 0.50),
+                    ("marker_white", 0.45),
+                    ("braided_mesh", 0.60),
+                    ("tape_wrap", 0.35),
+                ] {
+                    let p: Value = serde_json::from_str(&update_dialog_fields(
+                        "add-sleeve-cover",
+                        &json!({ "action": "add", "harness_id": "H_R1", "sleeve_kind": kind }).to_string(),
+                    )?)
+                    .unwrap();
+                    assert_eq!(p["wall_thickness_mm"]["value"], json!(expected_w), "kind={kind}");
+                }
+                Ok::<(), PluginError>(())
+            },
+        );
+        dh.expect("v1.4.6 per-sleeve wall recommendation must pass");
+
+        // 2) tape_wrap: >=12 pts/turn smooth helix + start/end anchor bands (_TapeEnd1, _TapeEnd2)
+        //    heat_shrink: flush 0.15mm end lips; marker_white: 0.12mm trims; braided_mesh: fine strands <=0.95mm; grommet: scaled for Ø3mm
+        let d2 = saved_doc.clone();
+        let created_bs: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let cbs = created_bs.clone();
+        let helix_pts_cnt: Rc<RefCell<Vec<(String, usize)>>> = Rc::new(RefCell::new(Vec::new()));
+        let hpc = helix_pts_cnt.clone();
+        let cur_sk: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+        let csk = cur_sk.clone();
+        let collar_th: Rc<RefCell<Vec<(String, f64)>>> = Rc::new(RefCell::new(Vec::new()));
+        let cth = collar_th.clone();
+        let last_r: Rc<RefCell<Vec<f64>>> = Rc::new(RefCell::new(Vec::new()));
+        let lr = last_r.clone();
+        let next_id = Rc::new(RefCell::new(400u64));
+        let nid = next_id.clone();
+
+        let (r_exec, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": true }).to_string()),
+                    "storage.get" => Ok(d2.to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    "sketch.create" | "sketch.create3d" => {
+                        let nm = v["name"].as_str().unwrap_or("").to_string();
+                        *csk.borrow_mut() = nm.clone();
+                        lr.borrow_mut().clear();
+                        let id = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": nm }).to_string())
+                    }
+                    "sketch.spline3d.control_point" => {
+                        let n = v["points"].as_array().map(|a| a.len()).unwrap_or(0);
+                        hpc.borrow_mut().push((csk.borrow().clone(), n));
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.circle.center" => {
+                        lr.borrow_mut().push(v["radius"].as_f64().unwrap_or(0.0));
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.line3d" | "sketch.spline3d" => Ok(json!({ "curves": ["w1"] }).to_string()),
+                    "sketch.finish" => {
+                        let rs = lr.borrow();
+                        if rs.len() == 2 {
+                            cth.borrow_mut().push((csk.borrow().clone(), (rs[0] - rs[1]).abs()));
+                        }
+                        Ok(json!({ "profiles": 1 }).to_string())
+                    }
+                    "solid.pipe" | "solid.extrude" => {
+                        let bn = v["body_name"].as_str().unwrap_or("").to_string();
+                        cbs.borrow_mut().push(bn.clone());
+                        Ok(json!({ "feature": 500, "created_bodies": [bn] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                for (kind, wall) in [
+                    ("tape_wrap", 0.35),
+                    ("heat_shrink", 0.50),
+                    ("marker_white", 0.45),
+                    ("braided_mesh", 0.60),
+                    ("panel_grommet", 0.50),
+                ] {
+                    execute_entry(
+                        "add-sleeve-cover",
+                        &json!({
+                            "action": "add",
+                            "harness_id": "H_R1",
+                            "sleeve_kind": kind,
+                            "wall_thickness_mm": wall,
+                            "start_pct": 10.0,
+                            "end_pct": 90.0
+                        })
+                        .to_string(),
+                    )?;
+                }
+                Ok::<(), PluginError>(())
+            },
+        );
+        r_exec.expect("v1.4.6 all realistic sleeves must pass");
+        let bs = created_bs.borrow();
+        assert!(bs.iter().any(|b| b.contains("_TapeEnd1")));
+        assert!(bs.iter().any(|b| b.contains("_TapeEnd2")));
+        let tape_pts = helix_pts_cnt
+            .borrow()
+            .iter()
+            .find(|(nm, _)| nm.contains("LapSk"))
+            .map(|(_, n)| *n)
+            .expect("tape_wrap must emit LapSk control spline");
+        assert!(tape_pts >= 90, "12 pts/turn smooth tape helix expected >=90 pts, got {tape_pts}");
+
+        let ths = collar_th.borrow();
+        let find_th = |part: &str| {
+            ths.iter().find(|(nm, _)| nm.contains(part)).map(|(_, t)| *t).unwrap_or_else(|| panic!("missing {part}"))
+        };
+        assert!(find_th("ShrinkLip1") <= 0.16, "heat_shrink lip must be slim 0.15mm");
+        assert!(find_th("Trim1") <= 0.13, "marker_white trim must be slim 0.12mm");
+        assert!(find_th("Cuff1") <= 0.52, "braided_mesh cuff must be slim <=0.50mm");
+        assert!(find_th("FlangeA") <= 1.65, "panel_grommet on Ø3mm wire must scale down <=1.6mm");
+        assert!(find_th("Neck") <= 0.95, "panel_grommet neck on Ø3mm wire must scale down <=0.9mm");
     }
 }

@@ -361,12 +361,12 @@ pub(crate) fn build_sleeve_signature_details(
             }
         }
         "braided_mesh" => {
-            // 편조 슬리브: 어두운 내부 슬리브 + 좌·우 교차 이중 나선 직조 가닥 + 양단 열수축 마감 커프
+            // 편조 슬리브: 슬림한 내부 슬리브(기본 0.60mm) + 가느다란 교차 이중 나선 직조 가닥 + 얇은 열수축 마감 커프
             let weave_col = if color_hex.eq_ignore_ascii_case("#3c4043") { "#6e7681" } else { "#2c313a" };
             let cuff_col = "#16191f";
-            let weave_pitch = (pipe_od * 1.45).clamp(10.0, 24.0);
-            let strand_od = (pipe_od * 0.14).clamp(0.9, 2.2);
-            let r_off = (strand_od * 0.36).max(0.32);
+            let weave_pitch = (pipe_od * 1.35).clamp(9.0, 22.0);
+            let strand_od = (pipe_od * 0.085).clamp(0.42, 0.95);
+            let r_off = (strand_od * 0.30).max(0.14);
             if span_total >= 8.0 && span_pts.len() >= 2 {
                 for (si, (dir, phase, suffix)) in [
                     (1.0_f64, 0.0_f64, "WeaveA"),
@@ -395,11 +395,15 @@ pub(crate) fn build_sleeve_signature_details(
             }
             if span_samples.len() >= 2 && span_total >= 6.0 {
                 let mut cuff_bs = Vec::new();
-                for (ci, s_pos) in [(1.5_f64).min(span_total * 0.15), span_total - (1.5_f64).min(span_total * 0.15)].iter().enumerate() {
+                let cuff_w = (pipe_od * 0.45).clamp(3.2, 8.0);
+                let cuff_th = (strand_od * 0.72).clamp(0.30, 0.50);
+                for (ci, s_pos) in [(cuff_w * 0.5).min(span_total * 0.15), span_total - (cuff_w * 0.5).min(span_total * 0.15)].iter().enumerate() {
                     let (origin, _t, u, v) = eval_curve_frame(span_samples, span_cum_s, span_frames, *s_pos);
-                    if let Ok((cb, cf, cs)) = attach_collar_on_frame_tracked(
-                        origin, u, v, pipe_od, (pipe_od * 0.55).clamp(4.0, 10.0), (strand_od * 0.85).max(0.65),
+                    if let Ok((cb, cf, cs)) = attach_collar_on_frame_tracked_ex(
+                        origin, u, v, pipe_od, cuff_w, cuff_th,
                         &format!("{sleeve_body}_Cuff{}", ci + 1),
+                        0.0,
+                        0.10,
                     ) {
                         cuff_bs.push(cb.clone());
                         bodies.push(cb);
@@ -413,12 +417,12 @@ pub(crate) fn build_sleeve_signature_details(
             }
         }
         "tape_wrap" => {
-            // 절연 테이핑: 얇은 반겹침 베이스(기본 0.35mm) + 미세 사선 겹침 나선 리지(+0.10~0.14mm 돌출)
-            let ridge_col = if color_hex.eq_ignore_ascii_case("#202124") { "#2f343c" } else { color_hex };
-            let tape_pitch = (pipe_od * 1.15).clamp(6.0, 18.0);
-            let ridge_od = (pipe_od * 0.055).clamp(0.28, 0.52);
-            let protrude = (ridge_od * 0.28).clamp(0.10, 0.14);
-            let r_off = protrude - ridge_od * 0.5;
+            // 절연 테이핑: 0.35mm 베이스 + 12점/회전 정밀 반겹침 나선 리지(+0.14~0.19mm) + 양단 시작/끝 마감 밴드
+            let ridge_col = if color_hex.eq_ignore_ascii_case("#202124") { "#3a414c" } else { color_hex };
+            let tape_pitch = (pipe_od * 0.72).clamp(4.5, 13.0);
+            let ridge_od = (pipe_od * 0.075).clamp(0.32, 0.56);
+            let protrude = (ridge_od * 0.42).clamp(0.14, 0.19);
+            let r_off = protrude - ridge_od * 0.5 + 0.03;
             if span_total >= 8.0 && span_pts.len() >= 2 {
                 if let Ok((tb, tf, ts)) = crate::route_edit_mod::build_helical_strand_body(
                     span_pts,
@@ -437,16 +441,39 @@ pub(crate) fn build_sleeve_signature_details(
                     for s in ts { push_unique_val(&mut sks, &s); }
                 }
             }
+            if span_samples.len() >= 2 && span_total >= 6.0 {
+                let mut end_bs = Vec::new();
+                let band_w = (pipe_od * 0.50).clamp(3.0, 7.5);
+                for (ci, s_pos) in [(band_w * 0.5).min(span_total * 0.16), span_total - (band_w * 0.5).min(span_total * 0.16)].iter().enumerate() {
+                    let (origin, _t, u, v) = eval_curve_frame(span_samples, span_cum_s, span_frames, *s_pos);
+                    if let Ok((cb, cf, cs)) = attach_collar_on_frame_tracked_ex(
+                        origin, u, v, pipe_od, band_w, 0.15,
+                        &format!("{sleeve_body}_TapeEnd{}", ci + 1),
+                        0.0,
+                        0.10,
+                    ) {
+                        end_bs.push(cb.clone());
+                        bodies.push(cb);
+                        for f in cf { push_unique_u64(&mut feats, f); }
+                        for s in cs { push_unique_val(&mut sks, &s); }
+                    }
+                }
+                if !end_bs.is_empty() {
+                    let _ = run_cmd("appearance.assign", json!({ "bodies": end_bs, "color": ridge_col }));
+                }
+            }
         }
         "heat_shrink" => {
-            // 열수축 튜브: 양단에 얇은 수축 단차 마감 링을 추가해 일반 튜브와 구분
+            // 열수축 튜브: 두꺼운 돌출 링 대신 양단에 0.15mm 밀착 수축 마감 단차만 얇게 표현
             if span_samples.len() >= 2 && span_total >= 8.0 {
                 let mut cuff_bs = Vec::new();
-                for (ci, s_pos) in [(1.4_f64).min(span_total * 0.12), span_total - (1.4_f64).min(span_total * 0.12)].iter().enumerate() {
+                for (ci, s_pos) in [(1.2_f64).min(span_total * 0.12), span_total - (1.2_f64).min(span_total * 0.12)].iter().enumerate() {
                     let (origin, _t, u, v) = eval_curve_frame(span_samples, span_cum_s, span_frames, *s_pos);
-                    if let Ok((cb, cf, cs)) = attach_collar_on_frame_tracked(
-                        origin, u, v, (pipe_od - 0.6).max(0.6), 3.2, 0.55,
+                    if let Ok((cb, cf, cs)) = attach_collar_on_frame_tracked_ex(
+                        origin, u, v, pipe_od, 2.2, 0.15,
                         &format!("{sleeve_body}_ShrinkLip{}", ci + 1),
+                        0.0,
+                        0.10,
                     ) {
                         cuff_bs.push(cb.clone());
                         bodies.push(cb);
@@ -455,19 +482,21 @@ pub(crate) fn build_sleeve_signature_details(
                     }
                 }
                 if !cuff_bs.is_empty() {
-                    let _ = run_cmd("appearance.assign", json!({ "bodies": cuff_bs, "color": "#111318" }));
+                    let _ = run_cmd("appearance.assign", json!({ "bodies": cuff_bs, "color": "#15181e" }));
                 }
             }
         }
         "marker_yellow" | "marker_white" => {
-            // 마커 튜브: 양단에 짙은 트림 링을 둘러 인쇄 식별 슬리브처럼 뚜렷하게 표시
+            // 마커 튜브: 양단에 0.12mm 얇은 인쇄 경계 트림 링만 밀착 표현
             if span_samples.len() >= 2 && span_total >= 8.0 {
                 let mut trim_bs = Vec::new();
-                for (ci, s_pos) in [(1.1_f64).min(span_total * 0.12), span_total - (1.1_f64).min(span_total * 0.12)].iter().enumerate() {
+                for (ci, s_pos) in [(0.9_f64).min(span_total * 0.12), span_total - (0.9_f64).min(span_total * 0.12)].iter().enumerate() {
                     let (origin, _t, u, v) = eval_curve_frame(span_samples, span_cum_s, span_frames, *s_pos);
-                    if let Ok((cb, cf, cs)) = attach_collar_on_frame_tracked(
-                        origin, u, v, pipe_od - 0.1, 2.0, 0.55,
+                    if let Ok((cb, cf, cs)) = attach_collar_on_frame_tracked_ex(
+                        origin, u, v, pipe_od, 1.5, 0.12,
                         &format!("{sleeve_body}_Trim{}", ci + 1),
+                        0.0,
+                        0.10,
                     ) {
                         trim_bs.push(cb.clone());
                         bodies.push(cb);
@@ -503,22 +532,23 @@ pub(crate) fn build_panel_grommet_group(
         return (bodies, feats, sks);
     }
     let mid_s = span_total * 0.5;
-    let fl_th = wall.max(3.6);
-    let neck_th = wall.max(1.6);
-    let lip_th = (wall * 0.95).clamp(1.1, 2.8);
+    let g_scale = (bundle_od / 8.0).clamp(0.55, 1.35);
+    let fl_th = (bundle_od * 0.36).clamp(1.6, 4.0).max(wall * 1.4);
+    let neck_th = (bundle_od * 0.18).clamp(0.9, 2.2);
+    let lip_th = (bundle_od * 0.14).clamp(0.7, 1.8);
     for (gi, (ds, w_col, th_col, suffix)) in [
-        (-8.2_f64, 3.2_f64, lip_th, "LipA"),
-        (-4.4_f64, 3.6_f64, fl_th, "FlangeA"),
-        (0.0_f64, 5.2_f64, neck_th, "Neck"),
-        (4.4_f64, 3.6_f64, fl_th, "FlangeB"),
-        (8.2_f64, 3.2_f64, lip_th, "LipB"),
+        (-8.2_f64 * g_scale, 3.2_f64 * g_scale, lip_th, "LipA"),
+        (-4.4_f64 * g_scale, 3.6_f64 * g_scale, fl_th, "FlangeA"),
+        (0.0_f64, 5.2_f64 * g_scale, neck_th, "Neck"),
+        (4.4_f64 * g_scale, 3.6_f64 * g_scale, fl_th, "FlangeB"),
+        (8.2_f64 * g_scale, 3.2_f64 * g_scale, lip_th, "LipB"),
     ]
     .iter()
     .enumerate()
     {
         let s_pos = (mid_s + ds).clamp(0.5, (span_total - 0.5).max(0.5));
         let (origin, _t, u, v) = eval_curve_frame(span_samples, span_cum_s, span_frames, s_pos);
-        if let Ok((gb, gf, gs)) = attach_collar_on_frame_tracked(
+        if let Ok((gb, gf, gs)) = attach_collar_on_frame_tracked_ex(
             origin,
             u,
             v,
@@ -526,6 +556,8 @@ pub(crate) fn build_panel_grommet_group(
             *w_col,
             *th_col,
             &format!("{label_prefix}_{suffix}_{}", gi + 1),
+            0.02,
+            0.10,
         ) {
             bodies.push(gb);
             for f in gf { push_unique_u64(&mut feats, f); }
@@ -695,7 +727,18 @@ fn default_tie_layout() -> String { "pitch".to_string() }
 fn default_true_sleeve() -> bool { true }
 fn default_start_pct() -> f64 { 10.0 }
 fn default_end_pct() -> f64 { 90.0 }
-fn default_sleeve_wall() -> f64 { 1.2 }
+fn default_sleeve_wall() -> f64 { 0.50 }
+
+/// 피복 종류별 실물 기준 권장 벽 두께(mm, 편측)
+pub(crate) fn recommended_sleeve_wall_mm(kind: &str) -> f64 {
+    match kind {
+        "heat_shrink" => 0.50,
+        "marker_white" | "marker_yellow" => 0.45,
+        "braided_mesh" => 0.60,
+        "tape_wrap" => 0.35,
+        _ => 1.20,
+    }
+}
 
 fn sleeve_color_label_ko(color_name: &str) -> &'static str {
     match color_name.trim().to_ascii_lowercase().as_str() {
@@ -818,7 +861,7 @@ pub(crate) fn resolve_effective_od_at_pct(
                         .get("wall_thickness_mm")
                         .or_else(|| sl.get("wall_mm"))
                         .and_then(|v| v.as_f64())
-                        .unwrap_or(if kind == "tape_wrap" { 0.35 } else { 1.2 });
+                        .unwrap_or_else(|| recommended_sleeve_wall_mm(kind));
                     base_od + 2.0 * w
                 })
         };
@@ -1680,11 +1723,9 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
                             None
                         }
                     });
-                    if let Some(prev_k) = prev_k_opt {
-                        if cur_k == "tape_wrap" {
-                            set_both(&mut patch, "wall_thickness_mm", json!(0.35));
-                        } else if prev_k == "tape_wrap" && is_pipe_sleeve_kind(cur_k) {
-                            set_both(&mut patch, "wall_thickness_mm", json!(1.2));
+                    if let Some(_prev_k) = prev_k_opt {
+                        if is_pipe_sleeve_kind(cur_k) && cur_k != "corrugated_loom" {
+                            set_both(&mut patch, "wall_thickness_mm", json!(recommended_sleeve_wall_mm(cur_k)));
                         }
                     }
                 }
@@ -1702,11 +1743,9 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
                         None
                     }
                 });
-                if let Some(prev_k) = prev_k_opt {
-                    if cur_k == "tape_wrap" {
-                        set_both(&mut patch, "wall_thickness_mm", json!(0.35));
-                    } else if prev_k == "tape_wrap" && is_pipe_sleeve_kind(cur_k) {
-                        set_both(&mut patch, "wall_thickness_mm", json!(1.2));
+                if let Some(_prev_k) = prev_k_opt {
+                    if is_pipe_sleeve_kind(cur_k) && cur_k != "corrugated_loom" {
+                        set_both(&mut patch, "wall_thickness_mm", json!(recommended_sleeve_wall_mm(cur_k)));
                     }
                 }
             } else {

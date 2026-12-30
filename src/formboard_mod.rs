@@ -8,8 +8,9 @@ use serde_json::{json, Value};
 use crate::branch_sleeve_mod::{
     attach_cable_tie_on_frame_tracked, build_panel_grommet_group, build_sleeve_signature_details,
     build_spiral_end_rings, build_spot_tape_band_group, is_pipe_sleeve_kind,
-    load_connector_ports, resolve_corrugated_dims, resolve_effective_od_at_pct, resolve_tie_dims,
-    resolve_tie_fracs, route_between_ports_core, sleeve_style,
+    load_connector_ports, recommended_sleeve_wall_mm, resolve_corrugated_dims,
+    resolve_effective_od_at_pct, resolve_tie_dims, resolve_tie_fracs, route_between_ports_core,
+    sleeve_style,
 };
 use crate::harness_mod::{
     attach_collar_on_frame_tracked, build_nonstripped_cable_with_terminals_kind,
@@ -2161,7 +2162,7 @@ fn build_unfolded_sleeves_on_curve(
             .get("wall_thickness_mm")
             .or_else(|| sl.get("wall_mm"))
             .and_then(|v| v.as_f64())
-            .unwrap_or(if kind == "tape_wrap" { 0.35 } else { 1.2 })
+            .unwrap_or_else(|| recommended_sleeve_wall_mm(kind))
             .clamp(0.1, 10.0)
             * scale;
         let tie_layout_mode = sl.get("tie_layout_mode").and_then(|v| v.as_str()).unwrap_or("pitch");
