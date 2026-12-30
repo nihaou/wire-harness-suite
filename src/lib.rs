@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.4.6, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.4.7, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.4.6");
+        assert_eq!(manifest["version"], "1.4.7");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -10592,11 +10592,11 @@ mod tests {
         let props = fb["input_schema"]["properties"].as_object().unwrap();
         assert_eq!(props["include_all"]["default"], json!(false));
         assert_eq!(props["include_children"]["default"], json!(true));
-        assert_eq!(props["create_3d_flat"]["default"], json!(true));
+        assert_eq!(props["unfold_mode"]["default"], json!("3d_only"));
         assert_eq!(props["detail_3d_mode"]["default"], json!("full"));
         assert_eq!(props["export_step"]["default"], json!(true));
         assert_eq!(props["keep_in_source_doc"]["default"], json!(false));
-        assert_eq!(props["create_cad_sketch"]["default"], json!(false));
+        assert!(props["step_output_dir"].get("format").is_none());
 
         let saved_doc = json!({
             "document": {
@@ -11119,7 +11119,7 @@ mod tests {
         let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
         let entries = manifest["runtime"]["entries"].as_array().unwrap();
         let fb = entries.iter().find(|e| e["name"] == "create-formboard").unwrap();
-        assert_eq!(fb["input_schema"]["properties"]["step_output_dir"]["format"], json!("directory"));
+        assert!(fb["input_schema"]["properties"]["step_output_dir"].get("format").is_none(), "format=directory without grant disables submit button");
         let slv = entries.iter().find(|e| e["name"] == "add-sleeve-cover").unwrap();
         assert_eq!(slv["input_schema"]["properties"]["wall_thickness_mm"]["default"], json!(0.5));
 
@@ -11268,5 +11268,126 @@ mod tests {
         assert!(find_th("Cuff1") <= 0.52, "braided_mesh cuff must be slim <=0.50mm");
         assert!(find_th("FlangeA") <= 1.65, "panel_grommet on Ø3mm wire must scale down <=1.6mm");
         assert!(find_th("Neck") <= 0.95, "panel_grommet neck on Ø3mm wire must scale down <=0.9mm");
+    }
+
+    #[test]
+    fn test_v147_no_directory_grant_error_and_unfold_mode_2d_3d_both() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let fb = manifest["runtime"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "create-formboard")
+            .unwrap();
+        let props = fb["input_schema"]["properties"].as_object().unwrap();
+        assert_eq!(props["unfold_mode"]["default"], json!("3d_only"));
+        let opts: Vec<&str> = props["unfold_mode"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["const"].as_str())
+            .collect();
+        assert_eq!(opts, vec!["3d_only", "2d_only", "both"]);
+        assert!(props["step_output_dir"].get("format").is_none());
+
+        let saved_doc = json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "bundle_od_mm": 3.0,
+                        "measured_length_mm": 100.0,
+                        "route_kind": "auto_spline_3d",
+                        "spline_points": [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]]
+                    }
+                },
+                "connectors": {},
+                "netlist": []
+            }
+        });
+
+        let run_mode = |mode: &str| {
+            let d = saved_doc.clone();
+            let nid = Rc::new(RefCell::new(8000u64));
+            let n2 = nid.clone();
+            let (res, _) = host::with_mock_host(
+                move |cmd, args| {
+                    let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                    match cmd {
+                        "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                        "storage.get" => Ok(d.to_string()),
+                        "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                        "sketch.create" | "sketch.create3d" => {
+                            let id = { let mut n = n2.borrow_mut(); *n += 1; *n };
+                            Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                        }
+                        "sketch.line" | "sketch.line3d" | "sketch.spline3d" | "sketch.circle.center" | "sketch.text" => {
+                            Ok(json!({ "curves": ["w1"] }).to_string())
+                        }
+                        "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                        "solid.pipe" | "solid.extrude" => {
+                            let fid = { let mut n = n2.borrow_mut(); *n += 1; *n };
+                            Ok(json!({ "feature": fid, "created_bodies": [v["body_name"]] }).to_string())
+                        }
+                        _ => Ok(json!({ "ok": true, "component": 990 }).to_string()),
+                    }
+                },
+                || {
+                    execute_entry(
+                        "create-formboard",
+                        &json!({
+                            "harness_id": "H_R1",
+                            "include_all": false,
+                            "unfold_mode": mode,
+                            "export_step": false,
+                            "keep_in_source_doc": true,
+                            "output_mode": "sketch_and_blob"
+                        })
+                        .to_string(),
+                    )
+                },
+            );
+            serde_json::from_str::<Value>(&res.expect("unfold_mode run must succeed")).unwrap()
+        };
+
+        let r2d = run_mode("2d_only");
+        assert_eq!(r2d["unfold_mode"], json!("2d_only"));
+        assert!(r2d["sketch"].is_number(), "2d_only must create 2D CAD sketch");
+        assert!(r2d["flat_3d_bodies"].as_array().unwrap().is_empty(), "2d_only must create zero 3D bodies");
+
+        let r3d = run_mode("3d_only");
+        assert_eq!(r3d["unfold_mode"], json!("3d_only"));
+        assert!(r3d["sketch"].is_null(), "3d_only must NOT create 2D CAD sketch");
+        assert!(!r3d["flat_3d_bodies"].as_array().unwrap().is_empty(), "3d_only must create 3D bodies");
+
+        let rboth = run_mode("both");
+        assert_eq!(rboth["unfold_mode"], json!("both"));
+        assert!(rboth["sketch"].is_number(), "both must create 2D CAD sketch");
+        assert!(!rboth["flat_3d_bodies"].as_array().unwrap().is_empty(), "both must create 3D bodies");
+
+        // dialog_hook keys check (every returned key declared in schema)
+        let d_hook = saved_doc.clone();
+        let (dh, _) = host::with_mock_host(
+            move |cmd, _| match cmd {
+                "storage.get" => Ok(d_hook.to_string()),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || {
+                for act in ["create", "delete"] {
+                    let p: Value = serde_json::from_str(&update_dialog_fields(
+                        "create-formboard",
+                        &json!({ "action": act, "harness_id": "H_R1", "unfold_mode": "2d_only" }).to_string(),
+                    )?)
+                    .unwrap();
+                    for k in p.as_object().unwrap().keys() {
+                        assert!(props.contains_key(k), "create-formboard hook key '{k}' missing from schema on action={act}");
+                    }
+                }
+                Ok::<(), PluginError>(())
+            },
+        );
+        dh.expect("v1.4.7 dialog hook check must pass");
     }
 }

@@ -51,6 +51,9 @@ struct FormboardParams {
     include_children: bool,
     #[serde(default = "default_scale")]
     scale_factor: f64,
+    /// 전개 생성 대상: "3d_only" | "2d_only" | "both" (빈 값이면 레거시 create_cad_sketch/create_3d_flat 사용)
+    #[serde(default)]
+    unfold_mode: String,
     #[serde(default)]
     create_cad_sketch: bool,
     #[serde(default = "default_true")]
@@ -1056,6 +1059,7 @@ pub(crate) fn update_formboard_dialog_fields(values_str: &str) -> Result<String,
     let manual_id = vals.get("harness_id").and_then(|v| v.as_str()).unwrap_or("");
     let include_all = vals.get("include_all").and_then(|v| v.as_bool()).unwrap_or(false);
     let include_children = vals.get("include_children").and_then(|v| v.as_bool()).unwrap_or(true);
+    let unfold_mode = vals.get("unfold_mode").and_then(|v| v.as_str()).unwrap_or("3d_only");
     let detail_3d_mode = vals.get("detail_3d_mode").and_then(|v| v.as_str()).unwrap_or("full");
     let export_step = vals.get("export_step").and_then(|v| v.as_bool()).unwrap_or(true);
     let step_dir_in = vals.get("step_output_dir").and_then(|v| v.as_str()).unwrap_or("");
@@ -1066,8 +1070,8 @@ pub(crate) fn update_formboard_dialog_fields(values_str: &str) -> Result<String,
     if action == "delete" {
         for fk in [
             "replace_existing", "include_all", "include_children", "target_harness", "harness_id",
-            "scale_factor", "create_3d_flat", "detail_3d_mode", "export_step", "step_output_dir",
-            "keep_in_source_doc", "flat_offset_y_mm", "create_cad_sketch", "z_offset_mm",
+            "scale_factor", "unfold_mode", "detail_3d_mode", "export_step", "step_output_dir",
+            "keep_in_source_doc", "flat_offset_y_mm", "z_offset_mm",
             "include_sketch_text", "output_mode", "file_prefix",
         ] {
             patch.insert(fk.to_string(), json!({ "visible": false }));
@@ -1129,11 +1133,18 @@ pub(crate) fn update_formboard_dialog_fields(values_str: &str) -> Result<String,
             let (segs, _, _) = layout_all_trees(&trees, 1.0);
             segs.iter().map(|s| s.node.measured_len_mm).sum()
         };
-        let mode_lbl = if detail_3d_mode == "light" { "경량 3D" } else { "풀 3D" };
-        let dest_lbl = if !export_step {
+        let want_3d_ui = matches!(unfold_mode, "3d_only" | "both");
+        let mode_lbl = match unfold_mode {
+            "2d_only" => "2D만",
+            "both" => if detail_3d_mode == "light" { "2D+경량 3D" } else { "2D+풀 3D" },
+            _ => if detail_3d_mode == "light" { "경량 3D만" } else { "풀 3D만" },
+        };
+        let dest_lbl = if !want_3d_ui {
+            "CAD 2D 스케치".to_string()
+        } else if !export_step {
             "원본 컴포넌트 유지".to_string()
         } else if eff_step_dir.is_empty() {
-            "⚠ STEP 저장 폴더 미입력(예: D:\\bom) → 원본 유지".to_string()
+            "⚠ STEP 폴더 미입력(예: D:\\bom) → 원본 유지".to_string()
         } else if keep_in_source {
             format!("STEP({eff_step_dir}) + 원본 유지")
         } else {
@@ -2854,6 +2865,13 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
         replaced_old = had;
     }
 
+    let (want_2d, want_3d) = match p.unfold_mode.as_str() {
+        "2d_only" => (true, false),
+        "3d_only" => (false, true),
+        "both" => (true, true),
+        _ => (p.create_cad_sketch, p.create_3d_flat),
+    };
+
     let scale = p.scale_factor.clamp(0.1, 2.0);
     let (segs, width_mm, height_mm) = layout_all_trees(&trees, scale);
     let run_id = next_harness_run_id();
@@ -2861,7 +2879,7 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
     let mut sketch_calls_used = 0usize;
 
     // 1) SolidCraft 네이티브 2D CAD 펼침 스케치 (다단계 트리 전체 반영)
-    if p.create_cad_sketch {
+    if want_2d {
         let sk_name = format!("Formboard_2D_R{run_id}");
         let create_args = if p.z_offset_mm.abs() > 1e-6 {
             json!({
@@ -2878,7 +2896,7 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
         let sk_res = run_cmd("sketch.create", create_args)?;
         sketch_calls_used += 1;
         let mut sk_val = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
-        let max_sk_calls = if p.create_3d_flat { 95 } else { 200 };
+        let max_sk_calls = if want_3d { 95 } else { 200 };
 
         let draw_res = (|| -> Result<(), PluginError> {
             for seg in &segs {
@@ -2986,7 +3004,7 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
         load_saved_step_dir()
     };
 
-    if p.create_3d_flat {
+    if want_3d {
         let budget_3d = 195usize.saturating_sub(sketch_calls_used);
         let export_ready = p.export_step && !eff_step_dir.is_empty();
         let export_only = export_ready && !p.keep_in_source_doc;
@@ -3128,7 +3146,7 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
         }
     }
 
-    let flat_note = if p.create_3d_flat {
+    let flat_note = if want_3d {
         format!(
             " | 3D평면펼침={}바디({}{}{})",
             flat_3d_bodies.len(),
@@ -3172,6 +3190,15 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
         "segment_count": segs.len(),
         "cavity_table_count": cavities.len(),
         "scale_factor": scale,
+        "unfold_mode": if p.unfold_mode.is_empty() {
+            match (want_2d, want_3d) {
+                (true, true) => "both",
+                (true, false) => "2d_only",
+                _ => "3d_only",
+            }
+        } else {
+            p.unfold_mode.as_str()
+        },
         "detail_3d_mode": p.detail_3d_mode,
         "step_exported": step_exported,
         "step_file": if step_exported { json!(step_output_path) } else { Value::Null },
