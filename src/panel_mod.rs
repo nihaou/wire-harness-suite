@@ -263,6 +263,12 @@ pub fn panel_declaration() -> PanelDeclarations {
                                 enabled: bind_flag("/has_sel"),
                             },
                             PanelButton {
+                                label: "피복 삭제".to_string(),
+                                icon: None,
+                                entry: "panel-quick-edit".to_string(),
+                                enabled: bind_flag("/has_sel"),
+                            },
+                            PanelButton {
                                 label: "상세 수정".to_string(),
                                 icon: None,
                                 entry: "panel-open-edit".to_string(),
@@ -1314,12 +1320,50 @@ pub fn execute_panel_entry(entry: &str, params: &str) -> Result<String, PluginEr
             let selected = resolve_target_selection(&ev_rows, &rows);
             let Some(hid) = selected.first().cloned() else {
                 let _ = push_panel_data(&rows, &[]);
-                host::log(Level::Warn, "[Harness-Panel] 수정할 하네스를 먼저 선택해 주세요.");
+                host::log(Level::Warn, "[Harness-Panel] 대상 하네스를 먼저 선택해 주세요.");
                 return Ok(json!({ "ok": false, "reason": "no_harnesses" }).to_string());
             };
             let Some(row) = rows.iter().find(|r| r.id == hid) else {
                 return Ok(json!({ "ok": false, "reason": "missing_harness" }).to_string());
             };
+            // v1.3.6: 툴바 [피복 삭제] 버튼 클릭(ev_path 비어 있음) 시 기존 엔트리를 재사용해 피복 삭제 폼 즉시 열기
+            if ev_path.is_empty() && (ev_kind == Some(UiEventKind::Press) || ev_val.is_none()) {
+                save_selected_hids(&selected);
+                if row.sleeve_count == 0 {
+                    host::log(
+                        Level::Warn,
+                        &format!("[Harness-Panel] {hid}에 삭제할 보호 피복이 없습니다."),
+                    );
+                    return Ok(json!({
+                        "ok": false,
+                        "mode": "panel_open_sleeve_delete",
+                        "reason": "no_sleeves",
+                        "harness_id": hid,
+                    })
+                    .to_string());
+                }
+                let open_params = json!({ "harness_id": hid, "action": "delete" }).to_string();
+                let form_opened = match host::forms_open("add-sleeve-cover", &open_params) {
+                    Ok(()) => true,
+                    Err(PluginError::Unsupported(_)) => {
+                        host::log(
+                            Level::Info,
+                            &format!("[Harness-Panel] {hid} 대상으로 `add-sleeve-cover` 삭제 폼 열기 요청 (비대화형 환경)"),
+                        );
+                        false
+                    }
+                    Err(e) => return Err(e),
+                };
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "panel_open_sleeve_delete",
+                    "harness_id": hid,
+                    "target_entry": "add-sleeve-cover",
+                    "action": "delete",
+                    "form_opened": form_opened,
+                })
+                .to_string());
+            }
             let Some(ref new_val) = ev_val else {
                 return Ok(json!({ "ok": false, "reason": "missing_value" }).to_string());
             };

@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.3.5, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.3.6, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.3.5");
+        assert_eq!(manifest["version"], "1.3.6");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -2523,7 +2523,7 @@ mod tests {
                         *c += 1;
                         Ok(json!({ "sketch": *c, "name": v["name"] }).to_string())
                     }
-                    "sketch.line3d" | "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.circle.center" => Ok(json!({ "curves": ["w1"] }).to_string()),
+                    "sketch.line3d" | "sketch.line" | "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.circle.center" => Ok(json!({ "curves": ["w1"] }).to_string()),
                     "sketch.finish" => Ok(json!({ "profiles": 2 }).to_string()),
                     "construct.plane.along_path" => Ok(json!({ "feature": 850, "name": v["name"] }).to_string()),
                     "solid.pipe" | "solid.extrude" => Ok(json!({ "feature": 860, "created_bodies": [v["body_name"]] }).to_string()),
@@ -9344,5 +9344,282 @@ mod tests {
                 "preview={is_preview}: interior must stay flush on flange top without dropping into bolt holes (min_z={min_z_interior:.2})"
             );
         }
+    }
+
+    #[test]
+    fn test_v136_sleeve_color_edit_tie_details_delete_and_rebuild_preserve() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let slv_entry = manifest["runtime"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "add-sleeve-cover")
+            .unwrap();
+        let declared_props: HashSet<String> = slv_entry["input_schema"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        for req in [
+            "sleeve_target",
+            "sleeve_color",
+            "tie_layout_mode",
+            "add_ties_pitch_mm",
+            "tie_count",
+            "tie_width_mm",
+            "tie_thickness_mm",
+            "add_tie_head",
+            "tie_head_angle_deg",
+        ] {
+            assert!(declared_props.contains(req), "add-sleeve-cover missing {req}");
+        }
+
+        let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({ "document": { "harnesses": {}, "connectors": {} } })));
+        let sr = saved_doc.clone();
+        let next_sk = Rc::new(RefCell::new(1400u64));
+        let nsk = next_sk.clone();
+        let next_feat = Rc::new(RefCell::new(2400u64));
+        let nfeat = next_feat.clone();
+        let appearances: Rc<RefCell<Vec<(Vec<String>, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let aps = appearances.clone();
+        let pipe_calls: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let pcs = pipe_calls.clone();
+        let extrude_calls: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let ecs = extrude_calls.clone();
+        let del_feat_calls: Rc<RefCell<Vec<Vec<u64>>>> = Rc::new(RefCell::new(Vec::new()));
+        let dfc = del_feat_calls.clone();
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "model.faces" => Ok(json!({ "body": "Box", "faces": [] }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": ["Box"], "timeline": [], "sketches": [] }).to_string()),
+                    "storage.get" => Ok(sr.borrow().to_string()),
+                    "storage.patch" => {
+                        if let Some(hm) = v.pointer("/patch/harnesses").and_then(|x| x.as_object()) {
+                            let mut d = sr.borrow_mut();
+                            for (k, val) in hm {
+                                d["document"]["harnesses"][k] = val.clone();
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "sketch.create" | "sketch.create3d" => {
+                        let id = { let mut n = nsk.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" | "sketch.line" | "sketch.circle.center" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" => {
+                        let fid = { let mut f = nfeat.borrow_mut(); *f += 1; *f };
+                        let bn = v["body_name"].as_str().unwrap_or("").to_string();
+                        pcs.borrow_mut().push(bn.clone());
+                        Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
+                    }
+                    "solid.extrude" => {
+                        let fid = { let mut f = nfeat.borrow_mut(); *f += 1; *f };
+                        let bn = v["body_name"].as_str().unwrap_or("").to_string();
+                        ecs.borrow_mut().push(bn.clone());
+                        Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
+                    }
+                    "appearance.assign" => {
+                        let bs: Vec<String> = v["bodies"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                            .unwrap_or_default();
+                        let col = v["color"].as_str().unwrap_or("").to_string();
+                        aps.borrow_mut().push((bs, col));
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "timeline.delete" => {
+                        let fs: Vec<u64> = v["features"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
+                            .unwrap_or_default();
+                        dfc.borrow_mut().push(fs);
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                // 1) Base harness
+                let h: Value = serde_json::from_str(&execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "type": "vertex", "body": "Box", "point": [0.0, 0.0, 10.0] },
+                            { "type": "vertex", "body": "Box", "point": [120.0, 0.0, 10.0] }
+                        ],
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "strip_jacket": false
+                    })
+                    .to_string(),
+                )?)
+                .unwrap();
+                let hid = h["harness_id"].as_str().unwrap().to_string();
+
+                // 2) Add cable ties (count=3, red, width=6.0, thickness=2.0, head=true, angle=45°)
+                extrude_calls.borrow_mut().clear();
+                appearances.borrow_mut().clear();
+                let add_r: Value = serde_json::from_str(&execute_entry(
+                    "add-sleeve-cover",
+                    &json!({
+                        "action": "add",
+                        "harness_id": hid,
+                        "sleeve_kind": "ties_only",
+                        "sleeve_color": "red",
+                        "start_pct": 10.0,
+                        "end_pct": 90.0,
+                        "tie_layout_mode": "count",
+                        "tie_count": 3,
+                        "tie_width_mm": 6.0,
+                        "tie_thickness_mm": 2.0,
+                        "add_tie_head": true,
+                        "tie_head_angle_deg": 45.0
+                    })
+                    .to_string(),
+                )?)
+                .unwrap();
+                assert_eq!(add_r["status"], json!("ok"));
+                let ext_after_add = extrude_calls.borrow().clone();
+                // 3 ties × (strap + latch head + tail tip) = 9 bodies!
+                assert_eq!(ext_after_add.len(), 9, "3 detailed cable ties must produce 9 extrude bodies (strap+head+tail), got {ext_after_add:?}");
+                assert!(ext_after_add.iter().any(|b| b.contains("_Head")));
+                assert!(ext_after_add.iter().any(|b| b.contains("_Tail")));
+                assert!(appearances.borrow().iter().all(|(_, c)| c == "#d93025"));
+
+                let sl0 = saved_doc.borrow()["document"]["harnesses"][&hid]["sleeves"][0].clone();
+                assert_eq!(sl0["kind"], json!("ties_only"));
+                assert_eq!(sl0["color"], json!("red"));
+                assert_eq!(sl0["tie_layout_mode"], json!("count"));
+                assert_eq!(sl0["tie_count"], json!(3));
+                assert_eq!(sl0["tie_width_mm"], json!(6.0));
+                assert_eq!(sl0["tie_thickness_mm"], json!(2.0));
+                assert_eq!(sl0["add_tie_head"], json!(true));
+                assert_eq!(sl0["tie_head_angle_deg"], json!(45.0));
+
+                // 3) dialog_hook restore & strict schema key check
+                let hook_raw = update_dialog_fields(
+                    "add-sleeve-cover",
+                    &json!({
+                        "action": "replace",
+                        "harness_id": hid,
+                        "sleeve_target": "1"
+                    })
+                    .to_string(),
+                )?;
+                let hook_v: Value = serde_json::from_str(&hook_raw).unwrap();
+                for k in hook_v.as_object().unwrap().keys() {
+                    assert!(declared_props.contains(k), "add-sleeve-cover dialog_hook returned undeclared key: {k}");
+                }
+                assert_eq!(hook_v["sleeve_kind"]["value"], json!("ties_only"));
+                assert_eq!(hook_v["sleeve_color"]["value"], json!("red"));
+                assert_eq!(hook_v["tie_layout_mode"]["value"], json!("count"));
+                assert_eq!(hook_v["tie_count"]["value"], json!(3));
+                assert_eq!(hook_v["tie_width_mm"]["value"], json!(6.0));
+                assert_eq!(hook_v["tie_thickness_mm"]["value"], json!(2.0));
+                assert_eq!(hook_v["add_tie_head"]["value"], json!(true));
+                assert_eq!(hook_v["tie_head_angle_deg"]["value"], json!(45.0));
+                let sl_choices = hook_v["sleeve_target"]["choices"].as_array().unwrap();
+                assert!(sl_choices.iter().any(|c| c["title"].as_str().unwrap_or("").contains("케이블타이") && c["title"].as_str().unwrap_or("").contains("빨강")));
+
+                // 4) Fast-path color-only edit (red -> blue): zero delete, zero extrude rebuild, all 9 bodies recolored!
+                del_feat_calls.borrow_mut().clear();
+                extrude_calls.borrow_mut().clear();
+                appearances.borrow_mut().clear();
+                let col_r: Value = serde_json::from_str(&execute_entry(
+                    "add-sleeve-cover",
+                    &json!({
+                        "action": "replace",
+                        "harness_id": hid,
+                        "sleeve_target": "1",
+                        "sleeve_kind": "ties_only",
+                        "sleeve_color": "blue",
+                        "start_pct": 10.0,
+                        "end_pct": 90.0,
+                        "tie_layout_mode": "count",
+                        "tie_count": 3,
+                        "tie_width_mm": 6.0,
+                        "tie_thickness_mm": 2.0,
+                        "add_tie_head": true,
+                        "tie_head_angle_deg": 45.0
+                    })
+                    .to_string(),
+                )?)
+                .unwrap();
+                assert_eq!(col_r["mode"], json!("update_sleeve_color"));
+                assert_eq!(col_r["rebuilt"], json!(false));
+                assert!(del_feat_calls.borrow().is_empty(), "color-only edit must not delete geometry");
+                assert!(extrude_calls.borrow().is_empty(), "color-only edit must not rebuild geometry");
+                assert_eq!(appearances.borrow().len(), 1);
+                assert_eq!(appearances.borrow()[0].0.len(), 9);
+                assert_eq!(appearances.borrow()[0].1, "#1a73e8");
+                assert_eq!(saved_doc.borrow()["document"]["harnesses"][&hid]["sleeves"][0]["color"], json!("blue"));
+
+                // 5) Rebuild via edit-harness: ties_only MUST remain ties_only (NEVER heat_shrink pipe!), blue, 3 detailed ties!
+                pipe_calls.borrow_mut().clear();
+                extrude_calls.borrow_mut().clear();
+                appearances.borrow_mut().clear();
+                let ed_r: Value = serde_json::from_str(&execute_entry(
+                    "edit-harness",
+                    &json!({
+                        "harness_id": hid,
+                        "wire_spec": "kiv_2.5sq",
+                        "wire_count": 1,
+                        "strip_jacket": false
+                    })
+                    .to_string(),
+                )?)
+                .unwrap();
+                assert_eq!(ed_r["status"], json!("ok"));
+                // Only 1 pipe call for the base wire itself — ZERO pipe calls for sleeves/heat_shrink!
+                assert!(
+                    pipe_calls.borrow().iter().all(|b| !b.contains("Shrink") && !b.contains("CableTie")),
+                    "ties_only MUST NOT rebuild into solid.pipe Shrink tube! pipe_calls={:?}",
+                    pipe_calls.borrow()
+                );
+                let rebuilt_ext = extrude_calls.borrow().clone();
+                assert_eq!(rebuilt_ext.len(), 9, "rebuilt 3 detailed cable ties must still produce 9 extrude bodies, got {rebuilt_ext:?}");
+                assert!(appearances.borrow().iter().filter(|(bs, _)| bs.iter().any(|b| b.contains("CableTie"))).all(|(_, c)| c == "#1a73e8"), "rebuilt ties must preserve blue color");
+                let sl_after = saved_doc.borrow()["document"]["harnesses"][&hid]["sleeves"][0].clone();
+                assert_eq!(sl_after["kind"], json!("ties_only"));
+                assert_eq!(sl_after["color"], json!("blue"));
+                assert_eq!(sl_after["tie_count"], json!(3));
+
+                // 6) Panel toolbar [피복 삭제] click reuses panel-quick-edit and opens add-sleeve-cover with action=delete
+                let _ = host::take_mock_forms_opened();
+                let pm_r: Value = serde_json::from_str(&execute_entry(
+                    "panel-quick-edit",
+                    &json!({ "event": { "kind": "press", "selected_rows": [hid] } }).to_string(),
+                )?)
+                .unwrap();
+                assert_eq!(pm_r["ok"], json!(true));
+                assert_eq!(pm_r["target_entry"], json!("add-sleeve-cover"));
+                let opened = host::take_mock_forms_opened();
+                assert_eq!(opened.len(), 1);
+                assert!(opened[0].1.contains("\"action\":\"delete\""));
+
+                // 7) Delete sleeve #1: removes all 9 tie bodies, leaves parent harness intact
+                del_feat_calls.borrow_mut().clear();
+                let del_r: Value = serde_json::from_str(&execute_entry(
+                    "add-sleeve-cover",
+                    &json!({ "action": "delete", "harness_id": hid, "sleeve_target": "1" }).to_string(),
+                )?)
+                .unwrap();
+                assert_eq!(del_r["mode"], json!("delete_sleeve"));
+                assert_eq!(del_r["remaining_sleeves"], json!(0));
+                assert!(!del_feat_calls.borrow().is_empty());
+                assert_eq!(saved_doc.borrow()["document"]["harnesses"][&hid]["sleeves"].as_array().unwrap().len(), 0);
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("v1.3.6 sleeve color/tie/rebuild/delete test must pass");
     }
 }

@@ -36,6 +36,9 @@ struct AddSleeveParams {
     target_harness: Vec<Value>,
     #[serde(default)]
     harness_id: String,
+    /// 동적 드롭다운 대상 피복 선택값 (예: "1", "2" — 빈 값이면 sleeve_index/클릭/최근 순서 사용)
+    #[serde(default)]
+    sleeve_target: String,
     /// 수정/삭제 대상 피복 번호 (0=자동: 뷰포트 클릭 피복 우선, 미일치 시 가장 최근 피복)
     #[serde(default)]
     sleeve_index: u32,
@@ -47,8 +50,26 @@ struct AddSleeveParams {
     end_pct: f64,
     #[serde(default = "default_sleeve_wall")]
     wall_thickness_mm: f64,
+    /// 타이/스팟테이프 배치 방식: "pitch"(간격 자동) | "count"(개수 직접 지정)
+    #[serde(default = "default_tie_layout")]
+    tie_layout_mode: String,
     #[serde(default)]
     add_ties_pitch_mm: f64,
+    /// 배치 방식이 "count"일 때 생성할 개수 (1~50)
+    #[serde(default)]
+    tie_count: u32,
+    /// 타이/스팟테이프 폭(mm, 0=자동: 타이 4.5 / 테이프 15.0)
+    #[serde(default)]
+    tie_width_mm: f64,
+    /// 타이/스팟테이프 두께(mm, 0=자동: 타이 1.6 / 테이프 0.8)
+    #[serde(default)]
+    tie_thickness_mm: f64,
+    /// 케이블타이 잠금 헤드 블록 + 꼬리 팁 3D 디테일 생성 여부
+    #[serde(default = "default_true_sleeve")]
+    add_tie_head: bool,
+    /// 케이블타이 잠금 헤드 회전각(°)
+    #[serde(default)]
+    tie_head_angle_deg: f64,
     #[serde(default = "default_auto")]
     sleeve_color: String,
     #[serde(default)]
@@ -57,9 +78,310 @@ struct AddSleeveParams {
 
 fn default_sleeve_action() -> String { "add".to_string() }
 fn default_sleeve_kind() -> String { "heat_shrink".to_string() }
+fn default_tie_layout() -> String { "pitch".to_string() }
+fn default_true_sleeve() -> bool { true }
 fn default_start_pct() -> f64 { 10.0 }
 fn default_end_pct() -> f64 { 90.0 }
 fn default_sleeve_wall() -> f64 { 1.2 }
+
+fn sleeve_color_label_ko(color_name: &str) -> &'static str {
+    match color_name.trim().to_ascii_lowercase().as_str() {
+        "black" | "bk" => "검정",
+        "gray" | "grey" | "gy" => "회색",
+        "white" | "wh" => "흰색",
+        "red" | "rd" => "빨강",
+        "orange" | "og" => "주황",
+        "yellow" | "yl" => "노랑",
+        "green" | "gn" => "초록",
+        "blue" | "bl" => "파랑",
+        "purple" | "violet" | "pu" => "보라",
+        "brown" | "br" => "갈색",
+        "pink" | "pk" => "분홍",
+        "sky" | "sb" => "하늘",
+        _ => "기본색",
+    }
+}
+
+fn parse_sleeve_target_1based(raw: &str) -> Option<usize> {
+    let s = raw.trim();
+    if s.is_empty() || s == "0" || s == "auto" {
+        return None;
+    }
+    let trimmed = s.strip_prefix('#').unwrap_or(s);
+    let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<usize>().ok().filter(|&v| v >= 1)
+}
+
+fn resolve_sleeve_target_idx(
+    sleeve_target: &str,
+    sleeve_index: u32,
+    target_harness: &[Value],
+    rec: &Value,
+    sleeves_len: usize,
+) -> usize {
+    if sleeves_len == 0 {
+        return 0;
+    }
+    if let Some(n1) = parse_sleeve_target_1based(sleeve_target) {
+        return (n1 - 1).min(sleeves_len - 1);
+    }
+    if sleeve_index > 0 {
+        return ((sleeve_index as usize) - 1).min(sleeves_len - 1);
+    }
+    find_clicked_sleeve_index(target_harness, rec).unwrap_or(sleeves_len - 1)
+}
+
+fn resolve_tie_dims(kind: &str, width_mm: f64, thickness_mm: f64) -> (f64, f64) {
+    let is_tape = kind == "spot_tape_pitch";
+    let w = if width_mm.is_finite() && width_mm >= 1.0 {
+        width_mm.clamp(1.0, 50.0)
+    } else if is_tape {
+        15.0
+    } else {
+        4.5
+    };
+    let th = if thickness_mm.is_finite() && thickness_mm >= 0.3 {
+        thickness_mm.clamp(0.3, 10.0)
+    } else if is_tape {
+        0.8
+    } else {
+        1.6
+    };
+    (w, th)
+}
+
+/// 타이/스팟테이프의 구간 내 정규화 위치(0.0~1.0) 목록을 계산합니다.
+fn resolve_tie_fracs(
+    span_len: f64,
+    layout_mode: &str,
+    pitch_mm: f64,
+    count_in: u32,
+    default_pitch_when_standalone: Option<f64>,
+) -> Vec<f64> {
+    let n_bands = if layout_mode == "count" && count_in >= 1 {
+        (count_in as usize).clamp(1, 50)
+    } else {
+        let eff_pitch = if pitch_mm.is_finite() && pitch_mm >= 5.0 {
+            pitch_mm
+        } else if let Some(dp) = default_pitch_when_standalone {
+            dp
+        } else {
+            return Vec::new();
+        };
+        let raw = ((span_len.max(0.0) / eff_pitch).floor() as usize).saturating_add(1);
+        raw.clamp(1, 50)
+    };
+    if n_bands == 1 {
+        vec![0.5]
+    } else {
+        (0..n_bands)
+            .map(|i| 0.06 + 0.88 * (i as f64) / ((n_bands - 1) as f64))
+            .collect()
+    }
+}
+
+/// Bishop 프레임 `(origin, u, v)` 위에서 데이텀 평면 없이 3D 케이블타이(밴드 + 사각 잠금 헤드 블록 + 꼬리 팁)를 생성합니다.
+#[allow(clippy::too_many_arguments)]
+fn attach_cable_tie_on_frame_tracked(
+    origin: [f64; 3],
+    u: [f64; 3],
+    v: [f64; 3],
+    inner_od: f64,
+    band_w: f64,
+    band_th: f64,
+    add_head: bool,
+    head_angle_deg: f64,
+    color_hex: &str,
+    label: &str,
+) -> Result<(Vec<String>, Vec<u64>, Vec<Value>), PluginError> {
+    let mut out_bodies = Vec::new();
+    let mut out_feats = Vec::new();
+    let mut out_sks = Vec::new();
+
+    // 1) 타이 스트랩(원형 링)
+    let (strap_b, sf, ss) = attach_collar_on_frame_tracked(
+        origin,
+        u,
+        v,
+        inner_od,
+        band_w,
+        band_th,
+        label,
+    )?;
+    let _ = run_cmd("appearance.assign", json!({ "bodies": [&strap_b], "color": color_hex }));
+    out_bodies.push(strap_b);
+    for f in sf { push_unique_u64(&mut out_feats, f); }
+    for s in ss { push_unique_val(&mut out_sks, &s); }
+
+    if !add_head {
+        return Ok((out_bodies, out_feats, out_sks));
+    }
+
+    // 2) 잠금 래치 헤드 블록 + 돌출 꼬리 팁 (Bishop 프레임 회전각 반영, 데이텀 미생성)
+    let ang = head_angle_deg.to_radians();
+    let (ca, sa) = (ang.cos(), ang.sin());
+    let r_hat = vec_norm(vec_add(vec_scale(u, ca), vec_scale(v, sa))).unwrap_or(u);
+    let t_hat = vec_norm(vec_add(vec_scale(u, -sa), vec_scale(v, ca))).unwrap_or(v);
+    let inner_r = inner_od * 0.5 + 0.1;
+    let strap_outer_r = inner_r + band_th.max(0.4);
+    let head_base_r = (strap_outer_r - band_th * 0.35).max(inner_r + 0.05);
+    let head_l = (band_w * 1.45).clamp(4.8, 16.0);
+    let head_h = (band_th * 2.15).clamp(2.6, 9.0);
+    let head_w = (band_w * 1.32).clamp(4.0, 18.0);
+    let hl_half = head_l * 0.5;
+
+    let head_sk_name = format!("{label}_HeadSk");
+    let head_body_req = format!("{label}_Head");
+    if let Ok(sk_res) = run_cmd(
+        "sketch.create",
+        json!({
+            "plane": {
+                "origin": origin,
+                "x_dir": r_hat,
+                "y_dir": t_hat
+            },
+            "name": head_sk_name
+        }),
+    ) {
+        let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(head_sk_name));
+        let p0 = [head_base_r, -hl_half];
+        let p1 = [head_base_r + head_h, -hl_half];
+        let p2 = [head_base_r + head_h, hl_half];
+        let p3 = [head_base_r, hl_half];
+        let draw_ok = run_cmd("sketch.line", json!({ "start": p0, "end": p1 })).is_ok()
+            && run_cmd("sketch.line", json!({ "start": p1, "end": p2 })).is_ok()
+            && run_cmd("sketch.line", json!({ "start": p2, "end": p3 })).is_ok()
+            && run_cmd("sketch.line", json!({ "start": p3, "end": p0 })).is_ok();
+        let fin_res = run_cmd("sketch.finish", json!({}));
+        if draw_ok {
+            if let Ok(fin_val) = fin_res {
+                if sk_ref.is_string() {
+                    if let Some(fin_id) = extract_scalar_sketch_ref(&fin_val).filter(|x| x.is_number()) {
+                        sk_ref = fin_id;
+                    }
+                }
+                if let Ok(ext_res) = run_cmd(
+                    "solid.extrude",
+                    json!({
+                        "sketch": sk_ref,
+                        "profiles": [{ "point": [head_base_r + head_h * 0.5, 0.0] }],
+                        "exact_regions": true,
+                        "distance": mm_expr(head_w),
+                        "direction": "symmetric",
+                        "operation": "new",
+                        "body_name": head_body_req,
+                        "name": head_body_req
+                    }),
+                ) {
+                    let hb = ext_res
+                        .get("created_bodies")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&head_body_req)
+                        .to_string();
+                    let _ = run_cmd("appearance.assign", json!({ "bodies": [&hb], "color": color_hex }));
+                    out_bodies.push(hb);
+                    if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut out_feats, sid); }
+                    if let Some(fid) = ext_res.get("feature").and_then(|x| x.as_u64()) { push_unique_u64(&mut out_feats, fid); }
+                    push_unique_val(&mut out_sks, &sk_ref);
+                }
+            }
+        }
+    }
+
+    // 3) 헤드에서 살짝 돌출된 마감 꼬리 팁(Tail)
+    let tail_len = (band_w * 1.30).clamp(3.6, 10.0);
+    let tail_t = (band_th * 0.85).clamp(0.8, 3.2);
+    let tail_w = (band_w * 0.80).clamp(2.4, 14.0);
+    let tail_r0 = (head_base_r + head_h * 0.35).max(strap_outer_r);
+    let tail_sk_name = format!("{label}_TailSk");
+    let tail_body_req = format!("{label}_Tail");
+    if let Ok(sk_res) = run_cmd(
+        "sketch.create",
+        json!({
+            "plane": {
+                "origin": origin,
+                "x_dir": r_hat,
+                "y_dir": t_hat
+            },
+            "name": tail_sk_name
+        }),
+    ) {
+        let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(tail_sk_name));
+        let q0 = [tail_r0, hl_half * 0.90];
+        let q1 = [tail_r0 + tail_t, hl_half * 0.90];
+        let q2 = [tail_r0 + tail_t, hl_half + tail_len];
+        let q3 = [tail_r0, hl_half + tail_len];
+        let draw_ok = run_cmd("sketch.line", json!({ "start": q0, "end": q1 })).is_ok()
+            && run_cmd("sketch.line", json!({ "start": q1, "end": q2 })).is_ok()
+            && run_cmd("sketch.line", json!({ "start": q2, "end": q3 })).is_ok()
+            && run_cmd("sketch.line", json!({ "start": q3, "end": q0 })).is_ok();
+        let fin_res = run_cmd("sketch.finish", json!({}));
+        if draw_ok {
+            if let Ok(fin_val) = fin_res {
+                if sk_ref.is_string() {
+                    if let Some(fin_id) = extract_scalar_sketch_ref(&fin_val).filter(|x| x.is_number()) {
+                        sk_ref = fin_id;
+                    }
+                }
+                if let Ok(ext_res) = run_cmd(
+                    "solid.extrude",
+                    json!({
+                        "sketch": sk_ref,
+                        "profiles": [{ "point": [tail_r0 + tail_t * 0.5, hl_half + tail_len * 0.5] }],
+                        "exact_regions": true,
+                        "distance": mm_expr(tail_w),
+                        "direction": "symmetric",
+                        "operation": "new",
+                        "body_name": tail_body_req,
+                        "name": tail_body_req
+                    }),
+                ) {
+                    let tb = ext_res
+                        .get("created_bodies")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&tail_body_req)
+                        .to_string();
+                    let _ = run_cmd("appearance.assign", json!({ "bodies": [&tb], "color": color_hex }));
+                    out_bodies.push(tb);
+                    if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut out_feats, sid); }
+                    if let Some(fid) = ext_res.get("feature").and_then(|x| x.as_u64()) { push_unique_u64(&mut out_feats, fid); }
+                    push_unique_val(&mut out_sks, &sk_ref);
+                }
+            }
+        }
+    }
+
+    Ok((out_bodies, out_feats, out_sks))
+}
+
+fn build_sleeve_dropdown_choices(rec: &Value) -> Vec<Value> {
+    let Some(arr) = rec.get("sleeves").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len() + 1);
+    if !arr.is_empty() {
+        out.push(json!({
+            "const": "0",
+            "title": sanitize_dialog_text(&format!("자동 (클릭/최근 #{})", arr.len()), 120)
+        }));
+    }
+    for (i, sl) in arr.iter().enumerate() {
+        let lbl = sl.get("label").and_then(|v| v.as_str()).unwrap_or("피복");
+        let s0 = sl.get("start_pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let s1 = sl.get("end_pct").and_then(|v| v.as_f64()).unwrap_or(100.0);
+        let col = sl.get("color").and_then(|v| v.as_str()).unwrap_or("auto");
+        let col_ko = sleeve_color_label_ko(col);
+        out.push(json!({
+            "const": (i + 1).to_string(),
+            "title": sanitize_dialog_text(&format!("#{}: {lbl} ({s0:.0}~{s1:.0}%, {col_ko})", i + 1), 120)
+        }));
+    }
+    out
+}
 
 fn sleeve_style(kind: &str) -> (&'static str, &'static str, &'static str) {
     match kind {
@@ -146,7 +468,12 @@ fn format_sleeves_list_short(rec: &Value) -> String {
             let lbl = sl.get("label").and_then(|v| v.as_str()).unwrap_or("피복");
             let s0 = sl.get("start_pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let s1 = sl.get("end_pct").and_then(|v| v.as_f64()).unwrap_or(100.0);
-            format!("#{}:{lbl}({s0:.0}~{s1:.0}%)", i + 1)
+            let col = sl.get("color").and_then(|v| v.as_str()).unwrap_or("auto");
+            if col == "auto" {
+                format!("#{}:{lbl}({s0:.0}~{s1:.0}%)", i + 1)
+            } else {
+                format!("#{}:{lbl}({s0:.0}~{s1:.0}%,{})", i + 1, sleeve_color_label_ko(col))
+            }
         })
         .collect();
     format!("피복 {}개 [{}]", arr.len(), parts.join(", "))
@@ -400,6 +727,11 @@ fn remove_sleeve_entries(
 }
 
 pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, PluginError> {
+    use std::cell::RefCell;
+    thread_local! {
+        static LAST_SLEEVE_LOAD_SIG: RefCell<String> = const { RefCell::new(String::new()) };
+    }
+
     let vals: Value = serde_json::from_str(values_str).unwrap_or_else(|_| json!({}));
     let action = vals.get("action").and_then(|v| v.as_str()).unwrap_or("add");
     let target_harness: Vec<Value> = vals
@@ -408,10 +740,30 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
         .cloned()
         .unwrap_or_default();
     let manual_id = vals.get("harness_id").and_then(|v| v.as_str()).unwrap_or("");
+    let sleeve_target_raw = vals.get("sleeve_target").and_then(|v| v.as_str()).unwrap_or("");
+    let sleeve_index_val = vals.get("sleeve_index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
     let map = load_harness_records();
     let mut patch = serde_json::Map::new();
+    let set_both = |p: &mut serde_json::Map<String, Value>, k: &str, v: Value| {
+        p.insert(k.to_string(), json!({ "default": v.clone(), "value": v }));
+    };
+
     if matches!(action, "delete" | "delete_all") {
-        for fk in ["sleeve_kind", "sleeve_color", "start_pct", "end_pct", "wall_thickness_mm", "add_ties_pitch_mm", "hide_helper_sketches"] {
+        for fk in [
+            "sleeve_kind",
+            "sleeve_color",
+            "start_pct",
+            "end_pct",
+            "wall_thickness_mm",
+            "tie_layout_mode",
+            "add_ties_pitch_mm",
+            "tie_count",
+            "tie_width_mm",
+            "tie_thickness_mm",
+            "add_tie_head",
+            "tie_head_angle_deg",
+            "hide_helper_sketches",
+        ] {
             patch.insert(fk.to_string(), json!({ "visible": false }));
         }
     }
@@ -424,43 +776,108 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
 
         patch.insert("harness_id".to_string(), json!({ "value": hid }));
 
+        let sl_choices = build_sleeve_dropdown_choices(&rec);
+        crate::harness_mod::merge_field_choices(&mut patch, "sleeve_target", sl_choices, 60);
+
+        let eff_idx_opt = if !sleeves.is_empty() {
+            Some(resolve_sleeve_target_idx(
+                sleeve_target_raw,
+                sleeve_index_val,
+                &target_harness,
+                &rec,
+                sleeves.len(),
+            ))
+        } else {
+            None
+        };
+
         if let Some(cidx) = clicked_sl {
             patch.insert("sleeve_index".to_string(), json!({ "default": (cidx + 1) as u64 }));
-            if action == "replace" {
-                if let Some(sl) = sleeves.get(cidx) {
-                    if let Some(k) = sl.get("kind").and_then(|v| v.as_str()) {
-                        patch.insert("sleeve_kind".to_string(), json!({ "default": k }));
+        }
+
+        // v1.3.6: 교체 모드에서 하네스 또는 대상 피복이 바뀔 때마다 색상·종류·간격·타이 옵션 전체를 자동 복원!
+        if action == "replace" {
+            if let Some(tidx) = eff_idx_opt {
+                let sl_rec_opt = sleeves.get(tidx);
+                let sig_meta = sl_rec_opt
+                    .map(|sl| {
+                        format!(
+                            "{}:{}:{:.1}:{:.1}",
+                            sl.get("kind").and_then(|v| v.as_str()).unwrap_or(""),
+                            sl.get("color").and_then(|v| v.as_str()).unwrap_or("auto"),
+                            sl.get("start_pct").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                            sl.get("end_pct").and_then(|v| v.as_f64()).unwrap_or(100.0),
+                        )
+                    })
+                    .unwrap_or_default();
+                let load_sig = format!("{hid}#{tidx}:{sig_meta}");
+                let need_load = LAST_SLEEVE_LOAD_SIG.with(|c| {
+                    let prev = c.borrow().clone();
+                    if prev != load_sig {
+                        *c.borrow_mut() = load_sig.clone();
+                        true
+                    } else {
+                        false
                     }
-                    if let Some(s0) = sl.get("start_pct").and_then(|v| v.as_f64()) {
-                        patch.insert("start_pct".to_string(), json!({ "default": s0.clamp(0.0, 99.0) }));
-                    }
-                    if let Some(s1) = sl.get("end_pct").and_then(|v| v.as_f64()) {
-                        patch.insert("end_pct".to_string(), json!({ "default": s1.clamp(1.0, 100.0) }));
-                    }
-                    if let Some(w) = sl.get("wall_thickness_mm").and_then(|v| v.as_f64()) {
-                        patch.insert("wall_thickness_mm".to_string(), json!({ "default": w.clamp(0.2, 10.0) }));
+                });
+                if need_load {
+                    if let Some(sl) = sleeves.get(tidx) {
+                        if let Some(k) = sl.get("kind").and_then(|v| v.as_str()) {
+                            if !k.starts_with("shared_") {
+                                set_both(&mut patch, "sleeve_kind", json!(k));
+                            }
+                        }
+                        let col = sl.get("color").and_then(|v| v.as_str()).unwrap_or("auto");
+                        set_both(&mut patch, "sleeve_color", json!(col));
+                        if let Some(s0) = sl.get("start_pct").and_then(|v| v.as_f64()) {
+                            set_both(&mut patch, "start_pct", json!(s0.clamp(0.0, 99.0)));
+                        }
+                        if let Some(s1) = sl.get("end_pct").and_then(|v| v.as_f64()) {
+                            set_both(&mut patch, "end_pct", json!(s1.clamp(1.0, 100.0)));
+                        }
+                        if let Some(w) = sl.get("wall_thickness_mm").or_else(|| sl.get("wall_mm")).and_then(|v| v.as_f64()) {
+                            set_both(&mut patch, "wall_thickness_mm", json!(w.clamp(0.2, 10.0)));
+                        }
+                        let lm = sl.get("tie_layout_mode").and_then(|v| v.as_str()).unwrap_or("pitch");
+                        set_both(&mut patch, "tie_layout_mode", json!(lm));
+                        let pitch = sl.get("add_ties_pitch_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        set_both(&mut patch, "add_ties_pitch_mm", json!(pitch.clamp(0.0, 500.0)));
+                        let tc = sl.get("tie_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if tc > 0 {
+                            set_both(&mut patch, "tie_count", json!(tc.clamp(1, 50)));
+                        }
+                        let tw = sl.get("tie_width_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        set_both(&mut patch, "tie_width_mm", json!(tw.clamp(0.0, 50.0)));
+                        let tt = sl.get("tie_thickness_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        set_both(&mut patch, "tie_thickness_mm", json!(tt.clamp(0.0, 10.0)));
+                        let ah = sl.get("add_tie_head").and_then(|v| v.as_bool()).unwrap_or(true);
+                        set_both(&mut patch, "add_tie_head", json!(ah));
+                        let ha = sl.get("tie_head_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        set_both(&mut patch, "tie_head_angle_deg", json!(ha.clamp(0.0, 360.0)));
                     }
                 }
             }
+        } else {
+            LAST_SLEEVE_LOAD_SIG.with(|c| c.borrow_mut().clear());
         }
 
         let msg = match action {
             "replace" => {
                 if sleeves.is_empty() {
                     format!("{hid} (Ø{od:.1}mm) | 교체할 기존 피복이 없습니다. 먼저 피복을 추가하세요.")
-                } else if let Some(cidx) = clicked_sl {
-                    format!("{hid} | 클릭한 피복 #{} 교체 준비 · {sl_summary} → 규격·구간 수정 후 [확인]", cidx + 1)
+                } else if let Some(tidx) = eff_idx_opt {
+                    format!("{hid} | 피복 #{} 선택됨 · {sl_summary} → 색상만 바꾸면 형상 재생성 없이 즉시 반영!", tidx + 1)
                 } else {
-                    format!("{hid} | {sl_summary} → 교체할 번호 지정(0=최근) 후 [확인]")
+                    format!("{hid} | {sl_summary} → 교체할 피복 선택 후 [피복 적용]")
                 }
             }
             "delete" => {
                 if sleeves.is_empty() {
                     format!("{hid} | 삭제할 보호 피복이 없습니다.")
-                } else if let Some(cidx) = clicked_sl {
-                    format!("{hid} | 클릭한 피복 #{}만 삭제 (전선은 유지) · {sl_summary}", cidx + 1)
+                } else if let Some(tidx) = eff_idx_opt {
+                    format!("{hid} | 피복 #{}만 삭제 (전선은 유지) · {sl_summary}", tidx + 1)
                 } else {
-                    format!("{hid} | {sl_summary} → 삭제할 번호 지정(0=최근) 후 [확인] (전선은 유지)")
+                    format!("{hid} | {sl_summary} → 삭제할 피복 선택 후 [확인] (전선은 유지)")
                 }
             }
             "delete_all" => {
@@ -487,6 +904,7 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
             patch.insert("sleeve_index".to_string(), json!({ "hint": sl_hint }));
         }
     } else {
+        LAST_SLEEVE_LOAD_SIG.with(|c| c.borrow_mut().clear());
         let hint = match action {
             "replace" | "delete" => format!("수정·삭제할 피복(또는 해당 전선)을 뷰포트에서 클릭하세요 (저장됨 {}개)", map.len()),
             "delete_all" => format!("피복을 모두 지울 전선을 뷰포트에서 클릭하세요 (저장됨 {}개)", map.len()),
@@ -663,11 +1081,13 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
         if sleeves_len == 0 {
             return Err(invalid_input("target_harness", format!("{hid}에 삭제할 보호 피복이 없습니다.")));
         }
-        let target_idx = if p.sleeve_index > 0 {
-            ((p.sleeve_index as usize) - 1).min(sleeves_len - 1)
-        } else {
-            find_clicked_sleeve_index(&p.target_harness, &rec).unwrap_or(sleeves_len - 1)
-        };
+        let target_idx = resolve_sleeve_target_idx(
+            &p.sleeve_target,
+            p.sleeve_index,
+            &p.target_harness,
+            &rec,
+            sleeves_len,
+        );
         let (del_cnt, feats_del, bodies_del) = remove_sleeve_entries(&hid, &mut rec, &[target_idx], in_preview);
         let rem = rec.get("sleeves").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
         log_msg(
@@ -687,15 +1107,92 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
         .to_string());
     }
 
-    // 2) 기존 보호 피복 수정/교체 (`replace`): 기존 대상 피복 정리 후 새 규격·구간으로 즉시 재생성
+    // 2) 기존 보호 피복 수정/교체 (`replace`):
+    //    - 색상만 변경한 경우 형상 삭제·재생성 없이 `appearance.assign` 즉시 반영 (shared_* 포함!)
+    //    - 규격·구간·타이 옵션 변경 시 기존 대상 피복 정리 후 즉시 재생성
     let mut replaced_idx_1based: Option<usize> = None;
     let mut replaced_feats_deleted = 0usize;
     if p.action == "replace" && sleeves_len > 0 {
-        let target_idx = if p.sleeve_index > 0 {
-            ((p.sleeve_index as usize) - 1).min(sleeves_len - 1)
-        } else {
-            find_clicked_sleeve_index(&p.target_harness, &rec).unwrap_or(sleeves_len - 1)
-        };
+        let target_idx = resolve_sleeve_target_idx(
+            &p.sleeve_target,
+            p.sleeve_index,
+            &p.target_harness,
+            &rec,
+            sleeves_len,
+        );
+        if let Some(old_sl) = rec.get("sleeves").and_then(|v| v.as_array()).and_then(|a| a.get(target_idx)).cloned() {
+            let old_kind = old_sl.get("kind").and_then(|v| v.as_str()).unwrap_or("heat_shrink");
+            let old_col = old_sl.get("color").and_then(|v| v.as_str()).unwrap_or("auto");
+            let old_s0 = old_sl.get("start_pct").and_then(|v| v.as_f64()).unwrap_or(10.0);
+            let old_s1 = old_sl.get("end_pct").and_then(|v| v.as_f64()).unwrap_or(90.0);
+            let old_wall = old_sl.get("wall_thickness_mm").or_else(|| old_sl.get("wall_mm")).and_then(|v| v.as_f64()).unwrap_or(1.2);
+            let old_lm = old_sl.get("tie_layout_mode").and_then(|v| v.as_str()).unwrap_or("pitch");
+            let old_pitch = old_sl.get("add_ties_pitch_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let old_tc = old_sl.get("tie_count").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let old_tw = old_sl.get("tie_width_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let old_tt = old_sl.get("tie_thickness_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let old_ah = old_sl.get("add_tie_head").and_then(|v| v.as_bool()).unwrap_or(true);
+            let old_ha = old_sl.get("tie_head_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let new_lo = p.start_pct.clamp(0.0, 99.0);
+            let new_hi = p.end_pct.clamp(new_lo + 1.0, 100.0);
+            let new_wall = p.wall_thickness_mm.clamp(0.2, 10.0);
+            let is_shared = old_kind.starts_with("shared_");
+            let geom_same = is_shared
+                || (old_kind == p.sleeve_kind
+                    && (old_s0 - new_lo).abs() < 0.05
+                    && (old_s1 - new_hi).abs() < 0.05
+                    && (old_wall - new_wall).abs() < 0.02
+                    && old_lm == p.tie_layout_mode
+                    && (old_pitch - p.add_ties_pitch_mm).abs() < 0.05
+                    && (old_lm != "count" || old_tc == p.tie_count)
+                    && (old_tw - p.tie_width_mm).abs() < 0.02
+                    && (old_tt - p.tie_thickness_mm).abs() < 0.02
+                    && old_ah == p.add_tie_head
+                    && (old_ha - p.tie_head_angle_deg).abs() < 0.1);
+            if geom_same {
+                let all_bodies: Vec<String> = rec
+                    .get("all_bodies")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let target_bodies = sleeve_entry_bodies(&old_sl, &all_bodies);
+                let eff_kind_for_col = old_kind.strip_prefix("shared_").unwrap_or(old_kind);
+                let (_tag, default_hex, label_ko) = sleeve_style(eff_kind_for_col);
+                let color_hex = crate::specs::resolve_swatch_color_hex(&p.sleeve_color).unwrap_or(default_hex);
+                if !target_bodies.is_empty() {
+                    let _ = run_cmd("appearance.assign", json!({ "bodies": target_bodies, "color": color_hex }));
+                }
+                if !in_preview {
+                    if let Some(arr) = rec.get_mut("sleeves").and_then(|v| v.as_array_mut()) {
+                        if let Some(entry) = arr.get_mut(target_idx) {
+                            entry["color"] = json!(p.sleeve_color);
+                        }
+                    }
+                    save_harness_record_inner(&hid, rec, in_preview);
+                }
+                log_msg(
+                    Level::Info,
+                    &format!(
+                        "[Harness-Sleeve] {hid} 피복 #{}({label_ko}) 색상 즉시 변경: {old_col} -> {} ({color_hex}, {}바디 유지)",
+                        target_idx + 1,
+                        p.sleeve_color,
+                        target_bodies.len()
+                    ),
+                );
+                return Ok(json!({
+                    "status": "ok",
+                    "mode": "update_sleeve_color",
+                    "harness_id": hid,
+                    "replaced_index": target_idx + 1,
+                    "sleeve_kind": old_kind,
+                    "sleeve_color": p.sleeve_color,
+                    "color_hex": color_hex,
+                    "bodies": target_bodies,
+                    "rebuilt": false
+                })
+                .to_string());
+            }
+        }
         let (_, fdel, _) = remove_sleeve_entries(&hid, &mut rec, &[target_idx], in_preview);
         replaced_idx_1based = Some(target_idx + 1);
         replaced_feats_deleted = fdel;
@@ -742,11 +1239,12 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
 
     if p.sleeve_kind == "spiral_wrap" {
         let req_body = format!("{hid}_{tag}_R{run_id}");
+        let spiral_pitch = (base_od * 1.15).clamp(8.0, 22.0);
         let (spiral_body, mut new_feats, new_sketches) =
             crate::route_edit_mod::build_helical_spiral_wrap_body(
                 &span_pts,
                 base_od,
-                (base_od * 1.15).clamp(8.0, 22.0),
+                spiral_pitch,
                 color_hex,
                 &req_body,
                 &sk_name,
@@ -766,12 +1264,19 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             "color": p.sleeve_color,
             "start_pct": lo_pct,
             "end_pct": hi_pct,
+            "start_mm": (s0 * 10.0).round() / 10.0,
+            "end_mm": (s1 * 10.0).round() / 10.0,
+            "length_mm": ((s1 - s0) * 10.0).round() / 10.0,
+            "wall_thickness_mm": wall,
             "wall_mm": wall,
+            "od_mm": sleeve_od,
             "sleeve_od_mm": sleeve_od,
+            "pitch_mm": spiral_pitch,
             "body": spiral_body,
             "bodies": new_bodies,
             "features": new_feats,
-            "sketches": new_sketches
+            "sketches": new_sketches,
+            "tie_count": 0
         });
         sleeves.push(entry_val);
         let mut all_b: Vec<String> = rec
@@ -836,6 +1341,7 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
     let mut tie_bodies: Vec<String> = Vec::new();
     let sleeve_body: String;
 
+    let mut tie_band_count = 0usize;
     if p.sleeve_kind == "panel_grommet" {
         // 패널 관통 고무 그로밋: 데이텀 평면 없이 Bishop 프레임 위 양측 플랜지 + 중앙 넥 이중 단차 칼라 배치
         let grom_od = (base_od + 2.0 * wall.max(2.5)).max(base_od + 6.0);
@@ -874,33 +1380,58 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             .unwrap_or_else(|| format!("{hid}_Grommet_R{run_id}"));
         let _ = grom_od;
     } else if matches!(p.sleeve_kind.as_str(), "spot_tape_pitch" | "ties_only") {
-        // 일정 간격 스팟 테이핑 또는 케이블타이만 단독 배치 (데이텀·불필요 3D 경로 스케치 미생성)
-        let pitch = if p.add_ties_pitch_mm >= 15.0 { p.add_ties_pitch_mm } else { 80.0 };
+        // 일정 간격/개수 스팟 테이핑 또는 케이블타이(스트랩 + 잠금 헤드 블록 + 꼬리 팁) 단독 배치
         let is_tape = p.sleeve_kind == "spot_tape_pitch";
-        let band_w = if is_tape { 15.0 } else { 4.5 };
-        let band_th = if is_tape { 0.8 } else { 1.6 };
+        let (band_w, band_th) = resolve_tie_dims(&p.sleeve_kind, p.tie_width_mm, p.tie_thickness_mm);
         let span_len = (s1 - s0).max(0.0);
-        let n_bands = ((span_len / pitch).floor() as usize).clamp(2, 10);
-        for i in 0..n_bands {
+        let fracs = resolve_tie_fracs(
+            span_len,
+            &p.tie_layout_mode,
+            p.add_ties_pitch_mm,
+            p.tie_count,
+            Some(80.0),
+        );
+        for (i, frac) in fracs.iter().copied().enumerate() {
             if span_samples.len() < 2 {
                 break;
             }
-            let frac = 0.06 + 0.88 * (i as f64) / ((n_bands - 1) as f64);
             let (origin, _t, u, v) =
                 eval_curve_frame(&span_samples, &span_cum_s, &span_frames, span_total * frac);
             let b_nm = format!("{hid}_{tag}_R{run_id}_{}", i + 1);
-            if let Ok((tb, tfeats, tsks)) = attach_collar_on_frame_tracked(
+            if is_tape {
+                if let Ok((tb, tfeats, tsks)) = attach_collar_on_frame_tracked(
+                    origin,
+                    u,
+                    v,
+                    base_od,
+                    band_w,
+                    band_th,
+                    &b_nm,
+                ) {
+                    let _ = run_cmd("appearance.assign", json!({ "bodies": [&tb], "color": color_hex }));
+                    tie_bodies.push(tb.clone());
+                    new_bodies.push(tb);
+                    tie_band_count += 1;
+                    for f in tfeats { push_unique_u64(&mut new_feats, f); }
+                    for s in tsks { push_unique_val(&mut new_sketches, &s); }
+                }
+            } else if let Ok((tbs, tfeats, tsks)) = attach_cable_tie_on_frame_tracked(
                 origin,
                 u,
                 v,
                 base_od,
                 band_w,
                 band_th,
+                p.add_tie_head,
+                p.tie_head_angle_deg,
+                color_hex,
                 &b_nm,
             ) {
-                let _ = run_cmd("appearance.assign", json!({ "bodies": [&tb], "color": color_hex }));
-                tie_bodies.push(tb.clone());
-                new_bodies.push(tb);
+                for tb in tbs {
+                    tie_bodies.push(tb.clone());
+                    new_bodies.push(tb);
+                }
+                tie_band_count += 1;
                 for f in tfeats { push_unique_u64(&mut new_feats, f); }
                 for s in tsks { push_unique_val(&mut new_sketches, &s); }
             }
@@ -988,26 +1519,37 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             push_unique_u64(&mut new_feats, fid);
         }
 
-        // 선택: 지정 피치 간격으로 케이블타이 배치 (데이텀 평면 미생성)
-        if p.add_ties_pitch_mm >= 15.0 && span_samples.len() >= 2 {
-            let span_len = (s1 - s0).max(0.0);
-            let n_ties = ((span_len / p.add_ties_pitch_mm).floor() as usize).clamp(2, 8);
-            for i in 0..n_ties {
-                let frac = 0.08 + 0.84 * (i as f64) / ((n_ties - 1) as f64);
+        // 선택: 지정 피치/개수로 케이블타이(스트랩 + 잠금 헤드 블록 + 꼬리 팁) 배치 (데이텀 평면 미생성)
+        let span_len = (s1 - s0).max(0.0);
+        let fracs = resolve_tie_fracs(
+            span_len,
+            &p.tie_layout_mode,
+            p.add_ties_pitch_mm,
+            p.tie_count,
+            None,
+        );
+        if !fracs.is_empty() && span_samples.len() >= 2 {
+            let (tw, tt) = resolve_tie_dims("ties_only", p.tie_width_mm, p.tie_thickness_mm);
+            for (i, frac) in fracs.iter().copied().enumerate() {
                 let (origin, _t, u, v) =
                     eval_curve_frame(&span_samples, &span_cum_s, &span_frames, span_total * frac);
-                if let Ok((tb, tfeats, tsks)) = attach_collar_on_frame_tracked(
+                if let Ok((tbs, tfeats, tsks)) = attach_cable_tie_on_frame_tracked(
                     origin,
                     u,
                     v,
                     sleeve_od,
-                    4.5,
-                    1.4,
+                    tw,
+                    tt,
+                    p.add_tie_head,
+                    p.tie_head_angle_deg,
+                    "#1a1c1e",
                     &format!("{sleeve_body}_Tie{}", i + 1),
                 ) {
-                    let _ = run_cmd("appearance.assign", json!({ "bodies": [&tb], "color": "#1a1c1e" }));
-                    tie_bodies.push(tb.clone());
-                    new_bodies.push(tb);
+                    for tb in tbs {
+                        tie_bodies.push(tb.clone());
+                        new_bodies.push(tb);
+                    }
+                    tie_band_count += 1;
                     for f in tfeats {
                         push_unique_u64(&mut new_feats, f);
                     }
@@ -1059,6 +1601,7 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
         sleeves.push(json!({
             "kind": p.sleeve_kind,
             "label": label_ko,
+            "color": p.sleeve_color,
             "body": sleeve_body,
             "bodies": new_bodies,
             "features": new_feats,
@@ -1070,7 +1613,13 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             "start_mm": (s0 * 10.0).round() / 10.0,
             "end_mm": (s1 * 10.0).round() / 10.0,
             "length_mm": ((s1 - s0) * 10.0).round() / 10.0,
-            "tie_count": tie_bodies.len()
+            "tie_layout_mode": p.tie_layout_mode,
+            "add_ties_pitch_mm": p.add_ties_pitch_mm,
+            "tie_count": if p.tie_layout_mode == "count" && p.tie_count > 0 { p.tie_count as usize } else { tie_band_count },
+            "tie_width_mm": p.tie_width_mm,
+            "tie_thickness_mm": p.tie_thickness_mm,
+            "add_tie_head": p.add_tie_head,
+            "tie_head_angle_deg": p.tie_head_angle_deg
         }));
         rec["all_bodies"] = json!(all_bodies);
         rec["owned_features"] = json!(owned_feats);
@@ -2148,12 +2697,43 @@ pub(crate) fn rebuild_sleeves_on_path(
 
     for (idx, sl) in old_sleeves.iter().enumerate() {
         let kind = sl.get("kind").and_then(|v| v.as_str()).unwrap_or("heat_shrink");
-        let (tag, color_hex, label_ko) = sleeve_style(kind);
+
+        // v1.3.6: 다중 배선 공통 구간 드레싱(`shared_*`)은 단일 배선 경로 수정 시 열수축 튜브로 덮어쓰지 않고 그대로 보존
+        if kind.starts_with("shared_") {
+            if let Some(arr) = sl.get("bodies").and_then(|v| v.as_array()) {
+                for b in arr.iter().filter_map(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    if !bodies.iter().any(|x| x == b) {
+                        bodies.push(b.to_string());
+                    }
+                }
+            }
+            if let Some(arr) = sl.get("features").and_then(|v| v.as_array()) {
+                for f in arr.iter().filter_map(|x| x.as_u64()) {
+                    push_unique_u64(&mut feats, f);
+                }
+            }
+            if let Some(arr) = sl.get("sketches").and_then(|v| v.as_array()) {
+                for s in arr {
+                    push_unique_val(&mut sketches, s);
+                }
+            }
+            updated_sleeves.push(sl.clone());
+            continue;
+        }
+
+        let (tag, default_color_hex, label_ko) = sleeve_style(kind);
+        let saved_color = sl.get("color").and_then(|v| v.as_str()).unwrap_or("auto");
+        let color_hex = crate::specs::resolve_swatch_color_hex(saved_color).unwrap_or(default_color_hex);
         let wall = sl
             .get("wall_thickness_mm")
+            .or_else(|| sl.get("wall_mm"))
             .and_then(|v| v.as_f64())
             .unwrap_or_else(|| {
-                let prev_od = sl.get("od_mm").and_then(|v| v.as_f64()).unwrap_or(bundle_od + 2.4);
+                let prev_od = sl
+                    .get("od_mm")
+                    .or_else(|| sl.get("sleeve_od_mm"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(bundle_od + 2.4);
                 ((prev_od - bundle_od) * 0.5).clamp(0.4, 5.0)
             })
             .clamp(0.2, 10.0);
@@ -2173,6 +2753,13 @@ pub(crate) fn rebuild_sleeves_on_path(
                 if old_total_len > 1.0 { (s1 / old_total_len * 100.0).clamp(lo_pct + 1.0, 100.0) } else { 90.0 }
             })
             .clamp(lo_pct + 1.0, 100.0);
+        let tie_layout_mode = sl.get("tie_layout_mode").and_then(|v| v.as_str()).unwrap_or("pitch");
+        let saved_pitch_mm = sl.get("add_ties_pitch_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let saved_tie_count = sl.get("tie_count").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let saved_tie_w = sl.get("tie_width_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let saved_tie_t = sl.get("tie_thickness_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let saved_add_head = sl.get("add_tie_head").and_then(|v| v.as_bool()).unwrap_or(true);
+        let saved_head_ang = sl.get("tie_head_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
 
         let s0 = total_len * (lo_pct / 100.0);
         let s1 = total_len * (hi_pct / 100.0);
@@ -2188,85 +2775,236 @@ pub(crate) fn rebuild_sleeves_on_path(
             continue;
         }
         let sleeve_od = bundle_od + 2.0 * wall;
+        let span_kind = if use_ctrl_spline { "control_spline_3d" } else { "auto_spline_3d" };
+        let (span_samples, span_cum_s) = sample_centerline_for_kind(&span_pts, span_kind);
+        let span_frames = compute_bishop_frames(&span_samples);
+        let span_total = span_cum_s.last().copied().unwrap_or(0.0);
         let sk_name = format!("Harness3D_R{run_id}_{tag}_Slv{}Sk", idx + 1);
-        let Ok(sk_res) = run_cmd("sketch.create3d", json!({ "name": sk_name })) else { continue };
-        let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
-        let draw_r = if span_pts.len() == 2 || is_sleeve_collinear(&span_pts, 0.05) {
-            let line_pts = vec![
-                json!([span_pts[0][0], span_pts[0][1], span_pts[0][2]]),
-                json!([span_pts[span_pts.len() - 1][0], span_pts[span_pts.len() - 1][1], span_pts[span_pts.len() - 1][2]]),
-            ];
-            run_cmd("sketch.line3d", json!({ "points": line_pts }))
-        } else if use_ctrl_spline {
-            let pts_json: Vec<Value> = span_pts.iter().map(|pt| json!([pt[0], pt[1], pt[2]])).collect();
-            run_cmd("sketch.spline3d.control_point", json!({ "points": pts_json }))
-        } else {
-            let pts_json: Vec<Value> = span_pts.iter().map(|pt| json!([pt[0], pt[1], pt[2]])).collect();
-            run_cmd("sketch.spline3d", json!({ "points": pts_json }))
-        };
-        let fin_r = run_cmd("sketch.finish", json!({}));
-        let (Ok(crv), Ok(fin)) = (draw_r, fin_r) else { continue };
-        if sk_ref.is_string() {
-            if let Some(id) = extract_scalar_sketch_ref(&fin).filter(|v| v.is_number()) {
-                sk_ref = id;
+
+        let mut sl_bodies: Vec<String> = Vec::new();
+        let mut sl_feats: Vec<u64> = Vec::new();
+        let mut sl_sks: Vec<Value> = Vec::new();
+        let mut rebuilt_tie_count = saved_tie_count as usize;
+        let mut extra_spiral_pitch: Option<f64> = None;
+
+        if kind == "spiral_wrap" {
+            let req_body = format!("{hid}_{tag}_R{run_id}_{}", idx + 1);
+            let sp_pitch = sl
+                .get("pitch_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or_else(|| (bundle_od * 1.15).clamp(8.0, 22.0));
+            extra_spiral_pitch = Some(sp_pitch);
+            let Ok((sb, sf, ssk)) = crate::route_edit_mod::build_helical_spiral_wrap_body(
+                &span_pts,
+                bundle_od,
+                sp_pitch,
+                color_hex,
+                &req_body,
+                &sk_name,
+            ) else {
+                continue;
+            };
+            sl_bodies.push(sb);
+            for f in sf { push_unique_u64(&mut sl_feats, f); }
+            for s in ssk { push_unique_val(&mut sl_sks, &s); }
+        } else if kind == "panel_grommet" {
+            for (gi, (t_loc, w_col, th_col, suffix)) in [
+                (0.08_f64, 3.0_f64, wall.max(3.5), "FlangeA"),
+                (0.18_f64, 4.0_f64, wall.max(1.8), "Neck"),
+                (0.28_f64, 3.0_f64, wall.max(3.5), "FlangeB"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                if span_samples.len() >= 2 {
+                    let (origin, _t, u, v) =
+                        eval_curve_frame(&span_samples, &span_cum_s, &span_frames, span_total * (*t_loc));
+                    if let Ok((gb, gf, gs)) = attach_collar_on_frame_tracked(
+                        origin,
+                        u,
+                        v,
+                        bundle_od,
+                        *w_col,
+                        *th_col,
+                        &format!("{hid}_Grommet_R{run_id}_{}_{suffix}_{}", idx + 1, gi + 1),
+                    ) {
+                        let _ = run_cmd("appearance.assign", json!({ "bodies": [&gb], "color": color_hex }));
+                        sl_bodies.push(gb);
+                        for f in gf { push_unique_u64(&mut sl_feats, f); }
+                        for s in gs { push_unique_val(&mut sl_sks, &s); }
+                    }
+                }
             }
-        }
-        let curves = extract_created_curves_3d(&crv);
-        let req_body = format!("{hid}_{tag}_R{run_id}_{}", idx + 1);
-        let pipe_try = run_cmd(
-            "solid.pipe",
-            json!({
-                "path_sketch": sk_ref,
-                "path": curves,
-                "diameter": mm_expr(sleeve_od),
-                "wall": mm_expr(wall),
-                "operation": "new",
-                "name": format!("{req_body} Pipe"),
-                "body_name": req_body
-            }),
-        )
-        .or_else(|_| {
-            run_cmd(
+            if sl_bodies.is_empty() {
+                continue;
+            }
+        } else if matches!(kind, "spot_tape_pitch" | "ties_only") {
+            let is_tape = kind == "spot_tape_pitch";
+            let (band_w, band_th) = resolve_tie_dims(kind, saved_tie_w, saved_tie_t);
+            let fracs = resolve_tie_fracs(
+                (s1 - s0).max(0.0),
+                tie_layout_mode,
+                saved_pitch_mm,
+                saved_tie_count,
+                Some(80.0),
+            );
+            rebuilt_tie_count = 0;
+            for (bi, frac) in fracs.iter().copied().enumerate() {
+                if span_samples.len() < 2 {
+                    break;
+                }
+                let (origin, _t, u, v) =
+                    eval_curve_frame(&span_samples, &span_cum_s, &span_frames, span_total * frac);
+                let b_nm = format!("{hid}_{tag}_R{run_id}_{}_{}", idx + 1, bi + 1);
+                if is_tape {
+                    if let Ok((tb, tfeats, tsks)) = attach_collar_on_frame_tracked(
+                        origin, u, v, bundle_od, band_w, band_th, &b_nm,
+                    ) {
+                        let _ = run_cmd("appearance.assign", json!({ "bodies": [&tb], "color": color_hex }));
+                        sl_bodies.push(tb);
+                        rebuilt_tie_count += 1;
+                        for f in tfeats { push_unique_u64(&mut sl_feats, f); }
+                        for s in tsks { push_unique_val(&mut sl_sks, &s); }
+                    }
+                } else if let Ok((tbs, tfeats, tsks)) = attach_cable_tie_on_frame_tracked(
+                    origin,
+                    u,
+                    v,
+                    bundle_od,
+                    band_w,
+                    band_th,
+                    saved_add_head,
+                    saved_head_ang,
+                    color_hex,
+                    &b_nm,
+                ) {
+                    for tb in tbs { sl_bodies.push(tb); }
+                    rebuilt_tie_count += 1;
+                    for f in tfeats { push_unique_u64(&mut sl_feats, f); }
+                    for s in tsks { push_unique_val(&mut sl_sks, &s); }
+                }
+            }
+            if sl_bodies.is_empty() {
+                continue;
+            }
+        } else {
+            let Ok(sk_res) = run_cmd("sketch.create3d", json!({ "name": sk_name })) else { continue };
+            let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
+            let draw_r = if span_pts.len() == 2 || is_sleeve_collinear(&span_pts, 0.05) {
+                let line_pts = vec![
+                    json!([span_pts[0][0], span_pts[0][1], span_pts[0][2]]),
+                    json!([span_pts[span_pts.len() - 1][0], span_pts[span_pts.len() - 1][1], span_pts[span_pts.len() - 1][2]]),
+                ];
+                run_cmd("sketch.line3d", json!({ "points": line_pts }))
+            } else if use_ctrl_spline {
+                let pts_json: Vec<Value> = span_pts.iter().map(|pt| json!([pt[0], pt[1], pt[2]])).collect();
+                run_cmd("sketch.spline3d.control_point", json!({ "points": pts_json }))
+            } else {
+                let pts_json: Vec<Value> = span_pts.iter().map(|pt| json!([pt[0], pt[1], pt[2]])).collect();
+                run_cmd("sketch.spline3d", json!({ "points": pts_json }))
+            };
+            let fin_r = run_cmd("sketch.finish", json!({}));
+            let (Ok(crv), Ok(fin)) = (draw_r, fin_r) else { continue };
+            if sk_ref.is_string() {
+                if let Some(id) = extract_scalar_sketch_ref(&fin).filter(|v| v.is_number()) {
+                    sk_ref = id;
+                }
+            }
+            let curves = extract_created_curves_3d(&crv);
+            let req_body = format!("{hid}_{tag}_R{run_id}_{}", idx + 1);
+            let pipe_try = run_cmd(
                 "solid.pipe",
                 json!({
                     "path_sketch": sk_ref,
                     "path": curves,
                     "diameter": mm_expr(sleeve_od),
+                    "wall": mm_expr(wall),
                     "operation": "new",
                     "name": format!("{req_body} Pipe"),
                     "body_name": req_body
                 }),
             )
-        });
-        let Ok(pr) = pipe_try else {
-            continue;
-        };
-        let sb = pr
-            .get("created_bodies")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|v| v.as_str())
-            .unwrap_or(&req_body)
-            .to_string();
-        let _ = run_cmd("appearance.assign", json!({ "bodies": [&sb], "color": color_hex }));
-        let mut sl_feats: Vec<u64> = Vec::new();
-        if let Some(sid) = sk_ref.as_u64() {
-            push_unique_u64(&mut feats, sid);
-            push_unique_u64(&mut sl_feats, sid);
+            .or_else(|_| {
+                run_cmd(
+                    "solid.pipe",
+                    json!({
+                        "path_sketch": sk_ref,
+                        "path": curves,
+                        "diameter": mm_expr(sleeve_od),
+                        "operation": "new",
+                        "name": format!("{req_body} Pipe"),
+                        "body_name": req_body
+                    }),
+                )
+            });
+            let Ok(pr) = pipe_try else {
+                continue;
+            };
+            let sb = pr
+                .get("created_bodies")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .unwrap_or(&req_body)
+                .to_string();
+            let _ = run_cmd("appearance.assign", json!({ "bodies": [&sb], "color": color_hex }));
+            if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut sl_feats, sid); }
+            if let Some(fid) = pr.get("feature").and_then(|v| v.as_u64()) { push_unique_u64(&mut sl_feats, fid); }
+            push_unique_val(&mut sl_sks, &sk_ref);
+            sl_bodies.push(sb.clone());
+
+            // 피복 위 추가 케이블타이도 경로 수정 후 동일한 간격·개수·헤드 디테일로 재생성
+            let fracs = resolve_tie_fracs(
+                (s1 - s0).max(0.0),
+                tie_layout_mode,
+                saved_pitch_mm,
+                saved_tie_count,
+                None,
+            );
+            rebuilt_tie_count = 0;
+            if !fracs.is_empty() && span_samples.len() >= 2 {
+                let (tw, tt) = resolve_tie_dims("ties_only", saved_tie_w, saved_tie_t);
+                for (bi, frac) in fracs.iter().copied().enumerate() {
+                    let (origin, _t, u, v) =
+                        eval_curve_frame(&span_samples, &span_cum_s, &span_frames, span_total * frac);
+                    if let Ok((tbs, tfeats, tsks)) = attach_cable_tie_on_frame_tracked(
+                        origin,
+                        u,
+                        v,
+                        sleeve_od,
+                        tw,
+                        tt,
+                        saved_add_head,
+                        saved_head_ang,
+                        "#1a1c1e",
+                        &format!("{sb}_Tie{}", bi + 1),
+                    ) {
+                        for tb in tbs { sl_bodies.push(tb); }
+                        rebuilt_tie_count += 1;
+                        for f in tfeats { push_unique_u64(&mut sl_feats, f); }
+                        for s in tsks { push_unique_val(&mut sl_sks, &s); }
+                    }
+                }
+            }
         }
-        if let Some(fid) = pr.get("feature").and_then(|v| v.as_u64()) {
-            push_unique_u64(&mut feats, fid);
-            push_unique_u64(&mut sl_feats, fid);
+
+        let primary_b = sl_bodies.first().cloned().unwrap_or_default();
+        for b in &sl_bodies {
+            if !bodies.contains(b) {
+                bodies.push(b.clone());
+            }
         }
-        push_unique_val(&mut sketches, &sk_ref);
-        bodies.push(sb.clone());
-        updated_sleeves.push(json!({
+        for &f in &sl_feats { push_unique_u64(&mut feats, f); }
+        for s in &sl_sks { push_unique_val(&mut sketches, s); }
+
+        let mut rec_obj = json!({
             "kind": kind,
             "label": label_ko,
-            "body": sb,
-            "bodies": [sb],
+            "color": saved_color,
+            "body": primary_b,
+            "bodies": sl_bodies,
             "features": sl_feats,
-            "sketches": [sk_ref],
+            "sketches": sl_sks,
             "od_mm": sleeve_od,
             "wall_thickness_mm": wall,
             "start_pct": lo_pct,
@@ -2274,8 +3012,20 @@ pub(crate) fn rebuild_sleeves_on_path(
             "start_mm": (s0 * 10.0).round() / 10.0,
             "end_mm": (s1 * 10.0).round() / 10.0,
             "length_mm": ((s1 - s0) * 10.0).round() / 10.0,
-            "tie_count": sl.get("tie_count").and_then(|v| v.as_u64()).unwrap_or(0)
-        }));
+            "tie_layout_mode": tie_layout_mode,
+            "add_ties_pitch_mm": saved_pitch_mm,
+            "tie_count": if tie_layout_mode == "count" && saved_tie_count > 0 { saved_tie_count as usize } else { rebuilt_tie_count },
+            "tie_width_mm": saved_tie_w,
+            "tie_thickness_mm": saved_tie_t,
+            "add_tie_head": saved_add_head,
+            "tie_head_angle_deg": saved_head_ang
+        });
+        if let Some(sp) = extra_spiral_pitch {
+            rec_obj["pitch_mm"] = json!(sp);
+            rec_obj["wall_mm"] = json!(wall);
+            rec_obj["sleeve_od_mm"] = json!(sleeve_od);
+        }
+        updated_sleeves.push(rec_obj);
     }
 
     (updated_sleeves, bodies, feats, sketches)
