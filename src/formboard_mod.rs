@@ -60,11 +60,15 @@ struct FormboardParams {
     create_3d_flat: bool,
     #[serde(default = "default_detail_3d_mode")]
     detail_3d_mode: String,
+    /// 3D 펼침을 SolidCraft 네이티브 `.sc` 새 파일로 추출 (`component.extract`)
     #[serde(default = "default_true")]
-    export_step: bool,
-    /// bom-export로 승인된 폴더의 실제 절대 경로 (예: D:\bom). 1회 입력 시 user-storage에 자동 기억
+    export_sc_file: bool,
+    /// 저장 위치 방식: "source_subfolder" (원본 하위 unfolded/ 자동) | "custom_dir" (지정 폴더 1회 입력·기억)
+    #[serde(default = "default_sc_save_loc")]
+    sc_save_location: String,
+    /// 지정 폴더 경로 (예: D:\bom). 1회 입력 시 user-storage에 자동 기억
     #[serde(default)]
-    step_output_dir: String,
+    sc_output_dir: String,
     #[serde(default)]
     keep_in_source_doc: bool,
     #[serde(default = "default_flat_offset_y")]
@@ -84,12 +88,14 @@ fn default_true() -> bool { true }
 fn default_detail_3d_mode() -> String { "full".to_string() }
 fn default_scale() -> f64 { 1.0 }
 fn default_flat_offset_y() -> f64 { -180.0 }
+fn default_sc_save_loc() -> String { "source_subfolder".to_string() }
 fn default_fb_output_mode() -> String { "write_all".to_string() }
 fn default_fb_prefix() -> String { "harness_unfolded".to_string() }
 
-const STEP_DIR_KEY: &str = "step_output_dir_v1";
+const SC_DIR_KEY: &str = "sc_output_dir_v1";
+const LEGACY_STEP_DIR_KEY: &str = "step_output_dir_v1";
 
-fn normalize_step_dir(raw: &str) -> String {
+fn normalize_abs_dir(raw: &str) -> String {
     let trimmed = raw
         .trim()
         .trim_matches('"')
@@ -103,7 +109,6 @@ fn normalize_step_dir(raw: &str) -> String {
     } else {
         trimmed
     };
-    // 절대 경로(Windows 드라이브/UNC 또는 Unix 루트)만 허용해 기본 작업경로 차단 방지
     let bytes = stripped.as_bytes();
     let is_win_abs = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
     let is_unc = stripped.starts_with("\\\\");
@@ -115,25 +120,57 @@ fn normalize_step_dir(raw: &str) -> String {
     }
 }
 
-fn load_saved_step_dir() -> String {
-    let Ok(Some(raw)) = host::user_storage_get(STEP_DIR_KEY) else {
-        return String::new();
-    };
-    let parsed = serde_json::from_str::<Value>(&raw)
-        .ok()
-        .and_then(|v| v.as_str().map(String::from))
-        .unwrap_or(raw);
-    normalize_step_dir(&parsed)
+fn load_saved_sc_dir() -> String {
+    for key in [SC_DIR_KEY, LEGACY_STEP_DIR_KEY] {
+        if let Ok(Some(raw)) = host::user_storage_get(key) {
+            let parsed = serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or(raw);
+            let norm = normalize_abs_dir(&parsed);
+            if !norm.is_empty() {
+                return norm;
+            }
+        }
+    }
+    String::new()
 }
 
-fn join_step_path(dir: &str, filename: &str) -> String {
+fn join_os_path(dir: &str, name: &str) -> String {
     let clean_dir = dir.trim_end_matches(['\\', '/']);
     let sep = if dir.contains('\\') || (dir.len() >= 2 && dir.as_bytes()[1] == b':') {
         '\\'
     } else {
         '/'
     };
-    format!("{clean_dir}{sep}{filename}")
+    format!("{clean_dir}{sep}{name}")
+}
+
+fn parent_dir_of_file(file_path: &str) -> Option<String> {
+    let s = file_path.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let idx = s.rfind(['\\', '/'])?;
+    let parent = if idx == 2 && s.as_bytes().get(1) == Some(&b':') {
+        &s[..3]
+    } else if idx == 0 {
+        &s[..1]
+    } else {
+        &s[..idx]
+    };
+    let norm = normalize_abs_dir(parent);
+    if norm.is_empty() { None } else { Some(norm) }
+}
+
+fn inspect_active_doc_parent_dir() -> Option<String> {
+    let doc = run_cmd("document.inspect", json!({ "timeline": "none", "bodies": "none" })).ok()?;
+    let raw_path = doc
+        .get("path")
+        .or_else(|| doc.get("file_path"))
+        .or_else(|| doc.get("file"))
+        .and_then(|v| v.as_str())?;
+    parent_dir_of_file(raw_path)
 }
 
 #[derive(Debug, Clone)]
@@ -1061,8 +1098,9 @@ pub(crate) fn update_formboard_dialog_fields(values_str: &str) -> Result<String,
     let include_children = vals.get("include_children").and_then(|v| v.as_bool()).unwrap_or(true);
     let unfold_mode = vals.get("unfold_mode").and_then(|v| v.as_str()).unwrap_or("3d_only");
     let detail_3d_mode = vals.get("detail_3d_mode").and_then(|v| v.as_str()).unwrap_or("full");
-    let export_step = vals.get("export_step").and_then(|v| v.as_bool()).unwrap_or(true);
-    let step_dir_in = vals.get("step_output_dir").and_then(|v| v.as_str()).unwrap_or("");
+    let export_sc = vals.get("export_sc_file").and_then(|v| v.as_bool()).unwrap_or(true);
+    let sc_save_loc = vals.get("sc_save_location").and_then(|v| v.as_str()).unwrap_or("source_subfolder");
+    let sc_dir_in = vals.get("sc_output_dir").and_then(|v| v.as_str()).unwrap_or("");
     let keep_in_source = vals.get("keep_in_source_doc").and_then(|v| v.as_bool()).unwrap_or(false);
     let map = load_harness_records();
 
@@ -1070,8 +1108,8 @@ pub(crate) fn update_formboard_dialog_fields(values_str: &str) -> Result<String,
     if action == "delete" {
         for fk in [
             "replace_existing", "include_all", "include_children", "target_harness", "harness_id",
-            "scale_factor", "unfold_mode", "detail_3d_mode", "export_step", "step_output_dir",
-            "keep_in_source_doc", "flat_offset_y_mm", "z_offset_mm",
+            "scale_factor", "unfold_mode", "detail_3d_mode", "export_sc_file", "sc_save_location",
+            "sc_output_dir", "keep_in_source_doc", "flat_offset_y_mm", "z_offset_mm",
             "include_sketch_text", "output_mode", "file_prefix",
         ] {
             patch.insert(fk.to_string(), json!({ "visible": false }));
@@ -1091,17 +1129,22 @@ pub(crate) fn update_formboard_dialog_fields(values_str: &str) -> Result<String,
         return Ok(Value::Object(patch).to_string());
     }
 
-    let saved_step_dir = load_saved_step_dir();
-    let eff_step_dir = if !step_dir_in.trim().is_empty() {
-        normalize_step_dir(step_dir_in)
+    let saved_sc_dir = load_saved_sc_dir();
+    let eff_custom_dir = if !sc_dir_in.trim().is_empty() {
+        normalize_abs_dir(sc_dir_in)
     } else {
-        if !saved_step_dir.is_empty() {
+        if !saved_sc_dir.is_empty() {
             patch.insert(
-                "step_output_dir".to_string(),
-                json!({ "default": saved_step_dir.clone(), "value": saved_step_dir }),
+                "sc_output_dir".to_string(),
+                json!({ "default": saved_sc_dir.clone(), "value": saved_sc_dir }),
             );
         }
-        saved_step_dir.clone()
+        saved_sc_dir.clone()
+    };
+    let doc_parent_dir = if sc_save_loc == "source_subfolder" {
+        inspect_active_doc_parent_dir()
+    } else {
+        None
     };
 
     let h_choices = crate::harness_mod::build_harness_dropdown_choices(&map, None, manual_id, 120);
@@ -1141,14 +1184,25 @@ pub(crate) fn update_formboard_dialog_fields(values_str: &str) -> Result<String,
         };
         let dest_lbl = if !want_3d_ui {
             "CAD 2D 스케치".to_string()
-        } else if !export_step {
+        } else if !export_sc {
             "원본 컴포넌트 유지".to_string()
-        } else if eff_step_dir.is_empty() {
-            "⚠ STEP 폴더 미입력(예: D:\\bom) → 원본 유지".to_string()
+        } else if sc_save_loc == "source_subfolder" {
+            if let Some(ref pd) = doc_parent_dir {
+                let sub = join_os_path(pd, "unfolded");
+                if keep_in_source {
+                    format!(".sc({sub}) + 링크 유지")
+                } else {
+                    format!(".sc({sub}) · 원본 정리")
+                }
+            } else {
+                "⚠ 원본 미저장 → 먼저 저장하거나 '지정 폴더' 선택".to_string()
+            }
+        } else if eff_custom_dir.is_empty() {
+            "⚠ 저장 폴더 미입력(예: D:\\bom) → 원본 유지".to_string()
         } else if keep_in_source {
-            format!("STEP({eff_step_dir}) + 원본 유지")
+            format!(".sc({eff_custom_dir}) + 링크 유지")
         } else {
-            format!("STEP({eff_step_dir}) · 원본 정리")
+            format!(".sc({eff_custom_dir}) · 원본 정리")
         };
         format!(
             "대상: 루트 {}개 (총 {}구간, {:.1}mm) | {mode_lbl} · {dest_lbl} + HTML·DXF·SVG",
@@ -2976,12 +3030,12 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
         sketch_ref = Some(sk_val);
     }
 
-    // 2) 선택: 3D 평면 펼침 솔리드 생성 + 별도 STEP 파일 자동 저장 + 원본 문서 정리
+    // 2) 선택: 3D 평면 펼침 솔리드 생성 + SolidCraft 네이티브 `.sc` 새 파일 추출(`component.extract`) + 원본 정리
     let prefix = sanitize_prefix(&p.file_prefix, "harness_unfolded");
-    let step_filename = if !p.include_all && trees.len() == 1 {
-        format!("{prefix}_{}.step", sanitize_prefix(&trees[0].harness_id, "cable"))
+    let sc_filename = if !p.include_all && trees.len() == 1 {
+        format!("{prefix}_{}.sc", sanitize_prefix(&trees[0].harness_id, "cable"))
     } else {
-        format!("{prefix}.step")
+        format!("{prefix}.sc")
     };
     let detail_full = p.detail_3d_mode != "light";
     let mut flat_3d_bodies: Vec<String> = Vec::new();
@@ -2989,26 +3043,43 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
     let mut flat_3d_features: Vec<u64> = Vec::new();
     let mut flat_3d_group: Option<u64> = None;
     let mut flat_3d_skipped = 0usize;
-    let mut step_exported = false;
-    let mut step_output_path = String::new();
+    let mut sc_exported = false;
+    let mut sc_output_path = String::new();
     let mut kept_in_source_doc = false;
     let mut written_files = Vec::new();
 
-    let norm_in_dir = normalize_step_dir(&p.step_output_dir);
-    let eff_step_dir = if !norm_in_dir.is_empty() {
+    let norm_in_dir = normalize_abs_dir(&p.sc_output_dir);
+    let eff_custom_dir = if !norm_in_dir.is_empty() {
         if !in_preview {
-            let _ = host::user_storage_set(STEP_DIR_KEY, &json!(norm_in_dir).to_string());
+            let _ = host::user_storage_set(SC_DIR_KEY, &json!(norm_in_dir).to_string());
         }
         norm_in_dir
     } else {
-        load_saved_step_dir()
+        load_saved_sc_dir()
+    };
+    let (target_dir_primary, target_dir_fallback): (Option<String>, Option<String>) = if p.export_sc_file {
+        if p.sc_save_location == "source_subfolder" {
+            if let Some(pd) = inspect_active_doc_parent_dir() {
+                (Some(join_os_path(&pd, "unfolded")), Some(pd))
+            } else if !eff_custom_dir.is_empty() {
+                (Some(eff_custom_dir), None)
+            } else {
+                (None, None)
+            }
+        } else if !eff_custom_dir.is_empty() {
+            (Some(eff_custom_dir), None)
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
     };
 
     if want_3d {
         let budget_3d = 195usize.saturating_sub(sketch_calls_used);
-        let export_ready = p.export_step && !eff_step_dir.is_empty();
+        let export_ready = p.export_sc_file && target_dir_primary.is_some();
         let export_only = export_ready && !p.keep_in_source_doc;
-        // 별도 STEP 파일 전용 저장 시 원점(0,0,0) 기준으로 깔끔하게 펼쳐 새 파일에서 바로 중앙 정렬
+        // 별도 .sc 파일 전용 추출 시 원점(0,0,0) 기준으로 깔끔하게 펼쳐 새 파일에서 바로 중앙 정렬
         let eff_offset_y = if export_only { 0.0 } else { p.flat_offset_y_mm };
         let eff_z = if export_only { 0.0 } else { p.z_offset_mm };
         let comp_name = if !p.include_all && trees.len() == 1 {
@@ -3017,9 +3088,9 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
             format!("Unfolded_All_R{run_id}")
         };
 
-        let (fb, fsk, ff, fg, skipped) = {
-            let _comp_scope = ComponentScope::enter(p.keep_in_source_doc || (p.export_step && !export_ready), &comp_name, in_preview);
-            build_3d_flat_unfolded_solids(
+        let (comp_id_opt, fb, fsk, ff, fg, skipped) = {
+            let scope = ComponentScope::enter(true, &comp_name, in_preview);
+            let res = build_3d_flat_unfolded_solids(
                 &segs,
                 scale,
                 eff_offset_y,
@@ -3029,7 +3100,10 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
                 in_preview,
                 budget_3d,
                 p.keep_in_source_doc,
-            )
+            );
+            let cid = scope.component_id.clone();
+            drop(scope);
+            (cid, res.0, res.1, res.2, res.3, res.4)
         };
         flat_3d_bodies = fb;
         flat_3d_sketches = fsk;
@@ -3037,50 +3111,71 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
         flat_3d_group = fg;
         flat_3d_skipped = skipped;
 
-        if p.export_step && !in_preview && !flat_3d_bodies.is_empty() {
-            if eff_step_dir.is_empty() {
-                log_msg(
-                    Level::Warn,
-                    "[Harness-Formboard] STEP 저장 폴더가 비어 있어 .step 내보내기를 건너뛰었습니다(예: D:\\bom 입력 시 1회 이후 자동 기억). 전개 형상은 원본 문서에 유지합니다.",
-                );
-            } else {
-                let full_path = join_step_path(&eff_step_dir, &step_filename);
-                let step_try = run_cmd(
-                    "file.export_step",
-                    json!({
-                        "path": full_path,
-                        "bodies": flat_3d_bodies,
-                        "structure": "products"
-                    }),
-                )
-                .or_else(|e| match e {
-                    PluginError::CommandFailed(_) => run_cmd(
-                        "file.export_step",
+        if p.export_sc_file && !in_preview && !flat_3d_bodies.is_empty() {
+            match (comp_id_opt.as_ref(), target_dir_primary.as_deref()) {
+                (Some(cid), Some(dir1)) => {
+                    let path1 = join_os_path(dir1, &sc_filename);
+                    let mut chosen_path = path1.clone();
+                    let extract_res = run_cmd(
+                        "component.extract",
                         json!({
-                            "path": full_path,
-                            "bodies": flat_3d_bodies
+                            "component": cid,
+                            "path": path1
                         }),
-                    ),
-                    other => Err(other),
-                });
-                match step_try {
-                    Ok(_) => {
-                        step_exported = true;
-                        step_output_path = full_path.clone();
-                        written_files.push(full_path);
+                    )
+                    .or_else(|e| match (e, target_dir_fallback.as_deref()) {
+                        (PluginError::CommandFailed(_), Some(dir_fb)) => {
+                            let path_fb = join_os_path(dir_fb, &sc_filename);
+                            chosen_path = path_fb.clone();
+                            run_cmd(
+                                "component.extract",
+                                json!({
+                                    "component": cid,
+                                    "path": path_fb
+                                }),
+                            )
+                        }
+                        (other, _) => Err(other),
+                    });
+                    match extract_res {
+                        Ok(_) => {
+                            sc_exported = true;
+                            sc_output_path = chosen_path.clone();
+                            written_files.push(chosen_path);
+                        }
+                        Err(e) => {
+                            log_msg(
+                                Level::Warn,
+                                &format!("[Harness-Formboard] 새 .sc 파일 추출 실패({chosen_path}): {e:?} -> 원본 문서에 {comp_name} 컴포넌트를 유지합니다."),
+                            );
+                        }
                     }
-                    Err(e) => {
-                        log_msg(
-                            Level::Warn,
-                            &format!("[Harness-Formboard] STEP 저장 실패({full_path}): {e:?} -> 원본 문서에 전개 바디를 유지합니다."),
-                        );
-                    }
+                }
+                (_, None) => {
+                    log_msg(
+                        Level::Warn,
+                        "[Harness-Formboard] 원본 파일이 아직 저장되지 않았거나 지정 폴더가 비어 있어 .sc 추출을 건너뛰고 원본 문서에 전개 컴포넌트를 유지합니다(우클릭 → 파일로 추출 가능).",
+                    );
+                }
+                (None, _) => {
+                    log_msg(
+                        Level::Warn,
+                        "[Harness-Formboard] 독립 컴포넌트를 만들지 못해 .sc 추출을 건너뛰고 원본 문서에 전개 형상을 유지합니다.",
+                    );
                 }
             }
         }
 
-        if step_exported && !p.keep_in_source_doc && !in_preview {
-            delete_temp_unfolded_items(&flat_3d_features, &flat_3d_bodies);
+        if sc_exported && !p.keep_in_source_doc && !in_preview {
+            let mut removed_comp = false;
+            if let Some(ref cid) = comp_id_opt {
+                if run_cmd("component.delete", json!({ "component": cid })).is_ok() {
+                    removed_comp = true;
+                }
+            }
+            if !removed_comp {
+                delete_temp_unfolded_items(&flat_3d_features, &flat_3d_bodies);
+            }
             kept_in_source_doc = false;
         } else if !flat_3d_bodies.is_empty() {
             kept_in_source_doc = true;
@@ -3151,8 +3246,8 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
             " | 3D평면펼침={}바디({}{}{})",
             flat_3d_bodies.len(),
             if detail_full { "풀3D" } else { "경량3D" },
-            if step_exported {
-                if kept_in_source_doc { ", STEP저장+원본유지" } else { ", STEP저장(원본정리)" }
+            if sc_exported {
+                if kept_in_source_doc { ", .sc저장+링크유지" } else { ", .sc저장(원본정리)" }
             } else {
                 ", 원본유지"
             },
@@ -3200,9 +3295,9 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
             p.unfold_mode.as_str()
         },
         "detail_3d_mode": p.detail_3d_mode,
-        "step_exported": step_exported,
-        "step_file": if step_exported { json!(step_output_path) } else { Value::Null },
-        "step_output_dir": if eff_step_dir.is_empty() { Value::Null } else { json!(eff_step_dir) },
+        "sc_exported": sc_exported,
+        "sc_file": if sc_exported { json!(sc_output_path) } else { Value::Null },
+        "sc_output_dir": target_dir_primary,
         "kept_in_source_doc": kept_in_source_doc,
         "sketch": sketch_ref,
         "flat_3d_bodies": flat_3d_bodies,

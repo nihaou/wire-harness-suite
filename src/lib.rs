@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.4.7, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.4.8, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.4.7");
+        assert_eq!(manifest["version"], "1.4.8");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -5035,7 +5035,7 @@ mod tests {
                         "scale_factor": 1.0,
                         "create_cad_sketch": true,
                         "create_3d_flat": true,
-                        "export_step": false,
+                        "export_sc_file": false,
                         "keep_in_source_doc": true,
                         "flat_offset_y_mm": -200.0,
                         "z_offset_mm": 0.0,
@@ -6512,7 +6512,7 @@ mod tests {
                         "include_all": true,
                         "create_cad_sketch": true,
                         "create_3d_flat": true,
-                        "export_step": false,
+                        "export_sc_file": false,
                         "keep_in_source_doc": true,
                         "output_mode": "sketch_and_blob"
                     }).to_string(),
@@ -10580,7 +10580,9 @@ mod tests {
     fn test_v143_selected_cable_real_3d_unfold_and_step_export() {
         let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
-        assert!(cmds.iter().any(|c| c == "file.export_step"));
+        assert!(cmds.iter().any(|c| c == "component.extract"));
+        assert!(cmds.iter().any(|c| c == "component.delete"));
+        assert!(!cmds.iter().any(|c| c == "file.export_step"));
         let cgs = manifest["runtime"]["permissions"]["command_groups"].as_array().unwrap();
         assert!(cgs.iter().any(|c| c == "file"));
         let fb = manifest["runtime"]["entries"]
@@ -10594,9 +10596,10 @@ mod tests {
         assert_eq!(props["include_children"]["default"], json!(true));
         assert_eq!(props["unfold_mode"]["default"], json!("3d_only"));
         assert_eq!(props["detail_3d_mode"]["default"], json!("full"));
-        assert_eq!(props["export_step"]["default"], json!(true));
+        assert_eq!(props["export_sc_file"]["default"], json!(true));
+        assert_eq!(props["sc_save_location"]["default"], json!("source_subfolder"));
         assert_eq!(props["keep_in_source_doc"]["default"], json!(false));
-        assert!(props["step_output_dir"].get("format").is_none());
+        assert!(props["sc_output_dir"].get("format").is_none());
 
         let saved_doc = json!({
             "document": {
@@ -10688,11 +10691,14 @@ mod tests {
                         cb1.borrow_mut().push(bn.clone());
                         Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
                     }
-                    "file.export_step" => {
+                    "component.create" | "component.activate" => {
+                        Ok(json!({ "ok": true, "component": 991 }).to_string())
+                    }
+                    "component.extract" => {
                         sc1.borrow_mut().push(v);
                         Ok(json!({ "ok": true }).to_string())
                     }
-                    "timeline.delete" => {
+                    "component.delete" => {
                         td1.borrow_mut().push(v);
                         Ok(json!({ "ok": true }).to_string())
                     }
@@ -10706,12 +10712,12 @@ mod tests {
                         "harness_id": "H_R1",
                         "include_all": false,
                         "include_children": false,
-                        "create_3d_flat": true,
+                        "unfold_mode": "3d_only",
                         "detail_3d_mode": "full",
-                        "export_step": true,
-                        "step_output_dir": "D:\\bom",
+                        "export_sc_file": true,
+                        "sc_save_location": "custom_dir",
+                        "sc_output_dir": "D:\\bom",
                         "keep_in_source_doc": false,
-                        "create_cad_sketch": false,
                         "output_mode": "write_all",
                         "file_prefix": "unfold_v143"
                     })
@@ -10719,17 +10725,16 @@ mod tests {
                 )
             },
         );
-        let out1: Value = serde_json::from_str(&r1.expect("v1.4.3 unfold+STEP must succeed")).unwrap();
+        let out1: Value = serde_json::from_str(&r1.expect("v1.4.8 unfold+.sc must succeed")).unwrap();
         assert_eq!(out1["harness_count"], json!(1));
         assert_eq!(out1["segment_count"], json!(1), "include_children=false must exclude H_R2 & H_R9");
-        assert_eq!(out1["step_exported"], json!(true));
-        assert_eq!(out1["step_file"], json!("D:\\bom\\unfold_v143_H_R1.step"));
+        assert_eq!(out1["sc_exported"], json!(true));
+        assert_eq!(out1["sc_file"], json!("D:\\bom\\unfold_v143_H_R1.sc"));
         assert_eq!(out1["kept_in_source_doc"], json!(false));
         assert_eq!(step_calls.borrow().len(), 1);
-        assert_eq!(step_calls.borrow()[0]["path"], json!("D:\\bom\\unfold_v143_H_R1.step"));
-        assert_eq!(step_calls.borrow()[0]["structure"], json!("products"));
-        assert!(!step_calls.borrow()[0]["bodies"].as_array().unwrap().is_empty());
-        assert!(!tl_deletes.borrow().is_empty(), "temp unfolded bodies MUST be cleaned from source doc after STEP export");
+        assert_eq!(step_calls.borrow()[0]["path"], json!("D:\\bom\\unfold_v143_H_R1.sc"));
+        assert_eq!(step_calls.borrow()[0]["component"], json!(991));
+        assert!(!tl_deletes.borrow().is_empty(), "temp unfolded component MUST be deleted from source doc after .sc extract");
         // Verify real braided sleeve weave detail was emitted in FULL mode
         assert!(
             created_bodies.borrow().iter().any(|b| b.contains("_WeaveA")),
@@ -10737,11 +10742,11 @@ mod tests {
             created_bodies.borrow()
         );
         let files1 = host::take_mock_files();
-        assert_eq!(files1.len(), 3, "HTML+DXF+SVG saved alongside STEP");
+        assert_eq!(files1.len(), 3, "HTML+DXF+SVG saved alongside .sc");
         let svg1 = String::from_utf8_lossy(&files1[0].2);
         assert!(svg1.contains("H_R1") && !svg1.contains("H_R2") && !svg1.contains("H_R9"));
 
-        // 2) include_children=true pulls H_R2 (still excludes unrelated H_R9), LIGHT mode skips _WeaveA, STEP failure keeps bodies in doc
+        // 2) include_children=true pulls H_R2 (still excludes unrelated H_R9), LIGHT mode skips _WeaveA, extract failure keeps component in doc
         let created_light: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let cb2 = created_light.clone();
         let tl_del2: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
@@ -10769,11 +10774,14 @@ mod tests {
                         cb2.borrow_mut().push(bn.clone());
                         Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
                     }
-                    "file.export_step" => Err(PluginError::CommandFailed(CommandFailure {
-                        command: "file.export_step".to_string(),
+                    "component.create" | "component.activate" => {
+                        Ok(json!({ "ok": true, "component": 992 }).to_string())
+                    }
+                    "component.extract" => Err(PluginError::CommandFailed(CommandFailure {
+                        command: "component.extract".to_string(),
                         reason: "folder not granted".to_string(),
                     })),
-                    "timeline.delete" => {
+                    "component.delete" | "timeline.delete" => {
                         td2.borrow_mut().push(v);
                         Ok(json!({ "ok": true }).to_string())
                     }
@@ -10787,23 +10795,23 @@ mod tests {
                         "harness_id": "H_R1",
                         "include_all": false,
                         "include_children": true,
-                        "create_3d_flat": true,
+                        "unfold_mode": "3d_only",
                         "detail_3d_mode": "light",
-                        "export_step": true,
-                        "step_output_dir": "D:\\bom",
+                        "export_sc_file": true,
+                        "sc_save_location": "custom_dir",
+                        "sc_output_dir": "D:\\bom",
                         "keep_in_source_doc": false,
-                        "create_cad_sketch": false,
                         "output_mode": "sketch_and_blob"
                     })
                     .to_string(),
                 )
             },
         );
-        let out2: Value = serde_json::from_str(&r2.expect("fallback retain must succeed on STEP failure")).unwrap();
+        let out2: Value = serde_json::from_str(&r2.expect("fallback retain must succeed on .sc extract failure")).unwrap();
         assert_eq!(out2["segment_count"], json!(2), "include_children=true must include H_R2 but not H_R9");
-        assert_eq!(out2["step_exported"], json!(false));
-        assert_eq!(out2["kept_in_source_doc"], json!(true), "must retain unfolded bodies when STEP export fails");
-        assert!(tl_del2.borrow().is_empty(), "must NOT delete bodies when STEP export failed");
+        assert_eq!(out2["sc_exported"], json!(false));
+        assert_eq!(out2["kept_in_source_doc"], json!(true), "must retain unfolded component when .sc extract fails");
+        assert!(tl_del2.borrow().is_empty(), "must NOT delete component when .sc extract failed");
         assert!(
             created_light.borrow().iter().all(|b| !b.contains("_WeaveA")),
             "light 3D mode must skip heavy braid weave strands"
@@ -10831,7 +10839,7 @@ mod tests {
                 for k in p.as_object().unwrap().keys() {
                     assert!(props.contains_key(k), "create-formboard hook key '{k}' missing from schema");
                 }
-                assert!(p["selected_info"]["value"].as_str().unwrap().contains("STEP"));
+                assert!(p["selected_info"]["value"].as_str().unwrap().contains("원본") || p["selected_info"]["value"].as_str().unwrap().contains(".sc"));
                 Ok::<(), PluginError>(())
             },
         );
@@ -11041,7 +11049,7 @@ mod tests {
                         let fid = { let mut n = nid.borrow_mut(); *n += 1; *n };
                         Ok(json!({ "feature": fid, "created_bodies": [v["body_name"]] }).to_string())
                     }
-                    "file.export_step" => {
+                    "component.extract" => {
                         *sc.borrow_mut() = true;
                         Ok(json!({ "ok": true }).to_string())
                     }
@@ -11054,43 +11062,45 @@ mod tests {
                     &json!({
                         "harness_id": "H_R1",
                         "include_all": false,
-                        "create_3d_flat": true,
-                        "export_step": true,
-                        "step_output_dir": "",
+                        "unfold_mode": "3d_only",
+                        "export_sc_file": true,
+                        "sc_save_location": "custom_dir",
+                        "sc_output_dir": "",
                         "output_mode": "sketch_and_blob"
                     })
                     .to_string(),
                 )?)
                 .unwrap();
-                assert_eq!(out_empty["step_exported"], json!(false));
+                assert_eq!(out_empty["sc_exported"], json!(false));
                 assert_eq!(out_empty["kept_in_source_doc"], json!(true));
-                assert!(!*step_called.borrow(), "must NOT invoke file.export_step with bare relative path");
+                assert!(!*step_called.borrow(), "must NOT invoke component.extract with empty folder");
 
-                // 2) Setting step_output_dir="D:\\bom" exports full path AND persists in user-storage
+                // 2) Setting sc_output_dir="D:\\bom" extracts native .sc AND persists in user-storage
                 let out_dir: Value = serde_json::from_str(&execute_entry(
                     "create-formboard",
                     &json!({
                         "harness_id": "H_R1",
                         "include_all": false,
-                        "create_3d_flat": true,
-                        "export_step": true,
-                        "step_output_dir": "D:\\bom\\",
+                        "unfold_mode": "3d_only",
+                        "export_sc_file": true,
+                        "sc_save_location": "custom_dir",
+                        "sc_output_dir": "D:\\bom\\",
                         "output_mode": "sketch_and_blob"
                     })
                     .to_string(),
                 )?)
                 .unwrap();
-                assert_eq!(out_dir["step_exported"], json!(true));
-                assert_eq!(out_dir["step_file"], json!("D:\\bom\\harness_unfolded_H_R1.step"));
-                assert_eq!(out_dir["step_output_dir"], json!("D:\\bom"));
+                assert_eq!(out_dir["sc_exported"], json!(true));
+                assert_eq!(out_dir["sc_file"], json!("D:\\bom\\harness_unfolded_H_R1.sc"));
+                assert_eq!(out_dir["sc_output_dir"], json!("D:\\bom"));
 
                 // 3) Dialog hook auto-fills remembered D:\bom when field is empty
                 let hook_p: Value = serde_json::from_str(&update_dialog_fields(
                     "create-formboard",
-                    &json!({ "action": "create", "harness_id": "H_R1", "include_all": false, "step_output_dir": "" }).to_string(),
+                    &json!({ "action": "create", "harness_id": "H_R1", "include_all": false, "sc_save_location": "custom_dir", "sc_output_dir": "" }).to_string(),
                 )?)
                 .unwrap();
-                assert_eq!(hook_p["step_output_dir"]["value"], json!("D:\\bom"));
+                assert_eq!(hook_p["sc_output_dir"]["value"], json!("D:\\bom"));
 
                 // 4) inspect-harness returns clean Korean summary card with NO raw spline_points / record / owned_features
                 let card_single: Value = serde_json::from_str(&execute_entry(
@@ -11119,7 +11129,7 @@ mod tests {
         let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
         let entries = manifest["runtime"]["entries"].as_array().unwrap();
         let fb = entries.iter().find(|e| e["name"] == "create-formboard").unwrap();
-        assert!(fb["input_schema"]["properties"]["step_output_dir"].get("format").is_none(), "format=directory without grant disables submit button");
+        assert!(fb["input_schema"]["properties"]["sc_output_dir"].get("format").is_none(), "format=directory without grant disables submit button");
         let slv = entries.iter().find(|e| e["name"] == "add-sleeve-cover").unwrap();
         assert_eq!(slv["input_schema"]["properties"]["wall_thickness_mm"]["default"], json!(0.5));
 
@@ -11288,7 +11298,7 @@ mod tests {
             .filter_map(|o| o["const"].as_str())
             .collect();
         assert_eq!(opts, vec!["3d_only", "2d_only", "both"]);
-        assert!(props["step_output_dir"].get("format").is_none());
+        assert!(props["sc_output_dir"].get("format").is_none());
 
         let saved_doc = json!({
             "document": {
@@ -11341,7 +11351,7 @@ mod tests {
                             "harness_id": "H_R1",
                             "include_all": false,
                             "unfold_mode": mode,
-                            "export_step": false,
+                            "export_sc_file": false,
                             "keep_in_source_doc": true,
                             "output_mode": "sketch_and_blob"
                         })
@@ -11389,5 +11399,87 @@ mod tests {
             },
         );
         dh.expect("v1.4.7 dialog hook check must pass");
+    }
+
+    #[test]
+    fn test_v148_source_subfolder_auto_unfolded_sc_extract() {
+        let saved_doc = json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "bundle_od_mm": 3.0,
+                        "measured_length_mm": 100.0,
+                        "route_kind": "auto_spline_3d",
+                        "spline_points": [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]]
+                    }
+                },
+                "connectors": {},
+                "netlist": []
+            }
+        });
+        let extract_paths: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let ep = extract_paths.clone();
+        let nid = Rc::new(RefCell::new(9000u64));
+        let n2 = nid.clone();
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(saved_doc.to_string()),
+                    "document.inspect" => Ok(json!({
+                        "path": "D:\\projects\\flange_asm.sc",
+                        "bodies": [],
+                        "timeline": [],
+                        "sketches": []
+                    }).to_string()),
+                    "sketch.create" | "sketch.create3d" => {
+                        let id = { let mut n = n2.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.line" | "sketch.line3d" | "sketch.spline3d" | "sketch.circle.center" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" => {
+                        let fid = { let mut n = n2.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "feature": fid, "created_bodies": [v["body_name"]] }).to_string())
+                    }
+                    "component.create" | "component.activate" => {
+                        Ok(json!({ "ok": true, "component": 995 }).to_string())
+                    }
+                    "component.extract" => {
+                        ep.borrow_mut().push(v["path"].as_str().unwrap_or("").to_string());
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "component.delete" => Ok(json!({ "ok": true }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "create-formboard",
+                    &json!({
+                        "harness_id": "H_R1",
+                        "include_all": false,
+                        "unfold_mode": "3d_only",
+                        "export_sc_file": true,
+                        "sc_save_location": "source_subfolder",
+                        "keep_in_source_doc": false,
+                        "output_mode": "sketch_and_blob"
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        let out: Value = serde_json::from_str(&res.expect("source_subfolder .sc extract must succeed")).unwrap();
+        assert_eq!(out["sc_exported"], json!(true));
+        assert_eq!(out["sc_file"], json!("D:\\projects\\unfolded\\harness_unfolded_H_R1.sc"));
+        assert_eq!(out["sc_output_dir"], json!("D:\\projects\\unfolded"));
+        assert_eq!(out["kept_in_source_doc"], json!(false));
+        assert_eq!(extract_paths.borrow().as_slice(), &["D:\\projects\\unfolded\\harness_unfolded_H_R1.sc"]);
     }
 }
