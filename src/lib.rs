@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.4.2, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.4.3, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.4.2");
+        assert_eq!(manifest["version"], "1.4.3");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -2724,6 +2724,7 @@ mod tests {
                     "include_all": true,
                     "scale_factor": 1.0,
                     "create_cad_sketch": true,
+                    "create_3d_flat": false,
                     "z_offset_mm": 0.0,
                     "include_sketch_text": true,
                     "output_mode": "write_both",
@@ -5009,11 +5010,14 @@ mod tests {
                         Ok(json!({ "sketch": cur, "feature": cur }).to_string())
                     }
                     "sketch.line" | "sketch.circle.center" | "sketch.text" | "sketch.finish"
-                    | "appearance.assign" | "browser.visibility" | "browser.group" => {
-                        Ok(json!({ "ok": true }).to_string())
+                    | "appearance.assign" | "browser.visibility" | "browser.group"
+                    | "component.create" | "component.activate" => {
+                        Ok(json!({ "ok": true, "component": 990 }).to_string())
                     }
-                    "sketch.line3d" => Ok(json!({ "created": { "wires": ["w1"] } }).to_string()),
-                    "solid.pipe" | "solid.sphere" => {
+                    "sketch.line3d" | "sketch.spline3d" | "sketch.spline3d.control_point" => {
+                        Ok(json!({ "created": { "wires": ["w1"] } }).to_string())
+                    }
+                    "solid.pipe" | "solid.sphere" | "solid.extrude" | "solid.revolve" => {
                         let bn = v["body_name"].as_str().unwrap_or("FlatBody").to_string();
                         Ok(json!({ "created_bodies": [bn], "feature": 9001 }).to_string())
                     }
@@ -5031,6 +5035,8 @@ mod tests {
                         "scale_factor": 1.0,
                         "create_cad_sketch": true,
                         "create_3d_flat": true,
+                        "export_step": false,
+                        "keep_in_source_doc": true,
                         "flat_offset_y_mm": -200.0,
                         "z_offset_mm": 0.0,
                         "output_mode": "write_all",
@@ -6436,8 +6442,9 @@ mod tests {
                         Ok(json!({ "ok": true }).to_string())
                     }
                     "browser.group" | "timeline.group" => Ok(json!({ "group": 99 }).to_string()),
-                    "browser.ungroup" | "timeline.ungroup" | "solid.remove" | "appearance.assign" | "browser.visibility" | "blob.put" => {
-                        Ok(json!({ "ok": true }).to_string())
+                    "browser.ungroup" | "timeline.ungroup" | "solid.remove" | "appearance.assign" | "browser.visibility" | "blob.put"
+                    | "component.create" | "component.activate" => {
+                        Ok(json!({ "ok": true, "component": 990 }).to_string())
                     }
                     other => panic!("unexpected cmd in v1.0.8 connector/port/formboard test: {other}"),
                 }
@@ -6505,6 +6512,8 @@ mod tests {
                         "include_all": true,
                         "create_cad_sketch": true,
                         "create_3d_flat": true,
+                        "export_step": false,
+                        "keep_in_source_doc": true,
                         "output_mode": "sketch_and_blob"
                     }).to_string(),
                 )?).unwrap();
@@ -10565,5 +10574,265 @@ mod tests {
             },
         );
         dh_res.expect("v1.4.2 dialog hook checks must pass");
+    }
+
+    #[test]
+    fn test_v143_selected_cable_real_3d_unfold_and_step_export() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        assert_eq!(manifest["version"], json!("1.4.3"));
+        let cmds = manifest["runtime"]["commands"].as_array().unwrap();
+        assert!(cmds.iter().any(|c| c == "file.export_step"));
+        let cgs = manifest["runtime"]["permissions"]["command_groups"].as_array().unwrap();
+        assert!(cgs.iter().any(|c| c == "file"));
+        let fb = manifest["runtime"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "create-formboard")
+            .unwrap();
+        let props = fb["input_schema"]["properties"].as_object().unwrap();
+        assert_eq!(props["include_all"]["default"], json!(false));
+        assert_eq!(props["include_children"]["default"], json!(true));
+        assert_eq!(props["create_3d_flat"]["default"], json!(true));
+        assert_eq!(props["detail_3d_mode"]["default"], json!("full"));
+        assert_eq!(props["export_step"]["default"], json!(true));
+        assert_eq!(props["keep_in_source_doc"]["default"], json!(false));
+        assert_eq!(props["create_cad_sketch"]["default"], json!(false));
+
+        let saved_doc = json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "body": "Harness_R1_KIV",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 2,
+                        "bundle_od_mm": 8.0,
+                        "single_core_od_mm": 3.0,
+                        "measured_length_mm": 160.0,
+                        "strip_jacket": true,
+                        "strip_start_mm": 15.0,
+                        "strip_end_mm": 15.0,
+                        "terminal_finish": "ring_terminal",
+                        "terminal_end_finish": "pin_terminal",
+                        "ring_bolt_size": "M5",
+                        "route_kind": "auto_spline_3d",
+                        "spline_points": [[0.0, 0.0, 0.0], [160.0, 0.0, 0.0]],
+                        "sleeves": [
+                            {
+                                "kind": "braided_mesh",
+                                "label": "편조 슬리브",
+                                "color": "black",
+                                "start_pct": 15.0,
+                                "end_pct": 85.0,
+                                "wall_thickness_mm": 1.2,
+                                "od_mm": 10.4,
+                                "include_ties_on_sleeve": false
+                            }
+                        ]
+                    },
+                    "H_R2": {
+                        "harness_id": "H_R2",
+                        "parent_harness_id": "H_R1",
+                        "attach_mode": "end_continue",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "bundle_od_mm": 3.0,
+                        "single_core_od_mm": 3.0,
+                        "measured_length_mm": 80.0,
+                        "route_kind": "auto_spline_3d",
+                        "spline_points": [[160.0, 0.0, 0.0], [240.0, 0.0, 0.0]]
+                    },
+                    "H_R9": {
+                        "harness_id": "H_R9",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "bundle_od_mm": 3.0,
+                        "measured_length_mm": 120.0,
+                        "route_kind": "auto_spline_3d",
+                        "spline_points": [[0.0, 50.0, 0.0], [120.0, 50.0, 0.0]]
+                    }
+                },
+                "connectors": {},
+                "netlist": []
+            }
+        });
+
+        // 1) Selected cable H_R1 only (include_children=false), FULL 3D, export STEP + clean source doc
+        let step_calls: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
+        let sc1 = step_calls.clone();
+        let tl_deletes: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
+        let td1 = tl_deletes.clone();
+        let created_bodies: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let cb1 = created_bodies.clone();
+        let next_id = Rc::new(RefCell::new(5000u64));
+        let nid1 = next_id.clone();
+        let doc1 = saved_doc.clone();
+        let (r1, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(doc1.to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    "sketch.create" | "sketch.create3d" => {
+                        let id = { let mut n = nid1.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.line" | "sketch.line3d" | "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.circle.center" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" | "solid.revolve" => {
+                        let fid = { let mut n = nid1.borrow_mut(); *n += 1; *n };
+                        let bn = v["body_name"].as_str().unwrap_or("B").to_string();
+                        cb1.borrow_mut().push(bn.clone());
+                        Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
+                    }
+                    "file.export_step" => {
+                        sc1.borrow_mut().push(v);
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "timeline.delete" => {
+                        td1.borrow_mut().push(v);
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "create-formboard",
+                    &json!({
+                        "harness_id": "H_R1",
+                        "include_all": false,
+                        "include_children": false,
+                        "create_3d_flat": true,
+                        "detail_3d_mode": "full",
+                        "export_step": true,
+                        "keep_in_source_doc": false,
+                        "create_cad_sketch": false,
+                        "output_mode": "write_all",
+                        "file_prefix": "unfold_v143"
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        let out1: Value = serde_json::from_str(&r1.expect("v1.4.3 unfold+STEP must succeed")).unwrap();
+        assert_eq!(out1["harness_count"], json!(1));
+        assert_eq!(out1["segment_count"], json!(1), "include_children=false must exclude H_R2 & H_R9");
+        assert_eq!(out1["step_exported"], json!(true));
+        assert_eq!(out1["step_file"], json!("unfold_v143_H_R1.step"));
+        assert_eq!(out1["kept_in_source_doc"], json!(false));
+        assert_eq!(step_calls.borrow().len(), 1);
+        assert_eq!(step_calls.borrow()[0]["structure"], json!("products"));
+        assert!(!step_calls.borrow()[0]["bodies"].as_array().unwrap().is_empty());
+        assert!(!tl_deletes.borrow().is_empty(), "temp unfolded bodies MUST be cleaned from source doc after STEP export");
+        // Verify real braided sleeve weave detail was emitted in FULL mode
+        assert!(
+            created_bodies.borrow().iter().any(|b| b.contains("_WeaveA")),
+            "full 3D unfold must include real sleeve details, got {:?}",
+            created_bodies.borrow()
+        );
+        let files1 = host::take_mock_files();
+        assert_eq!(files1.len(), 3, "HTML+DXF+SVG saved alongside STEP");
+        let svg1 = String::from_utf8_lossy(&files1[0].2);
+        assert!(svg1.contains("H_R1") && !svg1.contains("H_R2") && !svg1.contains("H_R9"));
+
+        // 2) include_children=true pulls H_R2 (still excludes unrelated H_R9), LIGHT mode skips _WeaveA, STEP failure keeps bodies in doc
+        let created_light: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let cb2 = created_light.clone();
+        let tl_del2: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
+        let td2 = tl_del2.clone();
+        let nid2 = Rc::new(RefCell::new(6000u64));
+        let doc2 = saved_doc.clone();
+        let (r2, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(doc2.to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    "sketch.create" | "sketch.create3d" => {
+                        let id = { let mut n = nid2.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.line" | "sketch.line3d" | "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.circle.center" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" | "solid.revolve" => {
+                        let fid = { let mut n = nid2.borrow_mut(); *n += 1; *n };
+                        let bn = v["body_name"].as_str().unwrap_or("B").to_string();
+                        cb2.borrow_mut().push(bn.clone());
+                        Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
+                    }
+                    "file.export_step" => Err(PluginError::CommandFailed(CommandFailure {
+                        command: "file.export_step".to_string(),
+                        reason: "folder not granted".to_string(),
+                    })),
+                    "timeline.delete" => {
+                        td2.borrow_mut().push(v);
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "create-formboard",
+                    &json!({
+                        "harness_id": "H_R1",
+                        "include_all": false,
+                        "include_children": true,
+                        "create_3d_flat": true,
+                        "detail_3d_mode": "light",
+                        "export_step": true,
+                        "keep_in_source_doc": false,
+                        "create_cad_sketch": false,
+                        "output_mode": "sketch_and_blob"
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        let out2: Value = serde_json::from_str(&r2.expect("fallback retain must succeed on STEP failure")).unwrap();
+        assert_eq!(out2["segment_count"], json!(2), "include_children=true must include H_R2 but not H_R9");
+        assert_eq!(out2["step_exported"], json!(false));
+        assert_eq!(out2["kept_in_source_doc"], json!(true), "must retain unfolded bodies when STEP export fails");
+        assert!(tl_del2.borrow().is_empty(), "must NOT delete bodies when STEP export failed");
+        assert!(
+            created_light.borrow().iter().all(|b| !b.contains("_WeaveA")),
+            "light 3D mode must skip heavy braid weave strands"
+        );
+
+        // 3) dialog_hook keys check
+        let doc3 = saved_doc.clone();
+        let (dh, _) = host::with_mock_host(
+            move |cmd, _| match cmd {
+                "storage.get" => Ok(doc3.to_string()),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || {
+                let p: Value = serde_json::from_str(&update_dialog_fields(
+                    "create-formboard",
+                    &json!({
+                        "action": "create",
+                        "harness_id": "H_R1",
+                        "include_all": false,
+                        "include_children": false
+                    })
+                    .to_string(),
+                )?)
+                .unwrap();
+                for k in p.as_object().unwrap().keys() {
+                    assert!(props.contains_key(k), "create-formboard hook key '{k}' missing from schema");
+                }
+                assert!(p["selected_info"]["value"].as_str().unwrap().contains("STEP"));
+                Ok::<(), PluginError>(())
+            },
+        );
+        dh.expect("v1.4.3 dialog hook must pass");
     }
 }

@@ -5,19 +5,30 @@ use std::collections::{BTreeMap, HashSet};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::branch_sleeve_mod::{load_connector_ports, route_between_ports_core};
+use crate::branch_sleeve_mod::{
+    attach_cable_tie_on_frame_tracked, build_panel_grommet_group, build_sleeve_signature_details,
+    build_spiral_end_rings, build_spot_tape_band_group, is_pipe_sleeve_kind,
+    load_connector_ports, resolve_corrugated_dims, resolve_effective_od_at_pct, resolve_tie_dims,
+    resolve_tie_fracs, route_between_ports_core, sleeve_style,
+};
 use crate::harness_mod::{
-    extract_created_curves_3d, extract_scalar_sketch_ref, group_harness_bodies,
-    hide_sketches_in_browser, invalid_input, is_preview_mode, load_harness_records, log_msg,
-    mm_expr, next_harness_run_id, push_unique_u64, push_unique_val, resolve_harness_selection,
-    run_cmd, sanitize_dialog_text,
+    attach_collar_on_frame_tracked, build_nonstripped_cable_with_terminals_kind,
+    build_stripped_from_points_kind, extract_created_curves_3d, extract_scalar_sketch_ref,
+    group_harness_bodies, hide_sketches_in_browser, invalid_input, is_preview_mode,
+    load_harness_records, log_msg, mm_expr, next_harness_run_id, push_unique_u64, push_unique_val,
+    resolve_eff_strip_lens, resolve_harness_selection, run_cmd, sanitize_dialog_text, vec_norm,
+    vec_sub, ComponentScope,
 };
 use crate::host::{self, Level, PluginError};
 use crate::specs::{
     estimate_area_sq, estimate_harness_weight_g, find_wire_resolved, format_terminal_label,
-    is_vg95234_finish, resolve_effective_end_finish,
+    is_vg95234_finish, resolve_effective_end_finish, resolve_swatch_color_hex,
 };
-use crate::strip_engine::CORE_PALETTE;
+use crate::strip_engine::{
+    compute_bishop_frames, eval_curve_frame, sample_centerline_for_kind, TerminalOptions,
+    CORE_PALETTE,
+};
+use crate::vg95234_builder::build_vg95234_visual_only;
 
 // ============================================================================
 // 1. 전체 하네스 펼침 전개도 (다단계 트리 · 1:1 DXF · 인터랙티브 HTML · SVG · 3D 평면 펼침)
@@ -33,14 +44,22 @@ struct FormboardParams {
     target_harness: Vec<Value>,
     #[serde(default)]
     harness_id: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     include_all: bool,
+    #[serde(default = "default_true")]
+    include_children: bool,
     #[serde(default = "default_scale")]
     scale_factor: f64,
-    #[serde(default = "default_true")]
-    create_cad_sketch: bool,
     #[serde(default)]
+    create_cad_sketch: bool,
+    #[serde(default = "default_true")]
     create_3d_flat: bool,
+    #[serde(default = "default_detail_3d_mode")]
+    detail_3d_mode: String,
+    #[serde(default = "default_true")]
+    export_step: bool,
+    #[serde(default)]
+    keep_in_source_doc: bool,
     #[serde(default = "default_flat_offset_y")]
     flat_offset_y_mm: f64,
     #[serde(default)]
@@ -55,6 +74,7 @@ struct FormboardParams {
 
 fn default_fb_action() -> String { "create".to_string() }
 fn default_true() -> bool { true }
+fn default_detail_3d_mode() -> String { "full".to_string() }
 fn default_scale() -> f64 { 1.0 }
 fn default_flat_offset_y() -> f64 { -180.0 }
 fn default_fb_output_mode() -> String { "write_all".to_string() }
@@ -94,6 +114,7 @@ struct FormboardNode {
     est_weight_g: f64,
     status: String,
     sleeves: Vec<FormboardSleeve>,
+    raw_record: Value,
     children: Vec<FormboardNode>,
 }
 
@@ -328,14 +349,16 @@ fn build_node_from_record(hid: &str, rec: &Value) -> FormboardNode {
         est_weight_g,
         status,
         sleeves,
+        raw_record: rec.clone(),
         children: Vec::new(),
     }
 }
 
 /// 저장된 전체 하네스 맵에서 다단계 트리(메인 트렁크 → 소묶음 → 개별 심선)를 재귀적으로 조립합니다.
-fn collect_formboard_trees(
+fn collect_formboard_trees_ex(
     map: &serde_json::Map<String, Value>,
     filter_id: Option<&str>,
+    include_children: bool,
 ) -> Vec<FormboardNode> {
     let mut children_by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut synthetic_children: BTreeMap<String, Vec<FormboardNode>> = BTreeMap::new();
@@ -411,6 +434,7 @@ fn collect_formboard_trees(
                         est_weight_g: 0.0,
                         status: "PASS".to_string(),
                         sleeves: Vec::new(),
+                        raw_record: Value::Null,
                         children: Vec::new(),
                     });
                 }
@@ -424,17 +448,26 @@ fn collect_formboard_trees(
         children_by_parent: &BTreeMap<String, Vec<String>>,
         synthetic_children: &BTreeMap<String, Vec<FormboardNode>>,
         visited: &mut HashSet<String>,
+        include_children: bool,
     ) -> Option<FormboardNode> {
         if !visited.insert(hid.to_string()) {
             return None;
         }
         let rec = map.get(hid)?;
         let mut node = build_node_from_record(hid, rec);
+        if !include_children {
+            return Some(node);
+        }
         if let Some(cids) = children_by_parent.get(hid) {
             for cid in cids {
-                if let Some(mut cnode) =
-                    build_subtree(cid, map, children_by_parent, synthetic_children, visited)
-                {
+                if let Some(mut cnode) = build_subtree(
+                    cid,
+                    map,
+                    children_by_parent,
+                    synthetic_children,
+                    visited,
+                    true,
+                ) {
                     if cnode.attach_mode == "end_continue" {
                         cnode.breakout_mm = node.measured_len_mm;
                     } else if cnode.attach_mode == "start_continue" {
@@ -473,9 +506,14 @@ fn collect_formboard_trees(
         } else if child_ids.contains(hid) {
             continue;
         }
-        if let Some(tree) =
-            build_subtree(hid, map, &children_by_parent, &synthetic_children, &mut visited)
-        {
+        if let Some(tree) = build_subtree(
+            hid,
+            map,
+            &children_by_parent,
+            &synthetic_children,
+            &mut visited,
+            include_children,
+        ) {
             roots.push(tree);
         }
     }
@@ -963,15 +1001,20 @@ pub(crate) fn update_formboard_dialog_fields(values_str: &str) -> Result<String,
         .cloned()
         .unwrap_or_default();
     let manual_id = vals.get("harness_id").and_then(|v| v.as_str()).unwrap_or("");
-    let include_all = vals.get("include_all").and_then(|v| v.as_bool()).unwrap_or(true);
+    let include_all = vals.get("include_all").and_then(|v| v.as_bool()).unwrap_or(false);
+    let include_children = vals.get("include_children").and_then(|v| v.as_bool()).unwrap_or(true);
+    let detail_3d_mode = vals.get("detail_3d_mode").and_then(|v| v.as_str()).unwrap_or("full");
+    let export_step = vals.get("export_step").and_then(|v| v.as_bool()).unwrap_or(true);
+    let keep_in_source = vals.get("keep_in_source_doc").and_then(|v| v.as_bool()).unwrap_or(false);
     let map = load_harness_records();
 
     let mut patch = serde_json::Map::new();
     if action == "delete" {
         for fk in [
-            "replace_existing", "include_all", "target_harness", "harness_id", "scale_factor",
-            "create_3d_flat", "flat_offset_y_mm", "create_cad_sketch", "z_offset_mm",
-            "include_sketch_text", "output_mode", "file_prefix",
+            "replace_existing", "include_all", "include_children", "target_harness", "harness_id",
+            "scale_factor", "create_3d_flat", "detail_3d_mode", "export_step", "keep_in_source_doc",
+            "flat_offset_y_mm", "create_cad_sketch", "z_offset_mm", "include_sketch_text",
+            "output_mode", "file_prefix",
         ] {
             patch.insert(fk.to_string(), json!({ "visible": false }));
         }
@@ -1003,17 +1046,27 @@ pub(crate) fn update_formboard_dialog_fields(values_str: &str) -> Result<String,
         None
     };
 
-    let trees = collect_formboard_trees(&map, filter_id.as_deref());
-    let summary = if trees.is_empty() {
+    let trees = collect_formboard_trees_ex(&map, filter_id.as_deref(), include_children);
+    let summary = if map.is_empty() {
         "펼칠 저장된 하네스가 없습니다. 먼저 하네스를 생성해 주세요.".to_string()
+    } else if !include_all && filter_id.is_none() {
+        format!("전개할 케이블을 뷰포트에서 클릭하거나 드롭다운에서 선택하세요 (저장됨 {}개)", map.len())
+    } else if trees.is_empty() {
+        "선택한 하네스를 찾지 못했습니다. ID를 확인해 주세요.".to_string()
     } else {
         let total_segs: usize = trees.iter().map(count_tree_nodes).sum();
         let total_len: f64 = {
             let (segs, _, _) = layout_all_trees(&trees, 1.0);
             segs.iter().map(|s| s.node.measured_len_mm).sum()
         };
+        let mode_lbl = if detail_3d_mode == "light" { "경량 3D" } else { "풀 3D" };
+        let dest_lbl = match (export_step, keep_in_source) {
+            (true, false) => "별도 STEP 저장(원본 정리)",
+            (true, true) => "STEP 저장 + 원본 유지",
+            (false, _) => "원본 컴포넌트 유지",
+        };
         format!(
-            "전체 펼침 대상: 루트 {}개 (하위 소묶음·심선 포함 총 {}구간) | 총 선장 {:.1}mm → HTML·1:1 DXF·SVG + 2D/3D 펼침",
+            "대상: 루트 {}개 (총 {}구간, {:.1}mm) | {mode_lbl} · {dest_lbl} + HTML·DXF·SVG",
             trees.len(),
             total_segs,
             total_len
@@ -1961,16 +2014,354 @@ fn render_formboard_html(
     )
 }
 
-/// 3D 평면 펼침 솔리드 생성: 바닥 XY 평면(`Z = z_offset_mm`, `Y += flat_offset_y_mm`)에
-/// 전체 하네스 트리(외피·소묶음·단심 고유색·전환부트·단자/커넥터 블록)를 실제 외경과 길이로 납작하게 펼쳐 3D 솔리드로 만듭니다.
+/// 전개된 평면 중심선 `pts3` 위에 저장된 보호피복(열수축/편조/주름관/절연테이프/마커/스파이럴랩/그로밋/타이/스팟테이프)을
+/// 실제 3D 형상(`full`) 또는 기본 형상(`light`)으로 반영합니다.
+#[allow(clippy::too_many_arguments)]
+fn build_unfolded_sleeves_on_curve(
+    raw_rec: &Value,
+    pts3: &[[f64; 3]],
+    route_kind: &str,
+    bundle_od: f64,
+    scale: f64,
+    detail_full: bool,
+    run_id: u64,
+    hid: &str,
+    calls_used: &mut usize,
+    max_calls: usize,
+) -> (Vec<String>, Vec<u64>, Vec<Value>) {
+    let mut out_bodies = Vec::new();
+    let mut out_feats = Vec::new();
+    let mut out_sks = Vec::new();
+    let Some(sleeves) = raw_rec.get("sleeves").and_then(|v| v.as_array()) else {
+        return (out_bodies, out_feats, out_sks);
+    };
+    if sleeves.is_empty() || pts3.len() < 2 {
+        return (out_bodies, out_feats, out_sks);
+    }
+
+    let (samples, cum_s) = sample_centerline_for_kind(pts3, route_kind);
+    let frames = compute_bishop_frames(&samples);
+    let total_len = cum_s.last().copied().unwrap_or(0.0);
+    if total_len < 3.0 || samples.len() < 2 {
+        return (out_bodies, out_feats, out_sks);
+    }
+
+    for (si, sl) in sleeves.iter().enumerate() {
+        if *calls_used + 6 > max_calls {
+            break;
+        }
+        let kind = sl.get("kind").and_then(|v| v.as_str()).unwrap_or("heat_shrink");
+        if kind.starts_with("shared_") {
+            continue;
+        }
+        let (tag, default_hex, _lbl) = sleeve_style(kind);
+        let saved_color = sl.get("color").and_then(|v| v.as_str()).unwrap_or("auto");
+        let color_hex = resolve_swatch_color_hex(saved_color).unwrap_or(default_hex);
+        let lo_pct = sl.get("start_pct").and_then(|v| v.as_f64()).unwrap_or(10.0).clamp(0.0, 99.0);
+        let hi_pct = sl.get("end_pct").and_then(|v| v.as_f64()).unwrap_or(90.0).clamp(lo_pct + 1.0, 100.0);
+        let s0 = total_len * (lo_pct / 100.0);
+        let s1 = total_len * (hi_pct / 100.0);
+        if s1 - s0 < 1.5 {
+            continue;
+        }
+
+        let (p0, _, _, _) = eval_curve_frame(&samples, &cum_s, &frames, s0);
+        let (p1, _, _, _) = eval_curve_frame(&samples, &cum_s, &frames, s1);
+        let span_pts: Vec<[f64; 3]> = if pts3.len() == 2 {
+            vec![p0, p1]
+        } else {
+            let mut sub = vec![p0];
+            for k in 1..6 {
+                let s = s0 + (s1 - s0) * (k as f64 / 6.0);
+                let (pt, _, _, _) = eval_curve_frame(&samples, &cum_s, &frames, s);
+                sub.push(pt);
+            }
+            sub.push(p1);
+            sub
+        };
+        let (span_samples, span_cum_s) = sample_centerline_for_kind(&span_pts, "auto_spline_3d");
+        let span_frames = compute_bishop_frames(&span_samples);
+        let span_total = span_cum_s.last().copied().unwrap_or(0.0);
+        let base_label = format!("Flat3D_R{run_id}_{hid}_{tag}_S{}", si + 1);
+
+        let wall = sl
+            .get("wall_thickness_mm")
+            .or_else(|| sl.get("wall_mm"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.2)
+            .clamp(0.2, 10.0)
+            * scale;
+        let tie_layout_mode = sl.get("tie_layout_mode").and_then(|v| v.as_str()).unwrap_or("pitch");
+        let saved_pitch_mm = sl.get("add_ties_pitch_mm").and_then(|v| v.as_f64()).unwrap_or(0.0) * scale;
+        let saved_tie_count = sl.get("tie_count").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let saved_tie_w = sl.get("tie_width_mm").and_then(|v| v.as_f64()).unwrap_or(0.0) * scale;
+        let saved_tie_t = sl.get("tie_thickness_mm").and_then(|v| v.as_f64()).unwrap_or(0.0) * scale;
+        let saved_add_head = sl.get("add_tie_head").and_then(|v| v.as_bool()).unwrap_or(true);
+        let saved_head_ang = sl.get("tie_head_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let saved_inc_ties = sl
+            .get("include_ties_on_sleeve")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| {
+                is_pipe_sleeve_kind(kind)
+                    && (saved_pitch_mm >= 5.0 || (tie_layout_mode == "count" && saved_tie_count > 0))
+            });
+
+        if kind == "spiral_wrap" {
+            let sp_pitch = sl
+                .get("pitch_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or_else(|| (bundle_od * 1.15).clamp(8.0, 22.0))
+                * scale;
+            if let Ok((sb, sf, ssk)) = crate::route_edit_mod::build_helical_spiral_wrap_body(
+                &span_pts,
+                bundle_od,
+                sp_pitch,
+                color_hex,
+                &base_label,
+                &format!("{base_label}_Sk"),
+            ) {
+                *calls_used += 5;
+                out_bodies.push(sb);
+                for f in sf { push_unique_u64(&mut out_feats, f); }
+                for s in ssk { push_unique_val(&mut out_sks, &s); }
+                if detail_full && *calls_used + 10 <= max_calls {
+                    let (rbs, rfs, rsks) = build_spiral_end_rings(&span_pts, bundle_od, color_hex, &base_label);
+                    *calls_used += 10;
+                    out_bodies.extend(rbs);
+                    for f in rfs { push_unique_u64(&mut out_feats, f); }
+                    for s in rsks { push_unique_val(&mut out_sks, &s); }
+                }
+            }
+            continue;
+        }
+
+        if kind == "panel_grommet" {
+            if detail_full && *calls_used + 22 <= max_calls {
+                let (gbs, gfs, gsks) = build_panel_grommet_group(
+                    &span_samples, &span_cum_s, &span_frames, span_total, bundle_od, wall, color_hex, &base_label,
+                );
+                *calls_used += gbs.len() * 4 + 1;
+                out_bodies.extend(gbs);
+                for f in gfs { push_unique_u64(&mut out_feats, f); }
+                for s in gsks { push_unique_val(&mut out_sks, &s); }
+            } else if span_samples.len() >= 2 && *calls_used + 5 <= max_calls {
+                let (origin, _t, u, v) = eval_curve_frame(&span_samples, &span_cum_s, &span_frames, span_total * 0.5);
+                if let Ok((cb, cf, cs)) = attach_collar_on_frame_tracked(origin, u, v, bundle_od, 10.0 * scale, wall.max(2.6 * scale), &base_label) {
+                    let _ = run_cmd("appearance.assign", json!({ "bodies": [&cb], "color": color_hex }));
+                    *calls_used += 5;
+                    out_bodies.push(cb);
+                    for f in cf { push_unique_u64(&mut out_feats, f); }
+                    for s in cs { push_unique_val(&mut out_sks, &s); }
+                }
+            }
+            continue;
+        }
+
+        if matches!(kind, "spot_tape_pitch" | "ties_only") {
+            let is_tape = kind == "spot_tape_pitch";
+            let (band_w, band_th) = resolve_tie_dims(kind, saved_tie_w, saved_tie_t);
+            let fracs = resolve_tie_fracs(
+                (s1 - s0).max(0.0),
+                tie_layout_mode,
+                saved_pitch_mm,
+                saved_tie_count,
+                Some(80.0 * scale),
+            );
+            for (bi, frac) in fracs.iter().copied().enumerate() {
+                let est = if !detail_full { 5 } else if is_tape { 9 } else if saved_add_head { 13 } else { 5 };
+                if *calls_used + est > max_calls || span_samples.len() < 2 {
+                    break;
+                }
+                let (origin, _t, u, v) = eval_curve_frame(&span_samples, &span_cum_s, &span_frames, span_total * frac);
+                let gpct = lo_pct + (hi_pct - lo_pct) * frac;
+                let eff_od = resolve_effective_od_at_pct(sleeves, bundle_od, gpct, Some(si));
+                let b_nm = format!("{base_label}_{}", bi + 1);
+                if is_tape && detail_full {
+                    let (tbs, tfs, tsks) = build_spot_tape_band_group(origin, u, v, eff_od, band_w, band_th, color_hex, &b_nm);
+                    *calls_used += est;
+                    out_bodies.extend(tbs);
+                    for f in tfs { push_unique_u64(&mut out_feats, f); }
+                    for s in tsks { push_unique_val(&mut out_sks, &s); }
+                } else if !is_tape {
+                    if let Ok((tbs, tfs, tsks)) = attach_cable_tie_on_frame_tracked(
+                        origin, u, v, eff_od, band_w, band_th, detail_full && saved_add_head, saved_head_ang, color_hex, &b_nm,
+                    ) {
+                        *calls_used += est;
+                        out_bodies.extend(tbs);
+                        for f in tfs { push_unique_u64(&mut out_feats, f); }
+                        for s in tsks { push_unique_val(&mut out_sks, &s); }
+                    }
+                } else if let Ok((cb, cf, cs)) = attach_collar_on_frame_tracked(origin, u, v, eff_od, band_w, band_th, &b_nm) {
+                    let _ = run_cmd("appearance.assign", json!({ "bodies": [&cb], "color": color_hex }));
+                    *calls_used += 5;
+                    out_bodies.push(cb);
+                    for f in cf { push_unique_u64(&mut out_feats, f); }
+                    for s in cs { push_unique_val(&mut out_sks, &s); }
+                }
+            }
+            continue;
+        }
+
+        // 파이프형 피복 (heat_shrink / braided_mesh / corrugated_loom / tape_wrap / marker_*)
+        let mut eff_wall = wall;
+        let mut sleeve_od = bundle_od + 2.0 * eff_wall;
+        let mut pipe_od = sleeve_od;
+        let mut corr_pitch_eff = 0.0_f64;
+        if kind == "corrugated_loom" {
+            let cs = sl.get("corrugated_spec").and_then(|v| v.as_str()).unwrap_or("auto");
+            let cod = sl.get("corrugated_od_mm").and_then(|v| v.as_f64()).unwrap_or(0.0) * scale;
+            let cp = sl.get("corrugated_pitch_mm").and_then(|v| v.as_f64()).unwrap_or(0.0) * scale;
+            let (_cl, _cid, cod_eff, valley_od, cwall, cp_eff, _cw) =
+                resolve_corrugated_dims(cs, cod, cp, bundle_od, eff_wall);
+            sleeve_od = cod_eff;
+            pipe_od = valley_od;
+            eff_wall = cwall;
+            corr_pitch_eff = cp_eff;
+        }
+
+        let sk_name = format!("{base_label}_Sk");
+        let Ok(sk_res) = run_cmd("sketch.create3d", json!({ "name": sk_name })) else { continue };
+        *calls_used += 1;
+        let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
+        let pts_json: Vec<Value> = span_pts.iter().map(|pt| json!([pt[0], pt[1], pt[2]])).collect();
+        let draw_r = if span_pts.len() == 2 {
+            run_cmd("sketch.line3d", json!({ "points": pts_json }))
+        } else {
+            run_cmd("sketch.spline3d", json!({ "points": pts_json }))
+        };
+        *calls_used += 1;
+        let fin_r = run_cmd("sketch.finish", json!({}));
+        *calls_used += 1;
+        let (Ok(crv), Ok(fin)) = (draw_r, fin_r) else { continue };
+        if sk_ref.is_string() {
+            if let Some(id) = extract_scalar_sketch_ref(&fin).filter(|v| v.is_number()) {
+                sk_ref = id;
+            }
+        }
+        let curves = extract_created_curves_3d(&crv);
+        if curves.is_empty() {
+            continue;
+        }
+        let Ok(pr) = run_cmd(
+            "solid.pipe",
+            json!({
+                "path_sketch": sk_ref,
+                "path": curves,
+                "diameter": mm_expr(pipe_od),
+                "wall": mm_expr(eff_wall),
+                "operation": "new",
+                "name": format!("{base_label} Pipe"),
+                "body_name": base_label
+            }),
+        )
+        .or_else(|_| {
+            run_cmd(
+                "solid.pipe",
+                json!({
+                    "path_sketch": sk_ref,
+                    "path": curves,
+                    "diameter": mm_expr(pipe_od),
+                    "operation": "new",
+                    "name": format!("{base_label} Pipe"),
+                    "body_name": base_label
+                }),
+            )
+        }) else {
+            continue;
+        };
+        *calls_used += 1;
+        let sb = pr
+            .get("created_bodies")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+            .unwrap_or(&base_label)
+            .to_string();
+        let _ = run_cmd("appearance.assign", json!({ "bodies": [&sb], "color": color_hex }));
+        *calls_used += 1;
+        if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut out_feats, sid); }
+        if let Some(fid) = pr.get("feature").and_then(|v| v.as_u64()) { push_unique_u64(&mut out_feats, fid); }
+        push_unique_val(&mut out_sks, &sk_ref);
+        out_bodies.push(sb.clone());
+
+        if detail_full {
+            let rem = max_calls.saturating_sub(*calls_used);
+            let need = match kind {
+                "corrugated_loom" => 16,
+                "braided_mesh" => 22,
+                _ => 10,
+            };
+            if rem >= need {
+                // 주름관은 남은 예산에 맞춰 리브 피치를 자동 완화해 host_calls 256 초과를 원천 차단
+                let safe_corr_pitch = if kind == "corrugated_loom" {
+                    let max_ribs_budget = ((rem.saturating_sub(8)) / 4).clamp(1, 18) as f64;
+                    corr_pitch_eff.max(span_total / max_ribs_budget)
+                } else {
+                    corr_pitch_eff
+                };
+                let (sbs, sfs, ssks, _rc) = build_sleeve_signature_details(
+                    kind,
+                    &span_pts,
+                    &span_samples,
+                    &span_cum_s,
+                    &span_frames,
+                    span_total,
+                    pipe_od,
+                    sleeve_od,
+                    safe_corr_pitch,
+                    color_hex,
+                    &sb,
+                );
+                *calls_used += sbs.len() * 4 + 1;
+                out_bodies.extend(sbs);
+                for f in sfs { push_unique_u64(&mut out_feats, f); }
+                for s in ssks { push_unique_val(&mut out_sks, &s); }
+            }
+            if saved_inc_ties && span_samples.len() >= 2 {
+                let fracs = resolve_tie_fracs(
+                    (s1 - s0).max(0.0),
+                    tie_layout_mode,
+                    saved_pitch_mm,
+                    saved_tie_count,
+                    None,
+                );
+                let (tw, tt) = resolve_tie_dims("ties_only", saved_tie_w, saved_tie_t);
+                let est = if saved_add_head { 13 } else { 5 };
+                for (bi, frac) in fracs.iter().copied().enumerate() {
+                    if *calls_used + est > max_calls {
+                        break;
+                    }
+                    let (origin, _t, u, v) = eval_curve_frame(&span_samples, &span_cum_s, &span_frames, span_total * frac);
+                    if let Ok((tbs, tfs, tsks)) = attach_cable_tie_on_frame_tracked(
+                        origin, u, v, sleeve_od, tw, tt, saved_add_head, saved_head_ang, "#1a1c1e",
+                        &format!("{sb}_Tie{}", bi + 1),
+                    ) {
+                        *calls_used += est;
+                        out_bodies.extend(tbs);
+                        for f in tfs { push_unique_u64(&mut out_feats, f); }
+                        for s in tsks { push_unique_val(&mut out_sks, &s); }
+                    }
+                }
+            }
+        }
+    }
+    (out_bodies, out_feats, out_sks)
+}
+
+/// 3D 평면 펼침 솔리드 생성: 바닥 XY 평면(`Z = z_height`, `Y += offset_y`)에
+/// 선택/전체 하네스를 실제 3D 형상(외피·탈피 심선·실제 링/핀/페룰/VG95234 단자·보호피복·타이·부트)으로 전개합니다.
+/// - `detail_full == true`: 풀 3D (탈피·단자·보호피복 디테일·타이·전환부트), `false`: 경량 3D
+#[allow(clippy::too_many_arguments)]
 fn build_3d_flat_unfolded_solids(
     segs: &[LaidSegment],
     scale: f64,
     offset_y: f64,
     z_height: f64,
     run_id: u64,
+    detail_full: bool,
     in_preview: bool,
     max_calls: usize,
+    use_group: bool,
 ) -> (Vec<String>, Vec<Value>, Vec<u64>, Option<u64>, usize) {
     let mut created_bodies: Vec<String> = Vec::new();
     let mut created_sketches: Vec<Value> = Vec::new();
@@ -1981,7 +2372,6 @@ fn build_3d_flat_unfolded_solids(
     let to_3d = |p: [f64; 2]| -> [f64; 3] { [p[0], p[1] + offset_y, z_height] };
 
     for (idx, seg) in segs.iter().enumerate() {
-        // 세그먼트당 약 5~7 host_calls 소요 -> 한도 초과 전 안전하게 중단
         if calls_used + 8 > max_calls {
             skipped_count = segs.len() - idx;
             break;
@@ -1990,157 +2380,301 @@ fn build_3d_flat_unfolded_solids(
             continue;
         }
         let it = &seg.node;
-        let pts3: Vec<Value> = seg
-            .polyline
-            .iter()
-            .map(|&p| {
-                let q = to_3d(p);
-                json!([q[0], q[1], q[2]])
-            })
-            .collect();
-
-        let sk_name = format!("Flat3D_R{run_id}_{}", it.harness_id);
-        let Ok(sk_res) = run_cmd("sketch.create3d", json!({ "name": sk_name })) else { continue };
-        calls_used += 1;
-        let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
-        let draw_res = run_cmd("sketch.line3d", json!({ "points": pts3 }));
-        calls_used += 1;
-        let fin_res = run_cmd("sketch.finish", json!({}));
-        calls_used += 1;
-        let (Ok(crv), Ok(fin)) = (draw_res, fin_res) else { continue };
-        if sk_ref.is_string() {
-            if let Some(id) = extract_scalar_sketch_ref(&fin).filter(|v| v.is_number()) {
-                sk_ref = id;
-            }
-        }
-        if let Some(sid) = sk_ref.as_u64() {
-            push_unique_u64(&mut created_features, sid);
-        }
-        push_unique_val(&mut created_sketches, &sk_ref);
-        let curves = extract_created_curves_3d(&crv);
-        if curves.is_empty() {
-            continue;
-        }
-
+        let pts3: Vec<[f64; 3]> = seg.polyline.iter().map(|&p| to_3d(p)).collect();
+        let raw = &it.raw_record;
+        let has_real_record = raw.is_object();
         let od = (it.bundle_od_mm * scale).clamp(1.0, 60.0);
-        let req_body = format!("Flat3D_R{run_id}_{}", it.harness_id);
-        if let Ok(pr) = run_cmd(
-            "solid.pipe",
-            json!({
-                "path_sketch": sk_ref,
-                "path": curves,
-                "diameter": mm_expr(od),
-                "operation": "new",
-                "name": format!("{req_body} Pipe"),
-                "body_name": req_body
-            }),
-        ) {
-            calls_used += 1;
-            if let Some(fid) = pr.get("feature").and_then(|v| v.as_u64()) {
-                push_unique_u64(&mut created_features, fid);
-            }
-            let actual = pr
-                .get("created_bodies")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str())
-                .unwrap_or(&req_body)
-                .to_string();
-            let col = if it.wire_count <= 1 {
-                it.core_color_hex.as_deref().unwrap_or("#d93025")
-            } else {
-                "#2b3038"
-            };
-            let _ = run_cmd("appearance.assign", json!({ "bodies": [&actual], "color": col }));
-            calls_used += 1;
-            created_bodies.push(actual);
-        }
+        let route_kind = if pts3.len() == 2 { "auto_spline_3d" } else { "polyline_fillet" };
+        let has_end_child = it.children.iter().any(|c| c.attach_mode == "end_continue");
 
-        // 접속부 부트 / 양단 커넥터·단자 3D 마커(예산 여유 시)
-        if calls_used + 4 <= max_calls {
-            if let Some(jp) = seg.junction_pt {
-                if it.has_boot {
-                    let q = to_3d(jp);
-                    let r = (od * 0.72).clamp(2.5, 14.0);
-                    let bname = format!("Flat3D_R{run_id}_{}_Boot", it.harness_id);
-                    if let Ok(sr) = run_cmd(
-                        "solid.sphere",
-                        json!({
-                            "radius": r,
-                            "center": [q[0], q[1], q[2]],
-                            "operation": "new",
-                            "body_name": bname
-                        }),
-                    ) {
-                        calls_used += 1;
-                        if let Some(fid) = sr.get("feature").and_then(|v| v.as_u64()) {
-                            push_unique_u64(&mut created_features, fid);
+        // 1) 실제 레코드 기반 풀 3D 전개 (외피 + 탈피 심선 + 실제 단자/VG95234 + 보호피복)
+        let mut built_real = false;
+        if has_real_record && calls_used + 16 <= max_calls {
+            let mut cable_pts = pts3.clone();
+            let mut vg_s_built = false;
+            let mut vg_e_built = false;
+
+            // 시작/끝 VG95234 실제 바요넷 커넥터 외형 생성 (포트 저장 부작용 없음!)
+            if seg.depth == 0
+                && (it.vg_start_shell.is_some() || is_vg95234_finish(&it.start_finish))
+                && it.measured_len_mm * scale > 65.0
+                && calls_used + 28 <= max_calls
+            {
+                let d_s = vec_norm(vec_sub(pts3[1], pts3[0])).unwrap_or([1.0, 0.0, 0.0]);
+                let shell = it.vg_start_shell.as_deref().unwrap_or("auto");
+                if let Ok(vg) = build_vg95234_visual_only(
+                    &format!("Flat_{run_id}_{}_S", it.harness_id),
+                    pts3[0],
+                    d_s,
+                    false,
+                    shell,
+                    od,
+                    it.wire_count,
+                    0,
+                ) {
+                    calls_used += vg.all_bodies.len() * 4 + 2;
+                    for b in vg.all_bodies { created_bodies.push(b); }
+                    for f in vg.owned_features { push_unique_u64(&mut created_features, f); }
+                    for s in vg.owned_sketches { push_unique_val(&mut created_sketches, &s); }
+                    cable_pts[0] = vg.port_pt;
+                    vg_s_built = true;
+                }
+            }
+            if !has_end_child
+                && (it.vg_end_shell.is_some() || is_vg95234_finish(&it.end_finish))
+                && it.measured_len_mm * scale > 65.0
+                && calls_used + 28 <= max_calls
+            {
+                let n = pts3.len();
+                let d_e = vec_norm(vec_sub(pts3[n - 2], pts3[n - 1])).unwrap_or([-1.0, 0.0, 0.0]);
+                let shell = it.vg_end_shell.as_deref().unwrap_or("auto");
+                if let Ok(vg) = build_vg95234_visual_only(
+                    &format!("Flat_{run_id}_{}_E", it.harness_id),
+                    pts3[n - 1],
+                    d_e,
+                    false,
+                    shell,
+                    od,
+                    it.wire_count,
+                    0,
+                ) {
+                    calls_used += vg.all_bodies.len() * 4 + 2;
+                    for b in vg.all_bodies { created_bodies.push(b); }
+                    for f in vg.owned_features { push_unique_u64(&mut created_features, f); }
+                    for s in vg.owned_sketches { push_unique_val(&mut created_sketches, &s); }
+                    cable_pts[n - 1] = vg.port_pt;
+                    vg_e_built = true;
+                }
+            }
+
+            let wire_spec = raw.get("wire_spec").and_then(|v| v.as_str()).unwrap_or("custom");
+            let single_core_od = (raw
+                .get("single_core_od_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(it.bundle_od_mm)
+                * scale)
+                .clamp(0.5, od);
+            let strip_jacket = raw.get("strip_jacket").and_then(|v| v.as_bool()).unwrap_or(false);
+            let auto_strip = raw.get("auto_strip_length").and_then(|v| v.as_bool()).unwrap_or(false);
+            let harness_style = raw.get("harness_style").and_then(|v| v.as_str()).unwrap_or("solid");
+            let tube_wall = raw.get("tube_wall_mm").and_then(|v| v.as_f64()).unwrap_or(1.0) * scale;
+            let spread = raw.get("strip_spread_mm").and_then(|v| v.as_f64()).unwrap_or(1.5) * scale;
+            let assign_colors = raw.get("assign_colors").and_then(|v| v.as_bool()).unwrap_or(true);
+            let add_markers = raw.get("add_marker_sleeves").and_then(|v| v.as_bool()).unwrap_or(false);
+            let bolt_size = raw.get("ring_bolt_size").and_then(|v| v.as_str()).unwrap_or("auto");
+            let term_len = raw.get("terminal_length_mm").and_then(|v| v.as_f64()).unwrap_or(8.0) * scale;
+            let multi_core_mode = raw.get("multi_core_mode").and_then(|v| v.as_str()).unwrap_or("per_core");
+            let area_sq = estimate_area_sq(wire_spec, single_core_od);
+
+            let start_f_eff = if vg_s_built || seg.depth > 0 { "none" } else { it.start_finish.as_str() };
+            let end_f_eff = if vg_e_built || has_end_child { "none" } else { it.end_finish.as_str() };
+            let (eff_ss, eff_se) = resolve_eff_strip_lens(
+                strip_jacket,
+                auto_strip,
+                it.strip_start_mm * scale,
+                it.strip_end_mm * scale,
+                area_sq,
+                single_core_od,
+                start_f_eff,
+                end_f_eff,
+                bolt_size,
+            );
+            let s_face = if matches!(start_f_eff, "ring_terminal" | "fork_terminal") {
+                Some([0.0, 0.0, 1.0])
+            } else {
+                None
+            };
+            let e_face = if matches!(end_f_eff, "ring_terminal" | "fork_terminal") {
+                Some([0.0, 0.0, 1.0])
+            } else {
+                None
+            };
+            let term_opts = TerminalOptions {
+                start_finish: start_f_eff,
+                end_finish: end_f_eff,
+                length_mm: term_len,
+                area_sq,
+                bolt_size,
+                orient: "auto",
+                anchor: "bolt_center",
+                start_face_normal: s_face,
+                end_face_normal: e_face,
+                start_exit_dir: None,
+                end_exit_dir: None,
+                multi_core_mode,
+                start_core_finishes: &[],
+                end_core_finishes: &[],
+                start_core_targets: &[],
+                end_core_targets: &[],
+                straight_margin_mm: Some(2.0 * scale),
+            };
+            let req_tag = format!("Flat_{}", it.harness_id);
+            let req_body = format!("Flat3D_R{run_id}_{}", it.harness_id);
+            let build_res = if strip_jacket && (eff_ss > 0.2 || eff_se > 0.2 || it.wire_count > 1) {
+                build_stripped_from_points_kind(
+                    &cable_pts,
+                    route_kind,
+                    false,
+                    (od * 2.5).max(4.0),
+                    false,
+                    run_id,
+                    &req_tag,
+                    od,
+                    single_core_od,
+                    it.wire_count,
+                    harness_style,
+                    tube_wall,
+                    if seg.depth > 0 { 0.0 } else { eff_ss },
+                    if has_end_child { 0.0 } else { eff_se },
+                    spread,
+                    assign_colors,
+                    term_opts,
+                    add_markers && detail_full,
+                    false,
+                    "ends",
+                    8.0,
+                    2.5,
+                )
+            } else {
+                let attach_t = (start_f_eff != "none") || (end_f_eff != "none");
+                build_nonstripped_cable_with_terminals_kind(
+                    None,
+                    &cable_pts,
+                    route_kind,
+                    pts3.len() >= 3,
+                    false,
+                    (od * 2.5).max(4.0),
+                    false,
+                    &req_body,
+                    run_id,
+                    &req_tag,
+                    od,
+                    single_core_od,
+                    harness_style,
+                    tube_wall,
+                    false,
+                    "ends",
+                    8.0,
+                    2.5,
+                    it.wire_count > 1,
+                    assign_colors,
+                    attach_t,
+                    term_opts,
+                )
+            };
+
+            if let Ok(built) = build_res {
+                calls_used += (built.all_bodies.len() * 4 + 4).max(6);
+                if it.wire_count <= 1 {
+                    if let Some(ref hex) = it.core_color_hex {
+                        if let Some(ref jb) = built.jacket_body {
+                            let _ = run_cmd("appearance.assign", json!({ "bodies": [jb], "color": hex }));
+                            calls_used += 1;
                         }
-                        let ab = sr
-                            .get("created_bodies")
-                            .and_then(|v| v.as_array())
-                            .and_then(|a| a.first())
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(&bname)
-                            .to_string();
-                        let _ = run_cmd("appearance.assign", json!({ "bodies": [&ab], "color": "#1a1d21" }));
-                        calls_used += 1;
-                        created_bodies.push(ab);
                     }
                 }
+                for b in built.all_bodies { created_bodies.push(b); }
+                for f in built.owned_features { push_unique_u64(&mut created_features, f); }
+                for s in built.owned_sketches { push_unique_val(&mut created_sketches, &s); }
+                built_real = true;
+
+                // 저장된 보호피복/슬리브/주름관/편조/타이/스파이럴랩 전개 반영
+                let (sl_bs, sl_fs, sl_sks) = build_unfolded_sleeves_on_curve(
+                    raw,
+                    &cable_pts,
+                    route_kind,
+                    od,
+                    scale,
+                    detail_full,
+                    run_id,
+                    &it.harness_id,
+                    &mut calls_used,
+                    max_calls,
+                );
+                created_bodies.extend(sl_bs);
+                for f in sl_fs { push_unique_u64(&mut created_features, f); }
+                for s in sl_sks { push_unique_val(&mut created_sketches, &s); }
             }
         }
-        if calls_used + 4 <= max_calls && seg.depth == 0 && (it.vg_start_shell.is_some() || it.start_finish != "none") {
-            let q = to_3d(seg.polyline[0]);
-            let is_vg = it.vg_start_shell.is_some() || is_vg95234_finish(&it.start_finish);
-            let r = if is_vg { (od * 1.05).clamp(6.0, 20.0) } else { (od * 0.65).clamp(2.2, 8.0) };
-            let col = if is_vg { "#4b5320" } else { "#d5dce4" };
-            let bname = format!("Flat3D_R{run_id}_{}_StartTerm", it.harness_id);
-            if let Ok(sr) = run_cmd(
-                "solid.sphere",
-                json!({ "radius": r, "center": [q[0], q[1], q[2]], "operation": "new", "body_name": bname }),
+
+        // 2) 폴백: 레거시 요약 노드이거나 풀 3D 빌드가 실패/예산 부족한 경우 기본 3D 파이프 전개
+        if !built_real {
+            let pts_json: Vec<Value> = pts3.iter().map(|q| json!([q[0], q[1], q[2]])).collect();
+            let sk_name = format!("Flat3D_R{run_id}_{}", it.harness_id);
+            let Ok(sk_res) = run_cmd("sketch.create3d", json!({ "name": sk_name })) else { continue };
+            calls_used += 1;
+            let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
+            let draw_res = run_cmd("sketch.line3d", json!({ "points": pts_json }));
+            calls_used += 1;
+            let fin_res = run_cmd("sketch.finish", json!({}));
+            calls_used += 1;
+            let (Ok(crv), Ok(fin)) = (draw_res, fin_res) else { continue };
+            if sk_ref.is_string() {
+                if let Some(id) = extract_scalar_sketch_ref(&fin).filter(|v| v.is_number()) {
+                    sk_ref = id;
+                }
+            }
+            if let Some(sid) = sk_ref.as_u64() {
+                push_unique_u64(&mut created_features, sid);
+            }
+            push_unique_val(&mut created_sketches, &sk_ref);
+            let curves = extract_created_curves_3d(&crv);
+            if curves.is_empty() {
+                continue;
+            }
+            let req_body = format!("Flat3D_R{run_id}_{}", it.harness_id);
+            if let Ok(pr) = run_cmd(
+                "solid.pipe",
+                json!({
+                    "path_sketch": sk_ref,
+                    "path": curves,
+                    "diameter": mm_expr(od),
+                    "operation": "new",
+                    "name": format!("{req_body} Pipe"),
+                    "body_name": req_body
+                }),
             ) {
                 calls_used += 1;
-                if let Some(fid) = sr.get("feature").and_then(|v| v.as_u64()) {
+                if let Some(fid) = pr.get("feature").and_then(|v| v.as_u64()) {
                     push_unique_u64(&mut created_features, fid);
                 }
-                let ab = sr
+                let actual = pr
                     .get("created_bodies")
                     .and_then(|v| v.as_array())
                     .and_then(|a| a.first())
                     .and_then(|v| v.as_str())
-                    .unwrap_or(&bname)
+                    .unwrap_or(&req_body)
                     .to_string();
-                let _ = run_cmd("appearance.assign", json!({ "bodies": [&ab], "color": col }));
+                let col = if it.wire_count <= 1 {
+                    it.core_color_hex.as_deref().unwrap_or("#d93025")
+                } else {
+                    "#2b3038"
+                };
+                let _ = run_cmd("appearance.assign", json!({ "bodies": [&actual], "color": col }));
                 calls_used += 1;
-                created_bodies.push(ab);
+                created_bodies.push(actual);
             }
         }
-        let has_end_child = it.children.iter().any(|c| c.attach_mode == "end_continue");
-        if calls_used + 4 <= max_calls && !has_end_child && (it.vg_end_shell.is_some() || it.end_finish != "none") {
-            let q = to_3d(*seg.polyline.last().unwrap());
-            let is_vg = it.vg_end_shell.is_some() || is_vg95234_finish(&it.end_finish);
-            let r = if is_vg { (od * 1.05).clamp(6.0, 20.0) } else { (od * 0.65).clamp(2.2, 8.0) };
-            let col = if is_vg { "#4b5320" } else { "#d5dce4" };
-            let bname = format!("Flat3D_R{run_id}_{}_EndTerm", it.harness_id);
-            if let Ok(sr) = run_cmd(
-                "solid.sphere",
-                json!({ "radius": r, "center": [q[0], q[1], q[2]], "operation": "new", "body_name": bname }),
-            ) {
-                calls_used += 1;
-                if let Some(fid) = sr.get("feature").and_then(|v| v.as_u64()) {
-                    push_unique_u64(&mut created_features, fid);
+
+        // 3) 분기 전환 부트: 구체(sphere) 대신 실제 접선 방향 부트 칼라 생성
+        if calls_used + 5 <= max_calls && it.has_boot {
+            if let Some(jp) = seg.junction_pt {
+                let (samples, cum_s) = sample_centerline_for_kind(&pts3, route_kind);
+                let frames = compute_bishop_frames(&samples);
+                if samples.len() >= 2 && cum_s.last().copied().unwrap_or(0.0) > 1.0 {
+                    let (_o, _t, u, v) = eval_curve_frame(&samples, &cum_s, &frames, 1.5 * scale);
+                    let q = to_3d(jp);
+                    let bname = format!("Flat3D_R{run_id}_{}_Boot", it.harness_id);
+                    if let Ok((bb, bf, bs)) = attach_collar_on_frame_tracked(
+                        q, u, v, od, (od * 1.4).clamp(6.0, 18.0), (od * 0.35).clamp(1.2, 4.0), &bname,
+                    ) {
+                        let _ = run_cmd("appearance.assign", json!({ "bodies": [&bb], "color": "#1a1d21" }));
+                        calls_used += 5;
+                        created_bodies.push(bb);
+                        for f in bf { push_unique_u64(&mut created_features, f); }
+                        for s in bs { push_unique_val(&mut created_sketches, &s); }
+                    }
                 }
-                let ab = sr
-                    .get("created_bodies")
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&bname)
-                    .to_string();
-                let _ = run_cmd("appearance.assign", json!({ "bodies": [&ab], "color": col }));
-                calls_used += 1;
-                created_bodies.push(ab);
             }
         }
     }
@@ -2148,12 +2682,49 @@ fn build_3d_flat_unfolded_solids(
     if !created_sketches.is_empty() {
         hide_sketches_in_browser(&created_sketches);
     }
-    let flat_group = if !created_bodies.is_empty() {
+    let flat_group = if use_group && !created_bodies.is_empty() {
         group_harness_bodies(&format!("Formboard_3D_Flat_R{run_id}"), &created_bodies, in_preview)
     } else {
         None
     };
     (created_bodies, created_sketches, created_features, flat_group, skipped_count)
+}
+
+fn delete_temp_unfolded_items(del_feats: &[u64], del_bodies: &[String]) {
+    if !del_feats.is_empty() {
+        let mut sorted = del_feats.to_vec();
+        sorted.sort_unstable();
+        sorted.reverse();
+        let _ = run_cmd("timeline.delete", json!({ "features": sorted }));
+    }
+    if !del_bodies.is_empty() {
+        let live_set: Option<HashSet<String>> =
+            run_cmd("document.inspect", json!({ "bodies": "names" }))
+                .ok()
+                .and_then(|d| {
+                    d.get("bodies").and_then(|v| v.as_array()).map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| {
+                                x.as_str()
+                                    .or_else(|| x.get("name").and_then(|n| n.as_str()))
+                                    .map(String::from)
+                            })
+                            .collect()
+                    })
+                });
+        let survivors: Vec<String> = match live_set {
+            Some(ref live) => del_bodies
+                .iter()
+                .filter(|b| live.contains(b.as_str()))
+                .cloned()
+                .collect(),
+            None if del_feats.is_empty() => del_bodies.to_vec(),
+            None => Vec::new(),
+        };
+        if !survivors.is_empty() {
+            let _ = run_cmd("solid.remove", json!({ "bodies": survivors }));
+        }
+    }
 }
 
 pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
@@ -2191,11 +2762,15 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
         None
     };
 
-    let trees = collect_formboard_trees(&map, filter_id.as_deref());
+    let trees = collect_formboard_trees_ex(&map, filter_id.as_deref(), p.include_children);
     if trees.is_empty() {
         return Err(invalid_input(
             "harness_id",
-            "펼침 전개도로 생성할 저장된 하네스가 없습니다. 먼저 하네스를 생성해 주세요.",
+            if p.include_all {
+                "펼침 전개도로 생성할 저장된 하네스가 없습니다. 먼저 하네스를 생성해 주세요."
+            } else {
+                "전개할 케이블을 뷰포트에서 클릭하거나 하네스 ID를 선택해 주세요."
+            },
         ));
     }
 
@@ -2309,39 +2884,108 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
         sketch_ref = Some(sk_val);
     }
 
-    // 2) 선택: 3D 평면 펼침 솔리드 생성 (바닥 XY 평면에 전체 하네스를 3D 파이프로 납작하게 펼쳐 배치)
+    // 2) 선택: 3D 평면 펼침 솔리드 생성 + 별도 STEP 파일 자동 저장 + 원본 문서 정리
+    let prefix = sanitize_prefix(&p.file_prefix, "harness_unfolded");
+    let step_filename = if !p.include_all && trees.len() == 1 {
+        format!("{prefix}_{}.step", sanitize_prefix(&trees[0].harness_id, "cable"))
+    } else {
+        format!("{prefix}.step")
+    };
+    let detail_full = p.detail_3d_mode != "light";
     let mut flat_3d_bodies: Vec<String> = Vec::new();
     let mut flat_3d_sketches: Vec<Value> = Vec::new();
     let mut flat_3d_features: Vec<u64> = Vec::new();
     let mut flat_3d_group: Option<u64> = None;
     let mut flat_3d_skipped = 0usize;
+    let mut step_exported = false;
+    let mut kept_in_source_doc = false;
+    let mut written_files = Vec::new();
+
     if p.create_3d_flat {
-        let budget_3d = 210usize.saturating_sub(sketch_calls_used + 10);
-        let (fb, fsk, ff, fg, skipped) = build_3d_flat_unfolded_solids(
-            &segs,
-            scale,
-            p.flat_offset_y_mm,
-            p.z_offset_mm,
-            run_id,
-            in_preview,
-            budget_3d,
-        );
+        let budget_3d = 195usize.saturating_sub(sketch_calls_used);
+        let export_only = p.export_step && !p.keep_in_source_doc;
+        // 별도 STEP 파일 전용 저장 시 원점(0,0,0) 기준으로 깔끔하게 펼쳐 새 파일에서 바로 중앙 정렬
+        let eff_offset_y = if export_only { 0.0 } else { p.flat_offset_y_mm };
+        let eff_z = if export_only { 0.0 } else { p.z_offset_mm };
+        let comp_name = if !p.include_all && trees.len() == 1 {
+            format!("Unfolded_{}_R{run_id}", trees[0].harness_id)
+        } else {
+            format!("Unfolded_All_R{run_id}")
+        };
+
+        let (fb, fsk, ff, fg, skipped) = {
+            let _comp_scope = ComponentScope::enter(p.keep_in_source_doc, &comp_name, in_preview);
+            build_3d_flat_unfolded_solids(
+                &segs,
+                scale,
+                eff_offset_y,
+                eff_z,
+                run_id,
+                detail_full,
+                in_preview,
+                budget_3d,
+                p.keep_in_source_doc,
+            )
+        };
         flat_3d_bodies = fb;
         flat_3d_sketches = fsk;
         flat_3d_features = ff;
         flat_3d_group = fg;
         flat_3d_skipped = skipped;
+
+        if p.export_step && !in_preview && !flat_3d_bodies.is_empty() {
+            let step_try = run_cmd(
+                "file.export_step",
+                json!({
+                    "path": step_filename,
+                    "bodies": flat_3d_bodies,
+                    "structure": "products"
+                }),
+            )
+            .or_else(|e| match e {
+                PluginError::CommandFailed(_) => run_cmd(
+                    "file.export_step",
+                    json!({
+                        "path": step_filename,
+                        "bodies": flat_3d_bodies
+                    }),
+                ),
+                other => Err(other),
+            });
+            match step_try {
+                Ok(_) => {
+                    step_exported = true;
+                    written_files.push(step_filename.clone());
+                }
+                Err(e) => {
+                    log_msg(
+                        Level::Warn,
+                        &format!("[Harness-Formboard] STEP 저장 실패({step_filename}): {e:?} -> 원본 문서에 전개 바디를 유지합니다."),
+                    );
+                }
+            }
+        }
+
+        if step_exported && !p.keep_in_source_doc && !in_preview {
+            delete_temp_unfolded_items(&flat_3d_features, &flat_3d_bodies);
+            kept_in_source_doc = false;
+        } else if !flat_3d_bodies.is_empty() {
+            kept_in_source_doc = true;
+            if !p.keep_in_source_doc && flat_3d_group.is_none() {
+                flat_3d_group = group_harness_bodies(&comp_name, &flat_3d_bodies, in_preview);
+            }
+        }
     }
 
-    // 생성된 전개도 메타데이터 저장 (추후 1-클릭 교체/삭제 지원)
-    if !in_preview && (sketch_ref.is_some() || !flat_3d_bodies.is_empty()) {
+    // 생성된 전개도 메타데이터 저장 (원본 문서에 2D 스케치나 3D 전개 바디가 실제로 남아 있는 경우만)
+    if !in_preview && (sketch_ref.is_some() || (kept_in_source_doc && !flat_3d_bodies.is_empty())) {
         save_stored_formboard(
             json!({
                 "run_id": run_id,
                 "sketch": sketch_ref,
-                "flat_3d_bodies": flat_3d_bodies,
-                "flat_3d_sketches": flat_3d_sketches,
-                "flat_3d_features": flat_3d_features,
+                "flat_3d_bodies": if kept_in_source_doc { flat_3d_bodies.clone() } else { Vec::new() },
+                "flat_3d_sketches": if kept_in_source_doc { flat_3d_sketches.clone() } else { Vec::new() },
+                "flat_3d_features": if kept_in_source_doc { flat_3d_features.clone() } else { Vec::new() },
                 "flat_3d_group": flat_3d_group,
                 "segment_count": segs.len()
             }),
@@ -2356,9 +3000,7 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
     let svg_text = render_formboard_svg(&segs, width_mm, height_mm, scale);
     let html_text = render_formboard_html(&segs, &cavities, &svg_text, scale);
     let dxf_text = render_formboard_dxf(&segs, &cavities, width_mm, height_mm, scale);
-    let prefix = sanitize_prefix(&p.file_prefix, "harness_unfolded");
     let mut saved_blobs = Vec::new();
-    let mut written_files = Vec::new();
 
     if !in_preview {
         let svg_name = format!("{prefix}.svg");
@@ -2393,10 +3035,16 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
 
     let flat_note = if p.create_3d_flat {
         format!(
-            " | 3D평면펼침={}바디{}",
+            " | 3D평면펼침={}바디({}{}{})",
             flat_3d_bodies.len(),
+            if detail_full { "풀3D" } else { "경량3D" },
+            if step_exported {
+                if kept_in_source_doc { ", STEP저장+원본유지" } else { ", STEP저장(원본정리)" }
+            } else {
+                ", 원본유지"
+            },
             if flat_3d_skipped > 0 {
-                format!("(호출한도로 {flat_3d_skipped}구간 생략 — DXF/HTML은 100% 포함)")
+                format!(", 호출한도로 {flat_3d_skipped}구간 생략")
             } else {
                 String::new()
             }
@@ -2408,7 +3056,7 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
     log_msg(
         Level::Info,
         &format!(
-            "[Harness-Formboard] 전체 펼침 전개도 완료: 루트 {}개 / 총 {}구간 (축척 {scale:.2}:1) | 2D스케치={:?}{flat_note} | 파일저장={}",
+            "[Harness-Formboard] 전개도 완료: 루트 {}개 / 총 {}구간 (축척 {scale:.2}:1) | 2D스케치={:?}{flat_note} | 파일저장={}",
             trees.len(),
             segs.len(),
             sketch_ref,
@@ -2429,6 +3077,10 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
         "segment_count": segs.len(),
         "cavity_table_count": cavities.len(),
         "scale_factor": scale,
+        "detail_3d_mode": p.detail_3d_mode,
+        "step_exported": step_exported,
+        "step_file": if step_exported { json!(step_filename) } else { Value::Null },
+        "kept_in_source_doc": kept_in_source_doc,
         "sketch": sketch_ref,
         "flat_3d_bodies": flat_3d_bodies,
         "flat_3d_group": flat_3d_group,

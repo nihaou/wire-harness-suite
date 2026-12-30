@@ -111,7 +111,7 @@ const CORRUGATED_SPECS: &[CorrugatedSpecDef] = &[
 ];
 
 /// (spec_label, effective_spec_id, outer_od_mm, valley_od_mm, wall_mm, pitch_mm, fit_warn_opt)
-fn resolve_corrugated_dims(
+pub(crate) fn resolve_corrugated_dims(
     spec_id: &str,
     manual_od_mm: f64,
     manual_pitch_mm: f64,
@@ -321,7 +321,7 @@ fn build_corrugated_ribs_on_curve(
 
 /// v1.4.0: 보호피복 종류별 시각 특징(열수축 마감 턱, 편조 교차 나선, 절연테이프 겹침 나선, 마커 양단 트림 링)을 생성합니다.
 #[allow(clippy::too_many_arguments)]
-fn build_sleeve_signature_details(
+pub(crate) fn build_sleeve_signature_details(
     kind: &str,
     span_pts: &[[f64; 3]],
     span_samples: &[[f64; 3]],
@@ -483,7 +483,7 @@ fn build_sleeve_signature_details(
 }
 
 /// 패널 관통 고무 그로밋(중앙 정렬 이중 플랜지 + 오목 패널홈 넥 + 양단 테이퍼 립)을 생성합니다.
-fn build_panel_grommet_group(
+pub(crate) fn build_panel_grommet_group(
     span_samples: &[[f64; 3]],
     span_cum_s: &[f64],
     span_frames: &[([f64; 3], [f64; 3], [f64; 3])],
@@ -536,7 +536,7 @@ fn build_panel_grommet_group(
 }
 
 /// 스파이럴 랩 양쪽 끝단에 스프링링처럼 원형으로 말린 토러스 마감 링(RingA/RingB)을 생성합니다.
-fn build_spiral_end_rings(
+pub(crate) fn build_spiral_end_rings(
     span_pts: &[[f64; 3]],
     bundle_od: f64,
     color_hex: &str,
@@ -641,7 +641,7 @@ fn build_spiral_end_rings(
 }
 
 /// 스팟 테이핑 2단 겹침 랩(기본 넓은 랩 + 중앙 겹침 상단 랩)을 생성합니다.
-fn build_spot_tape_band_group(
+pub(crate) fn build_spot_tape_band_group(
     origin: [f64; 3],
     u: [f64; 3],
     v: [f64; 3],
@@ -733,7 +733,7 @@ fn resolve_sleeve_target_idx(
     find_clicked_sleeve_index(target_harness, rec).unwrap_or(sleeves_len - 1)
 }
 
-fn resolve_tie_dims(kind: &str, width_mm: f64, thickness_mm: f64) -> (f64, f64) {
+pub(crate) fn resolve_tie_dims(kind: &str, width_mm: f64, thickness_mm: f64) -> (f64, f64) {
     let is_tape = kind == "spot_tape_pitch";
     let w = if width_mm.is_finite() && width_mm >= 1.0 {
         width_mm.clamp(1.0, 50.0)
@@ -753,7 +753,7 @@ fn resolve_tie_dims(kind: &str, width_mm: f64, thickness_mm: f64) -> (f64, f64) 
 }
 
 /// 파이프형 피복(케이블타이 동시 생성 토글 대상) 여부
-fn is_pipe_sleeve_kind(kind: &str) -> bool {
+pub(crate) fn is_pipe_sleeve_kind(kind: &str) -> bool {
     matches!(
         kind,
         "heat_shrink"
@@ -767,7 +767,7 @@ fn is_pipe_sleeve_kind(kind: &str) -> bool {
 
 /// 지정 위치(`pct`: 0~100%)에 기존 보호 피복(단독 타이·스팟테이프·패널 그로밋·공통구간 제외)이 덮여 있으면
 /// 가장 큰 외경(mm)을 반환하고, 미피복 구간이면 `base_od`를 반환합니다.
-fn resolve_effective_od_at_pct(
+pub(crate) fn resolve_effective_od_at_pct(
     sleeves: &[Value],
     base_od: f64,
     pct: f64,
@@ -819,7 +819,7 @@ fn resolve_effective_od_at_pct(
 }
 
 /// 타이/스팟테이프의 구간 내 정규화 위치(0.0~1.0) 목록을 계산합니다.
-fn resolve_tie_fracs(
+pub(crate) fn resolve_tie_fracs(
     span_len: f64,
     layout_mode: &str,
     pitch_mm: f64,
@@ -851,7 +851,7 @@ fn resolve_tie_fracs(
 /// Bishop 프레임 `(origin, u, v)` 위에서 데이텀 평면 없이 사실적인 3D 케이블타이
 /// (챔퍼 스트랩 링 + 모따기 경사 래치 헤드(전면 슬롯 관통 홈) + 쐐기형 테이퍼 꼬리 팁)를 생성합니다.
 #[allow(clippy::too_many_arguments)]
-fn attach_cable_tie_on_frame_tracked(
+pub(crate) fn attach_cable_tie_on_frame_tracked(
     origin: [f64; 3],
     u: [f64; 3],
     v: [f64; 3],
@@ -1165,7 +1165,7 @@ fn build_sleeve_dropdown_choices(rec: &Value) -> Vec<Value> {
     out
 }
 
-fn sleeve_style(kind: &str) -> (&'static str, &'static str, &'static str) {
+pub(crate) fn sleeve_style(kind: &str) -> (&'static str, &'static str, &'static str) {
     match kind {
         "braided_mesh" => ("Braid", "#3c4043", "편조 슬리브"),
         "corrugated_loom" => ("Loom", "#4a4f57", "주름관(콜게이트)"),

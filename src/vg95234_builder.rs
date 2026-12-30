@@ -1745,6 +1745,67 @@ pub(crate) fn build_vg95234_for_harness_end(
     })
 }
 
+/// 전개도(3D 평면 펼침) 전용 VG95234 외형 생성: `document.connectors`에 가짜 포트를 등록하지 않고
+/// 실제 바요넷 플러그/부트 3D 솔리드만 생성해 `all_bodies`/`owned_features`/`owned_sketches`를 반환합니다.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_vg95234_visual_only(
+    cid: &str,
+    origin: [f64; 3],
+    cable_exit_dir: [f64; 3],
+    is_angle90: bool,
+    vg_shell_size: &str,
+    bundle_od_mm: f64,
+    wire_count: u32,
+    max_visual_pins: usize,
+) -> Result<HarnessEndVgOutput, PluginError> {
+    let shell_key = if vg_shell_size.trim().is_empty() || vg_shell_size.eq_ignore_ascii_case("auto") {
+        crate::specs::auto_vg95234_shell_for_od(bundle_od_mm)
+    } else {
+        vg_shell_size.trim()
+    };
+    let spec = find_vg95234_shell(shell_key);
+    let (u, v, w) = make_frame(cable_exit_dir);
+    let pin_cnt = wire_count.clamp(1, 37);
+    let plug = build_plug(
+        cid,
+        spec,
+        is_angle90,
+        0.0,
+        90.0,
+        origin,
+        u,
+        vec_scale(v, -1.0),
+        vec_scale(w, -1.0),
+        pin_cnt,
+        max_visual_pins,
+        false,
+        "olive_drab",
+        18.0,
+        None,
+        true,
+        false,
+        false,
+        false,
+    )?;
+    let mut owned_sketches = Vec::new();
+    if let Some(arr) = plug.record.get("owned_sketches").and_then(|x| x.as_array()) {
+        for s in arr { push_unique_val(&mut owned_sketches, s); }
+    }
+    let mut owned_features = Vec::new();
+    if let Some(arr) = plug.record.get("owned_features").and_then(|x| x.as_array()) {
+        for f in arr.iter().filter_map(|x| x.as_u64()) { push_unique_u64(&mut owned_features, f); }
+    }
+    Ok(HarnessEndVgOutput {
+        connector_id: cid.to_string(),
+        shell_size: spec.size,
+        port_pt: plug.port_pt,
+        port_dir: plug.port_dir,
+        all_bodies: plug.all_bodies,
+        owned_sketches,
+        owned_features,
+    })
+}
+
 pub(crate) fn execute_create_vg95234(params: &str) -> Result<String, PluginError> {
     let p: CreateVg95234Params = serde_json::from_str(params)
         .map_err(|e| invalid_input("params", format!("입력 파라미터 오류: {e}")))?;
