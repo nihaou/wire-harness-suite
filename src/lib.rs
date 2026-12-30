@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.4.0, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.4.1, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.4.0");
+        assert_eq!(manifest["version"], "1.4.1");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -10188,5 +10188,132 @@ mod tests {
                 "{kind} exceeded safe host_calls budget (240/256): used {calls}"
             );
         }
+    }
+
+    #[test]
+    fn test_v141_run_id_avoids_sleeve_sk_collision_spiral_end_rings_and_single_marker() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let slv = manifest["runtime"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "add-sleeve-cover")
+            .unwrap();
+        let one_of = slv["input_schema"]["properties"]["sleeve_kind"]["oneOf"]
+            .as_array()
+            .unwrap();
+        assert_eq!(one_of.len(), 9, "marker_yellow must be consolidated into single 마커 튜브");
+        assert!(one_of.iter().all(|x| x["const"] != "marker_yellow"));
+        assert!(one_of.iter().any(|x| x["const"] == "marker_white" && x["title"] == "마커 튜브"));
+
+        let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "body": "Harness_R1_KIV",
+                        "bundle_od_mm": 8.0,
+                        "route_kind": "auto_spline_3d",
+                        "spline_points": [[0.0, 0.0, 0.0], [120.0, 0.0, 0.0]],
+                        "all_bodies": ["Harness_R1_KIV"],
+                        "owned_features": [101, 102],
+                        "owned_sketches": [101]
+                    }
+                },
+                "polarity_harnesses": {}
+            }
+        })));
+        let sr = saved_doc.clone();
+        let next_sk = Rc::new(RefCell::new(900u64));
+        let nsk = next_sk.clone();
+        let next_ft = Rc::new(RefCell::new(1900u64));
+        let nft = next_ft.clone();
+        let created_sk_names: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let csn = created_sk_names.clone();
+        let rev_bodies: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let rbs = rev_bodies.clone();
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": true }).to_string()),
+                    "storage.get" => Ok(sr.borrow().to_string()),
+                    "document.inspect" => Ok(json!({
+                        "bodies": ["Harness_R1_KIV"],
+                        "timeline": [
+                            { "id": 10, "name": "H_R1_CableTie_R2_1_Sk", "type": "sketch" }
+                        ],
+                        "sketches": [
+                            { "id": 10, "name": "H_R1_CableTie_R2_1_Sk" }
+                        ]
+                    }).to_string()),
+                    "sketch.create" | "sketch.create3d" => {
+                        let nm = v["name"].as_str().unwrap_or("").to_string();
+                        assert_ne!(nm, "H_R1_CableTie_R2_1_Sk", "next_harness_run_id MUST skip existing _CableTie_R2_");
+                        csn.borrow_mut().push(nm.clone());
+                        let id = { let mut n = nsk.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": nm }).to_string())
+                    }
+                    "sketch.line" => {
+                        assert_eq!(v["closed"], json!(true));
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.line3d" | "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.circle.center" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.revolve" => {
+                        let fid = { let mut f = nft.borrow_mut(); *f += 1; *f };
+                        let bn = v["body_name"].as_str().unwrap_or("").to_string();
+                        rbs.borrow_mut().push(bn.clone());
+                        Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
+                    }
+                    "solid.pipe" | "solid.extrude" => {
+                        let fid = { let mut f = nft.borrow_mut(); *f += 1; *f };
+                        Ok(json!({ "feature": fid, "created_bodies": [v["body_name"]] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                // 1) ties_only must allocate run_id=3 (H_R1_CableTie_R3_*) avoiding legacy R2 sketch name collision
+                let r_tie: Value = serde_json::from_str(&execute_entry(
+                    "add-sleeve-cover",
+                    &json!({
+                        "action": "add",
+                        "harness_id": "H_R1",
+                        "sleeve_kind": "ties_only",
+                        "tie_layout_mode": "count",
+                        "tie_count": 2
+                    })
+                    .to_string(),
+                )?)
+                .unwrap();
+                assert!(r_tie["sleeve_body"].as_str().unwrap().contains("_R3_"), "got {}", r_tie["sleeve_body"]);
+                assert!(created_sk_names.borrow().iter().any(|s| s.ends_with("_StrapSk")), "strap revolve must use _StrapSk");
+
+                // 2) spiral_wrap must include toroidal spring-ring end caps (EndRingA + EndRingB)
+                rev_bodies.borrow_mut().clear();
+                let r_sp: Value = serde_json::from_str(&execute_entry(
+                    "add-sleeve-cover",
+                    &json!({
+                        "action": "add",
+                        "harness_id": "H_R1",
+                        "sleeve_kind": "spiral_wrap",
+                        "start_pct": 10.0,
+                        "end_pct": 90.0
+                    })
+                    .to_string(),
+                )?)
+                .unwrap();
+                let bs = r_sp["bodies"].as_array().unwrap();
+                assert!(bs.iter().any(|b| b.as_str().unwrap_or("").ends_with("_EndRingA")));
+                assert!(bs.iter().any(|b| b.as_str().unwrap_or("").ends_with("_EndRingB")));
+                assert_eq!(rev_bodies.borrow().len(), 2);
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("v1.4.1 run_id collision fix, spiral end rings & marker merge test must pass");
     }
 }

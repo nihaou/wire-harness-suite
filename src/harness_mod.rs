@@ -2953,7 +2953,25 @@ pub(crate) fn extract_created_curves_3d(res: &Value) -> Vec<String> {
 fn scan_max_harness_run_id(v: &Value, max_id: &mut u64) {
     match v {
         Value::String(s) => {
-            for prefix in ["Harness3D_R", "Harness_R", "Line3D_R", "Points3D_R", "WH_PreviewPt_R", "WH_PreviewMoveTo_R", "WH_PreviewMoveFrom_R"] {
+            for prefix in [
+                "Harness3D_R",
+                "Harness_R",
+                "Line3D_R",
+                "Points3D_R",
+                "WH_PreviewPt_R",
+                "WH_PreviewMoveTo_R",
+                "WH_PreviewMoveFrom_R",
+                "_CableTie_R",
+                "_Loom_R",
+                "_Shrink_R",
+                "_Braid_R",
+                "_Tape_R",
+                "_SpotTape_R",
+                "_Grommet_R",
+                "_SpiralWrap_R",
+                "_MarkerY_R",
+                "_MarkerW_R",
+            ] {
                 let mut rest = s.as_str();
                 while let Some(idx) = rest.find(prefix) {
                     let after = &rest[(idx + prefix.len())..];

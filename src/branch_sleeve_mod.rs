@@ -532,6 +532,111 @@ fn build_panel_grommet_group(
     (bodies, feats, sks)
 }
 
+/// 스파이럴 랩 양쪽 끝단에 스프링링처럼 원형으로 말린 토러스 마감 링(RingA/RingB)을 생성합니다.
+fn build_spiral_end_rings(
+    span_pts: &[[f64; 3]],
+    bundle_od: f64,
+    color_hex: &str,
+    label_prefix: &str,
+) -> (Vec<String>, Vec<u64>, Vec<Value>) {
+    let mut bodies = Vec::new();
+    let mut feats = Vec::new();
+    let mut sks = Vec::new();
+    let (samples, cum_s) = sample_centerline_for_kind(span_pts, "auto_spline_3d");
+    let total_len = cum_s.last().copied().unwrap_or(0.0);
+    if samples.len() < 2 || total_len < 4.0 {
+        return (bodies, feats, sks);
+    }
+    let frames = compute_bishop_frames(&samples);
+    let r_helix = bundle_od * 0.5 + (bundle_od * 0.12).clamp(0.8, 2.0);
+    let strand_od = (bundle_od * 0.16).clamp(1.2, 2.6);
+    let ring_r = (strand_od * 0.54).max(0.55);
+
+    for (ri, (s_pos, suffix)) in [(0.0_f64, "EndRingA"), (total_len, "EndRingB")].iter().enumerate() {
+        let (origin, t_vec, u_vec, v_vec) = eval_curve_frame(&samples, &cum_s, &frames, *s_pos);
+        let sk_name = format!("{label_prefix}_{suffix}Sk");
+        let bname = format!("{label_prefix}_{suffix}");
+        let mut built = false;
+        if let Ok(sk_res) = run_cmd(
+            "sketch.create",
+            json!({
+                "plane": {
+                    "origin": origin,
+                    "x_dir": u_vec,
+                    "y_dir": t_vec
+                },
+                "name": sk_name
+            }),
+        ) {
+            let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
+            let draw_r = run_cmd(
+                "sketch.circle.center",
+                json!({ "center": [r_helix, 0.0], "radius": ring_r }),
+            );
+            let fin_r = run_cmd("sketch.finish", json!({}));
+            if let Ok(ref fv) = fin_r {
+                if sk_ref.is_string() {
+                    if let Some(id) = extract_scalar_sketch_ref(fv).filter(|x| x.is_number()) {
+                        sk_ref = id;
+                    }
+                }
+            }
+            if draw_r.is_ok() && fin_r.is_ok() {
+                if let Ok(rev_res) = run_cmd(
+                    "solid.revolve",
+                    json!({
+                        "sketch": sk_ref,
+                        "profiles": [{ "point": [r_helix, 0.0] }],
+                        "exact_regions": true,
+                        "axis": "y",
+                        "angle": "360.0000 deg",
+                        "convention": "sketch_normal",
+                        "operation": "new",
+                        "name": bname,
+                        "body_name": bname
+                    }),
+                ) {
+                    let actual = rev_res
+                        .get("created_bodies")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&bname)
+                        .to_string();
+                    bodies.push(actual);
+                    if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut feats, sid); }
+                    if let Some(fid) = rev_res.get("feature").and_then(|v| v.as_u64()) { push_unique_u64(&mut feats, fid); }
+                    push_unique_val(&mut sks, &sk_ref);
+                    built = true;
+                } else {
+                    discard_orphan_sketch(&sk_ref);
+                }
+            } else {
+                discard_orphan_sketch(&sk_ref);
+            }
+        }
+        if !built {
+            if let Ok((cb, cf, cs)) = attach_collar_on_frame_tracked(
+                origin,
+                u_vec,
+                v_vec,
+                bundle_od,
+                strand_od * 1.15,
+                strand_od * 0.9,
+                &format!("{label_prefix}_EndCollar{}", ri + 1),
+            ) {
+                bodies.push(cb);
+                for f in cf { push_unique_u64(&mut feats, f); }
+                for s in cs { push_unique_val(&mut sks, &s); }
+            }
+        }
+    }
+    if !bodies.is_empty() {
+        let _ = run_cmd("appearance.assign", json!({ "bodies": bodies, "color": color_hex }));
+    }
+    (bodies, feats, sks)
+}
+
 /// 스팟 테이핑 2단 겹침 랩(기본 넓은 랩 + 중앙 겹침 상단 랩)을 생성합니다.
 fn build_spot_tape_band_group(
     origin: [f64; 3],
@@ -705,7 +810,7 @@ fn attach_cable_tie_on_frame_tracked(
     let chamfer = (band_th * 0.22).min(band_w * 0.16).clamp(0.12, 0.45);
     let hw = band_w.max(1.0) * 0.5;
     let mut strap_built = false;
-    let strap_sk_name = format!("{label}_Sk");
+    let strap_sk_name = format!("{label}_StrapSk");
     let strap_body_req = format!("{label}_Collar");
     if let Ok(sk_res) = run_cmd(
         "sketch.create",
@@ -997,7 +1102,7 @@ fn sleeve_style(kind: &str) -> (&'static str, &'static str, &'static str) {
         "braided_mesh" => ("Braid", "#3c4043", "편조 슬리브"),
         "corrugated_loom" => ("Loom", "#4a4f57", "주름관(콜게이트)"),
         "marker_yellow" => ("MarkerY", "#f4b400", "황색 마커 튜브"),
-        "marker_white" => ("MarkerW", "#f1f3f4", "백색 마커 튜브"),
+        "marker_white" => ("MarkerW", "#f1f3f4", "마커 튜브"),
         "tape_wrap" => ("Tape", "#202124", "절연 테이핑"),
         "panel_grommet" => ("Grommet", "#181b20", "패널 관통 그로밋"),
         "spot_tape_pitch" => ("SpotTape", "#1c1f24", "스팟 테이핑"),
@@ -1903,7 +2008,7 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
     if p.sleeve_kind == "spiral_wrap" {
         let req_body = format!("{hid}_{tag}_R{run_id}");
         let spiral_pitch = (base_od * 1.15).clamp(8.0, 22.0);
-        let (spiral_body, mut new_feats, new_sketches) =
+        let (spiral_body, mut new_feats, mut new_sketches) =
             crate::route_edit_mod::build_helical_spiral_wrap_body(
                 &span_pts,
                 base_od,
@@ -1912,10 +2017,19 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
                 &req_body,
                 &sk_name,
             )?;
+        let (ring_bs, ring_fs, ring_sks) = build_spiral_end_rings(
+            &span_pts,
+            base_od,
+            color_hex,
+            &req_body,
+        );
+        let mut new_bodies = vec![spiral_body.clone()];
+        new_bodies.extend(ring_bs);
+        for f in ring_fs { push_unique_u64(&mut new_feats, f); }
+        for s in ring_sks { push_unique_val(&mut new_sketches, &s); }
         if p.hide_helper_sketches {
             hide_sketches_in_browser(&new_sketches);
         }
-        let new_bodies = vec![spiral_body.clone()];
         let mut sleeves: Vec<Value> = rec
             .get("sleeves")
             .and_then(|v| v.as_array())
@@ -1947,8 +2061,10 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
             .unwrap_or_default();
-        if !all_b.contains(&spiral_body) {
-            all_b.push(spiral_body.clone());
+        for b in &new_bodies {
+            if !all_b.contains(b) {
+                all_b.push(b.clone());
+            }
         }
         let mut owned_f: Vec<u64> = rec
             .get("owned_features")
@@ -1976,7 +2092,8 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
         log_msg(
             Level::Info,
             &format!(
-                "[Harness-Sleeve] {hid} 3D 나선형 스파이럴 랩 적용 완료: {spiral_body} ({lo_pct:.0}%~{hi_pct:.0}%)"
+                "[Harness-Sleeve] {hid} 3D 나선형 스파이럴 랩 적용 완료: {spiral_body} ({lo_pct:.0}%~{hi_pct:.0}%, 양단 스프링링 {}개)",
+                new_bodies.len().saturating_sub(1)
             ),
         );
         return Ok(json!({
@@ -1986,7 +2103,7 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             "sleeve_kind": p.sleeve_kind,
             "sleeve_color": p.sleeve_color,
             "body": spiral_body,
-            "bodies": [spiral_body],
+            "bodies": new_bodies,
             "replaced_index": replaced_idx_1based,
             "replaced_features_deleted": replaced_feats_deleted
         })
@@ -3511,6 +3628,15 @@ pub(crate) fn rebuild_sleeves_on_path(
             sl_bodies.push(sb);
             for f in sf { push_unique_u64(&mut sl_feats, f); }
             for s in ssk { push_unique_val(&mut sl_sks, &s); }
+            let (ring_bs, ring_fs, ring_sks) = build_spiral_end_rings(
+                &span_pts,
+                bundle_od,
+                color_hex,
+                &req_body,
+            );
+            sl_bodies.extend(ring_bs);
+            for f in ring_fs { push_unique_u64(&mut sl_feats, f); }
+            for s in ring_sks { push_unique_val(&mut sl_sks, &s); }
         } else if kind == "panel_grommet" {
             let (g_bs, g_fs, g_sks) = build_panel_grommet_group(
                 &span_samples,
