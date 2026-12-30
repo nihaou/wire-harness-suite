@@ -1753,7 +1753,7 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
                 }
             }
             "show_edit_sketch" => format!(
-                "{hid}({n}점) | [실행/반영] → 점 M이동 → 스케치완료 → 패널 [반영/완료]!"
+                "{hid}({n}점) | 이동→완료 후 [하네스 관리] 패널 [반영/완료] 1클릭!"
             ),
             "move_point" if n >= 2 => {
                 if pt_num == 0 {
@@ -2646,6 +2646,8 @@ fn rebuild_single_harness_route(
         "terminal_straight_mm": saved_term_straight.unwrap_or(2.0),
         "start_face_normal": saved_start_nf,
         "end_face_normal": saved_end_nf,
+        "start_mount_point": old_rec.get("start_mount_point").cloned().unwrap_or(Value::Null),
+        "end_mount_point": old_rec.get("end_mount_point").cloned().unwrap_or(Value::Null),
         "start_exit_dir": saved_start_exit,
         "end_exit_dir": saved_end_exit,
         "start_term_orient": old_rec.get("start_term_orient").cloned().unwrap_or_else(|| json!("auto")),

@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.3.3, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.3.4, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.3.3");
+        assert_eq!(manifest["version"], "1.3.4");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -8931,5 +8931,158 @@ mod tests {
             },
         );
         res.expect("v1.3.2 auto-popup + edit-harness full saved-value restore test must pass");
+    }
+
+    #[test]
+    fn test_v134_edit_harness_gauge_change_keeps_ring_terminal_flush_on_mount_face() {
+        let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({ "document": { "harnesses": {}, "connectors": {} } })));
+        let sr = saved_doc.clone();
+        let next_sk = Rc::new(RefCell::new(1100u64));
+        let nsk = next_sk.clone();
+        let ring_sk_zs: Rc<RefCell<Vec<f64>>> = Rc::new(RefCell::new(Vec::new()));
+        let rzs = ring_sk_zs.clone();
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "model.faces" => Ok(json!({
+                        "body": "Flange",
+                        "faces": [
+                            { "index": 0, "surface_type": "plane", "centroid": [0.0, 0.0, 10.0], "plane_normal": [0.0, 0.0, 1.0] },
+                            { "index": 1, "surface_type": "plane", "centroid": [0.0, 0.0, 18.0], "plane_normal": [0.0, 0.0, 1.0] }
+                        ]
+                    }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": ["Flange"], "timeline": [], "sketches": [] }).to_string()),
+                    "storage.get" => Ok(sr.borrow().to_string()),
+                    "storage.patch" => {
+                        if let Some(hm) = v.pointer("/patch/harnesses").and_then(|x| x.as_object()) {
+                            let mut d = sr.borrow_mut();
+                            for (k, val) in hm {
+                                d["document"]["harnesses"][k] = val.clone();
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "sketch.create" => {
+                        let id = { let mut n = nsk.borrow_mut(); *n += 1; *n };
+                        let nm = v["name"].as_str().unwrap_or("");
+                        if nm.contains("JOR") || nm.contains("Ring") || nm.contains("Lug") {
+                            if let Some(z) = v.pointer("/plane/origin/2").and_then(|x| x.as_f64()) {
+                                rzs.borrow_mut().push(z);
+                            }
+                        }
+                        Ok(json!({ "sketch": id, "name": nm }).to_string())
+                    }
+                    "sketch.create3d" => {
+                        let id = { let mut n = nsk.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d.control_point" | "sketch.spline3d" | "sketch.line3d" | "sketch.line" | "sketch.circle.center" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" => Ok(json!({ "feature": 1150, "created_bodies": [v["body_name"]] }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                // 1) Create KIV 1.5SQ harness with pin_terminal -> ring_terminal on z=10.0mm Flange face
+                let r1: Value = serde_json::from_str(&execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "type": "vertex", "body": "Flange", "point": [-35.0, 0.0, 10.0] },
+                            { "type": "vertex", "body": "Flange", "point": [35.0, 0.0, 10.0] }
+                        ],
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "strip_jacket": false,
+                        "terminal_finish": "pin_terminal",
+                        "terminal_end_finish": "ring_terminal"
+                    }).to_string(),
+                )?).unwrap();
+                let hid = r1["harness_id"].as_str().unwrap().to_string();
+                let rec1 = saved_doc.borrow()["document"]["harnesses"][&hid].clone();
+                assert!(
+                    (rec1["end_mount_point"][2].as_f64().unwrap() - 10.0).abs() < 1e-4,
+                    "end_mount_point must be saved at flange z=10.0"
+                );
+                let jor15 = crate::specs::resolve_jor_ring_spec(1.5, 3.0, "auto", false);
+                let jor10 = crate::specs::resolve_jor_ring_spec(10.0, 6.2, "auto", false);
+                assert!(jor10.barrel_od_mm > jor15.barrel_od_mm + 1.5, "10SQ JOR barrel must be significantly thicker than 1.5SQ");
+
+                // 2) Upgrade KIV 1.5SQ -> KIV 10SQ via edit-harness:
+                //    Ring terminal bottom MUST stay EXACTLY flush at z = 10.000mm (NOT sink!)
+                let r2: Value = serde_json::from_str(&execute_entry(
+                    "edit-harness",
+                    &json!({
+                        "harness_id": hid,
+                        "wire_spec": "kiv_10sq",
+                        "wire_count": 1,
+                        "strip_jacket": false,
+                        "terminal_finish": "pin_terminal",
+                        "terminal_end_finish": "ring_terminal"
+                    }).to_string(),
+                )?).unwrap();
+                assert_eq!(r2["status"], json!("ok"));
+                let rec2 = saved_doc.borrow()["document"]["harnesses"][&hid].clone();
+                let e_pt2 = rec2["raw_guide_waypoints"].as_array().unwrap().last().unwrap()[2].as_f64().unwrap();
+                let expected_e2 = 10.0 + jor10.barrel_od_mm * 0.5;
+                assert!(
+                    (e_pt2 - expected_e2).abs() < 0.05,
+                    "10SQ ring anchor must lift to z={expected_e2:.2} so bottom is 0mm flush on z=10.0! got {e_pt2:.2}"
+                );
+
+                // 3) Simulate legacy record (remove end_mount_point) & downgrade back to KIV 1.5SQ ->
+                //    must mathematically recover p_mount=10.0 and still sit EXACTLY flush at z=10.0!
+                saved_doc.borrow_mut()["document"]["harnesses"][&hid]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("end_mount_point");
+                let _r3: Value = serde_json::from_str(&execute_entry(
+                    "edit-harness",
+                    &json!({
+                        "harness_id": hid,
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "strip_jacket": false,
+                        "terminal_finish": "pin_terminal",
+                        "terminal_end_finish": "ring_terminal"
+                    }).to_string(),
+                )?).unwrap();
+                let rec3 = saved_doc.borrow()["document"]["harnesses"][&hid].clone();
+                let e_pt3 = rec3["raw_guide_waypoints"].as_array().unwrap().last().unwrap()[2].as_f64().unwrap();
+                let expected_e3 = 10.0 + jor15.barrel_od_mm * 0.5;
+                assert!(
+                    (e_pt3 - expected_e3).abs() < 0.05,
+                    "legacy record must recover p_mount=10.0 and set 1.5SQ ring anchor to z={expected_e3:.2}! got {e_pt3:.2}"
+                );
+
+                // 4) Explicitly pick new end_mount_face at z=18.0mm -> ring snaps flush onto z=18.0!
+                let _r4: Value = serde_json::from_str(&execute_entry(
+                    "edit-harness",
+                    &json!({
+                        "harness_id": hid,
+                        "wire_spec": "kiv_10sq",
+                        "wire_count": 1,
+                        "strip_jacket": false,
+                        "terminal_finish": "pin_terminal",
+                        "terminal_end_finish": "ring_terminal",
+                        "end_mount_face": [{ "type": "face", "body": "Flange", "index": 1, "point": [35.0, 0.0, 18.0] }]
+                    }).to_string(),
+                )?).unwrap();
+                let rec4 = saved_doc.borrow()["document"]["harnesses"][&hid].clone();
+                assert!((rec4["end_mount_point"][2].as_f64().unwrap() - 18.0).abs() < 1e-4);
+                let e_pt4 = rec4["raw_guide_waypoints"].as_array().unwrap().last().unwrap()[2].as_f64().unwrap();
+                assert!(
+                    (e_pt4 - (18.0 + jor10.barrel_od_mm * 0.5)).abs() < 0.05,
+                    "explicit end_mount_face z=18.0 must snap ring flush on z=18.0! got {e_pt4:.2}"
+                );
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("v1.3.4 edit-harness flush ring terminal test must pass");
     }
 }

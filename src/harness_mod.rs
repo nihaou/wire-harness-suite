@@ -499,6 +499,10 @@ struct EditHarnessParams {
     group_bodies: bool,
     #[serde(default)]
     group_timeline: bool,
+    #[serde(default)]
+    start_mount_face: Vec<Value>,
+    #[serde(default)]
+    end_mount_face: Vec<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -5469,6 +5473,7 @@ pub(crate) fn build_stripped_from_points_kind(
 
 pub(crate) struct EndMountResolved {
     pub(crate) wire_anchor: Option<[f64; 3]>,
+    pub(crate) mount_point: Option<[f64; 3]>,
     pub(crate) forced_stub_dir: Option<[f64; 3]>,
     pub(crate) min_stub_len: f64,
     pub(crate) face_normal: Option<[f64; 3]>,
@@ -5588,6 +5593,7 @@ pub(crate) fn resolve_end_termination_mount(
 ) -> Result<EndMountResolved, PluginError> {
     let mut out = EndMountResolved {
         wire_anchor: None,
+        mount_point: None,
         forced_stub_dir: None,
         min_stub_len: 0.0,
         face_normal: None,
@@ -5683,6 +5689,7 @@ pub(crate) fn resolve_end_termination_mount(
             in_preview,
         )?;
         out.wire_anchor = Some(vg.port_pt);
+        out.mount_point = Some(p_mount);
         out.forced_stub_dir = Some(vg.port_dir);
         out.min_stub_len = 20.0;
         out.face_normal = Some(outward);
@@ -5717,6 +5724,7 @@ pub(crate) fn resolve_end_termination_mount(
                 let lead = terminal_end_lead_spec_ex(finish, area_sq, single_core_od, ring_bolt_size, "bolt_center", terminal_length_mm, Some(terminal_straight_mm));
                 // 링단자 뒷면이 p_mount(선택 면 또는 자동감지 면)에 0mm 밀착되도록 전선 중심선을 +nf * barrel_od/2 만큼 평행 부양
                 out.wire_anchor = Some(vec_add(p_mount, vec_scale(nf, spec.barrel_od_mm * 0.5)));
+                out.mount_point = Some(p_mount);
                 out.forced_stub_dir = Some(exit_dir);
                 out.min_stub_len = terminal_lead_q3_mm(lead).max(lead.collar_back_mm + 1.0);
                 out.face_normal = Some(nf);
@@ -5729,6 +5737,7 @@ pub(crate) fn resolve_end_termination_mount(
                     let spec = resolve_jop_pin_spec(area_sq, single_core_od);
                     let lead = terminal_end_lead_spec_ex(finish, area_sq, single_core_od, ring_bolt_size, "bolt_center", terminal_length_mm, Some(terminal_straight_mm));
                     out.wire_anchor = Some(vec_sub(p_mount, vec_scale(nf, spec.pin_len_f_mm)));
+                    out.mount_point = Some(p_mount);
                     out.forced_stub_dir = Some(nf);
                     out.min_stub_len = terminal_lead_q3_mm(lead).max(spec.pin_len_f_mm + spec.collar_len_e_mm + 1.0);
                     out.face_normal = Some(nf);
@@ -5742,6 +5751,7 @@ pub(crate) fn resolve_end_termination_mount(
                     let flen = terminal_length_mm.clamp(2.0, 50.0);
                     let lead = terminal_end_lead_spec_ex(finish, area_sq, single_core_od, ring_bolt_size, "bolt_center", terminal_length_mm, Some(terminal_straight_mm));
                     out.wire_anchor = Some(vec_sub(p_mount, vec_scale(nf, flen)));
+                    out.mount_point = Some(p_mount);
                     out.forced_stub_dir = Some(nf);
                     out.min_stub_len = terminal_lead_q3_mm(lead).max(flen + 2.0);
                     out.face_normal = Some(nf);
@@ -7343,6 +7353,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
     let raw_pn = resolved[n_wp - 1].point;
     let empty_mount = || EndMountResolved {
         wire_anchor: None,
+        mount_point: None,
         forced_stub_dir: None,
         min_stub_len: 0.0,
         face_normal: None,
@@ -8572,6 +8583,8 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             "terminal_straight_mm": p.terminal_straight_mm,
             "start_face_normal": start_mount.face_normal,
             "end_face_normal": end_mount.face_normal,
+            "start_mount_point": start_mount.mount_point,
+            "end_mount_point": end_mount.mount_point,
             "start_exit_dir": start_mount.exit_dir.or_else(|| start_exit_resolved.map(|(d, _, _)| d)),
             "end_exit_dir": end_mount.exit_dir.or_else(|| end_exit_resolved.map(|(d, _, _)| d)),
             "start_term_orient": p.start_term_orient,
@@ -11663,7 +11676,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
             )
         })?;
 
-    let base_pts: Vec<[f64; 3]> = old_rec
+    let mut base_pts: Vec<[f64; 3]> = old_rec
         .get("raw_guide_waypoints")
         .or_else(|| old_rec.get("base_waypoints"))
         .or_else(|| old_rec.get("spline_points"))
@@ -11691,6 +11704,132 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         p.strip_jacket,
         p.jacket_wall_mm,
     )?;
+
+    // v1.3.4: 선 굵기·단자 변경 시 링/Y/핀/페룰 단자가 부착면에 0.000mm 밀착되도록
+    // 부착면 기준점(p_mount)을 (1) 신규 선택 부착면 → (2) 저장된 mount_point → (3) 이전 규격 역산 순으로 복원 후
+    // 새 규격 배럴 반지름(+nf * barrel_od/2) 또는 핀 삽입 깊이(-nf * pin_len_f)로 양단 전선 앵커를 자동 재계산!
+    let mut edit_ctx = ResolveContext::default();
+    let recompute_end_mount = |old_pt: [f64; 3],
+                               saved_mp: Option<[f64; 3]>,
+                               saved_nf: Option<[f64; 3]>,
+                               new_face_pick: &[Value],
+                               old_fin: &str,
+                               new_fin: &str,
+                               old_term_od: f64,
+                               old_area_sq: f64,
+                               old_bolt: &str,
+                               old_term_len: f64,
+                               new_term_od: f64,
+                               new_area_sq: f64,
+                               ctx: &mut ResolveContext|
+     -> ([f64; 3], Option<[f64; 3]>, Option<[f64; 3]>) {
+        let picked_wp = new_face_pick
+            .first()
+            .and_then(|raw| resolve_waypoint(raw, 0, "center", "click", ctx));
+        let picked_nf = picked_wp
+            .as_ref()
+            .and_then(|wp| wp.normal.or(wp.edge_tangent))
+            .and_then(vec_norm);
+        let eff_nf = picked_nf.or_else(|| saved_nf.and_then(vec_norm));
+
+        let p_mount_opt: Option<[f64; 3]> = if let (Some(fwp), Some(nf)) = (&picked_wp, eff_nf) {
+            if fwp.is_planar_face {
+                let d_pl = vec_dot(vec_sub(fwp.point, old_pt), nf);
+                Some(vec_add(old_pt, vec_scale(nf, d_pl)))
+            } else {
+                Some(fwp.point)
+            }
+        } else if let Some(mp) = saved_mp {
+            Some(mp)
+        } else if let Some(nf) = eff_nf {
+            match old_fin {
+                "ring_terminal" | "fork_terminal" => {
+                    let old_s = resolve_jor_ring_spec(old_area_sq, old_term_od, old_bolt, old_fin == "fork_terminal");
+                    Some(vec_sub(old_pt, vec_scale(nf, old_s.barrel_od_mm * 0.5)))
+                }
+                "pin_terminal" => {
+                    let old_s = resolve_jop_pin_spec(old_area_sq, old_term_od);
+                    Some(vec_add(old_pt, vec_scale(nf, old_s.pin_len_f_mm)))
+                }
+                "ferrule" => Some(vec_add(old_pt, vec_scale(nf, old_term_len.clamp(2.0, 50.0)))),
+                _ => Some(old_pt),
+            }
+        } else {
+            None
+        };
+
+        let new_anchor = match (p_mount_opt, eff_nf) {
+            (Some(pm), Some(nf)) if !is_vg95234_finish(new_fin) => match new_fin {
+                "ring_terminal" | "fork_terminal" => {
+                    let new_s = resolve_jor_ring_spec(new_area_sq, new_term_od, &p.ring_bolt_size, new_fin == "fork_terminal");
+                    vec_add(pm, vec_scale(nf, new_s.barrel_od_mm * 0.5))
+                }
+                "pin_terminal" => {
+                    let new_s = resolve_jop_pin_spec(new_area_sq, new_term_od);
+                    vec_sub(pm, vec_scale(nf, new_s.pin_len_f_mm))
+                }
+                "ferrule" => vec_sub(pm, vec_scale(nf, p.terminal_length_mm.clamp(2.0, 50.0))),
+                _ => pm,
+            },
+            _ => old_pt,
+        };
+        (new_anchor, p_mount_opt, eff_nf)
+    };
+
+    let old_sizing_mode = old_rec.get("sizing_mode").and_then(|v| v.as_str()).unwrap_or("wire");
+    let old_ws_key = old_rec.get("wire_spec").and_then(|v| v.as_str()).unwrap_or("kiv_1.5sq");
+    let old_wc = old_rec.get("wire_count").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+    let old_cod = old_rec.get("custom_od_mm").and_then(|v| v.as_f64()).unwrap_or(8.0);
+    let old_sj = old_rec.get("strip_jacket").and_then(|v| v.as_bool()).unwrap_or(false);
+    let old_jw = old_rec.get("jacket_wall_mm").and_then(|v| v.as_f64()).unwrap_or(0.8);
+    let (_, old_bundle_od, old_single_od) = resolve_strip_specs(old_sizing_mode, old_ws_key, old_wc, old_cod, old_sj, old_jw)
+        .unwrap_or_else(|_| ("OLD".to_string(), bundle_od, single_core_od));
+    let old_term_od = if old_sj { old_single_od } else { old_bundle_od.max(old_single_od) };
+    let old_area_sq = estimate_area_sq(old_ws_key, old_single_od);
+    let old_bolt_sz = old_rec.get("ring_bolt_size").and_then(|v| v.as_str()).unwrap_or("auto");
+    let old_term_len_val = old_rec.get("terminal_length_mm").and_then(|v| v.as_f64()).unwrap_or(8.0);
+    let old_s_fin_raw = old_rec.get("terminal_finish").and_then(|v| v.as_str()).unwrap_or("none");
+    let old_e_fin_raw = old_rec.get("terminal_end_finish").and_then(|v| v.as_str()).unwrap_or("same");
+    let old_e_fin_eff = resolve_effective_end_finish(old_s_fin_raw, old_e_fin_raw);
+    let new_e_fin_eff = resolve_effective_end_finish(&p.terminal_finish, &p.terminal_end_finish);
+    let new_term_od = if p.strip_jacket { single_core_od } else { bundle_od.max(single_core_od) };
+    let new_area_sq = estimate_area_sq(spec_key, single_core_od);
+
+    let (new_s_anchor, resolved_s_mount_pt, resolved_s_nf) = recompute_end_mount(
+        base_pts[0],
+        old_rec.get("start_mount_point").and_then(parse_vec3),
+        old_rec.get("start_face_normal").and_then(parse_vec3),
+        &p.start_mount_face,
+        old_s_fin_raw,
+        &p.terminal_finish,
+        old_term_od,
+        old_area_sq,
+        old_bolt_sz,
+        old_term_len_val,
+        new_term_od,
+        new_area_sq,
+        &mut edit_ctx,
+    );
+    let last_bp_idx = base_pts.len() - 1;
+    let (new_e_anchor, resolved_e_mount_pt, resolved_e_nf) = recompute_end_mount(
+        base_pts[last_bp_idx],
+        old_rec.get("end_mount_point").and_then(parse_vec3),
+        old_rec.get("end_face_normal").and_then(parse_vec3),
+        &p.end_mount_face,
+        old_e_fin_eff,
+        new_e_fin_eff,
+        old_term_od,
+        old_area_sq,
+        old_bolt_sz,
+        old_term_len_val,
+        new_term_od,
+        new_area_sq,
+        &mut edit_ctx,
+    );
+    let mount_anchor_changed = dist3(base_pts[0], new_s_anchor) > 0.02
+        || dist3(base_pts[last_bp_idx], new_e_anchor) > 0.02;
+    base_pts[0] = new_s_anchor;
+    base_pts[last_bp_idx] = new_e_anchor;
 
     let old_route_kind = old_rec
         .get("route_kind")
@@ -11721,7 +11860,8 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     let obstacle_mode_changed = old_obs_mode != p.obstacle_mode
         || (p.obstacle_mode == "gravity_flush" && old_grav_dir != p.gravity_dir)
         || (old_obs_clear - p.obstacle_clearance_mm).abs() > 0.05;
-    let bend_changed = obstacle_mode_changed
+    let bend_changed = mount_anchor_changed
+        || obstacle_mode_changed
         || old_req_r_mm
         .map(|r| (r - req_r_mm).abs() > 0.25)
         .unwrap_or(true)
@@ -12105,8 +12245,8 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     );
     let do_strip = p.strip_jacket && (eff_strip_s > 0.2 || eff_strip_e > 0.2);
     let mut path_sketch: Value = json!(null);
-    let saved_start_nf = old_rec.get("start_face_normal").and_then(parse_vec3);
-    let saved_end_nf = old_rec.get("end_face_normal").and_then(parse_vec3);
+    let saved_start_nf = resolved_s_nf;
+    let saved_end_nf = resolved_e_nf;
     let saved_start_exit = old_rec.get("start_exit_dir").and_then(parse_vec3);
     let saved_end_exit = old_rec.get("end_exit_dir").and_then(parse_vec3);
     let saved_multi_mode = old_rec
@@ -12475,6 +12615,8 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "terminal_straight_mm": p.terminal_straight_mm,
         "start_face_normal": saved_start_nf,
         "end_face_normal": saved_end_nf,
+        "start_mount_point": resolved_s_mount_pt,
+        "end_mount_point": resolved_e_mount_pt,
         "start_exit_dir": saved_start_exit,
         "end_exit_dir": saved_end_exit,
         "start_term_orient": old_rec.get("start_term_orient").cloned().unwrap_or_else(|| json!("auto")),
