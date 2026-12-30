@@ -165,10 +165,14 @@ fn parent_dir_of_file(file_path: &str) -> Option<String> {
 
 fn inspect_active_doc_parent_dir() -> Option<String> {
     let doc = run_cmd("document.inspect", json!({ "timeline": "none", "bodies": "none" })).ok()?;
+    let nested = doc.get("document");
     let raw_path = doc
         .get("path")
         .or_else(|| doc.get("file_path"))
         .or_else(|| doc.get("file"))
+        .or_else(|| nested.and_then(|d| d.get("path")))
+        .or_else(|| nested.and_then(|d| d.get("file_path")))
+        .or_else(|| nested.and_then(|d| d.get("file")))
         .and_then(|v| v.as_str())?;
     parent_dir_of_file(raw_path)
 }
@@ -3218,7 +3222,7 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
                 detail_full,
                 in_preview,
                 budget_3d,
-                p.keep_in_source_doc,
+                p.keep_in_source_doc && scope.component_id.is_none(),
             );
             let cid = scope.component_id.clone();
             let cfid = scope.feature_id;
@@ -3275,9 +3279,14 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
                     }
                 }
                 (_, None) => {
+                    let reason = if p.sc_save_location == "source_subfolder" {
+                        "원본 문서가 아직 저장되지 않았거나 문서 경로(path)가 없어"
+                    } else {
+                        "지정 저장 폴더(sc_output_dir)가 비어 있어"
+                    };
                     log_msg(
                         Level::Warn,
-                        "[Harness-Formboard] 원본 파일이 아직 저장되지 않았거나 지정 폴더가 비어 있어 .sc 추출을 건너뛰고 원본 문서에 전개 컴포넌트를 유지합니다(우클릭 → 파일로 추출 가능).",
+                        &format!("[Harness-Formboard] {reason} .sc 추출을 건너뛰고 원본 문서에 전개 컴포넌트를 유지합니다(파일 저장 후 재실행하거나 우클릭 → 파일로 추출 가능)."),
                     );
                 }
                 (None, _) => {
@@ -3302,7 +3311,9 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
             kept_in_source_doc = false;
         } else if !flat_3d_bodies.is_empty() {
             kept_in_source_doc = true;
-            if !p.keep_in_source_doc && flat_3d_group.is_none() {
+            // ComponentScope로 독립 컴포넌트를 만든 경우(comp_id_opt.is_some()),
+            // 바디는 component 0이 아닌 해당 컴포넌트 내부에 있으므로 루트 browser.group을 호출하지 않습니다.
+            if !p.keep_in_source_doc && comp_id_opt.is_none() && flat_3d_group.is_none() {
                 flat_3d_group = group_harness_bodies(&comp_name, &flat_3d_bodies, in_preview);
             }
         }

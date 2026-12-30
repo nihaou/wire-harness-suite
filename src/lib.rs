@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.4.9, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.5.0, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.4.9");
+        assert_eq!(manifest["version"], "1.5.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -11160,11 +11160,20 @@ mod tests {
                 _ => Ok(json!({ "ok": true }).to_string()),
             },
             || {
+                let p_init: Value = serde_json::from_str(&update_dialog_fields(
+                    "add-sleeve-cover",
+                    &json!({ "action": "add", "harness_id": "H_R1", "sleeve_kind": "heat_shrink" }).to_string(),
+                )?)
+                .unwrap();
+                assert!(
+                    p_init.get("wall_thickness_mm").is_none(),
+                    "initial open on default heat_shrink must not emit redundant wall_thickness_mm patch"
+                );
                 for (kind, expected_w) in [
-                    ("heat_shrink", 0.50),
                     ("marker_white", 0.45),
                     ("braided_mesh", 0.60),
                     ("tape_wrap", 0.35),
+                    ("heat_shrink", 0.50),
                 ] {
                     let p: Value = serde_json::from_str(&update_dialog_fields(
                         "add-sleeve-cover",
@@ -11769,5 +11778,187 @@ mod tests {
             r3.is_err(),
             "add-sleeve-cover delete MUST propagate storage.patch error instead of silently succeeding!"
         );
+    }
+
+    #[test]
+    fn test_v150_no_cross_component_group_warning_sleeve_target_choices_and_initial_wall() {
+        // 1) When ComponentScope creates Unfolded_* component (cid=995) and .sc extract is skipped (unsaved doc),
+        //    browser.group MUST NOT be called on root component 0 (neither keep_in_source_doc=false nor true).
+        for keep_src in [false, true] {
+            let group_calls: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
+            let gc = group_calls.clone();
+            let logs: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+            let next_id = Rc::new(RefCell::new(8000u64));
+            let nid = next_id.clone();
+            let doc = json!({
+                "document": {
+                    "harnesses": {
+                        "H_R1": {
+                            "harness_id": "H_R1",
+                            "run_id": 1,
+                            "wire_spec": "kiv_3.5sq",
+                            "wire_count": 1,
+                            "bundle_od_mm": 4.0,
+                            "measured_len_mm": 100.0,
+                            "route_kind": "auto_spline_3d",
+                            "points": [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]],
+                            "sleeves": []
+                        }
+                    }
+                }
+            });
+            let (res, _) = host::with_mock_host(
+                move |cmd, args| {
+                    let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                    match cmd {
+                        "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                        "storage.get" => Ok(doc.to_string()),
+                        "storage.patch" => Ok(json!({ "ok": true }).to_string()),
+                        "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [], "path": null }).to_string()),
+                        "component.create" => Ok(json!({ "ok": true, "component": 995, "feature": 996 }).to_string()),
+                        "component.activate" => Ok(json!({ "ok": true }).to_string()),
+                        "sketch.create" | "sketch.create3d" => {
+                            let id = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                            Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                        }
+                        "sketch.line" | "sketch.line3d" | "sketch.spline3d" | "sketch.circle.center" => {
+                            Ok(json!({ "curves": ["w1"] }).to_string())
+                        }
+                        "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                        "solid.pipe" => {
+                            let fid = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                            let bn = v["body_name"].as_str().unwrap_or("b");
+                            Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
+                        }
+                        "browser.group" => {
+                            gc.borrow_mut().push(v);
+                            Ok(json!({ "group": 77 }).to_string())
+                        }
+                        _ => Ok(json!({ "ok": true }).to_string()),
+                    }
+                },
+                || {
+                    execute_entry(
+                        "create-formboard",
+                        &json!({
+                            "harness_id": "H_R1",
+                            "include_all": false,
+                            "unfold_mode": "3d_only",
+                            "export_sc_file": true,
+                            "sc_save_location": "source_subfolder",
+                            "keep_in_source_doc": keep_src,
+                            "output_mode": "sketch_and_blob"
+                        })
+                        .to_string(),
+                    )
+                },
+            );
+            let _ = logs;
+            assert!(res.is_ok(), "keep_src={keep_src} failed: {res:?}");
+            assert!(
+                group_calls.borrow().is_empty(),
+                "browser.group must NOT be called when unfolded bodies live inside ComponentScope (keep_src={keep_src}): {:?}",
+                group_calls.borrow()
+            );
+            let out: Value = serde_json::from_str(&res.unwrap()).unwrap();
+            assert_eq!(out["kept_in_source_doc"], json!(true));
+            assert_eq!(out["sc_exported"], json!(false));
+        }
+
+        // 2) inspect_active_doc_parent_dir supports nested doc["document"]["path"]
+        let (nested_ok, _) = host::with_mock_host(
+            |cmd, _| match cmd {
+                "storage.get" => Ok(json!({
+                    "document": {
+                        "harnesses": {
+                            "H_R1": { "harness_id": "H_R1", "measured_len_mm": 100.0, "bundle_od_mm": 4.0 }
+                        }
+                    }
+                }).to_string()),
+                "document.inspect" => Ok(json!({
+                    "document": { "path": r"D:\nested_proj\assy.sc" },
+                    "bodies": [],
+                    "timeline": []
+                }).to_string()),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || {
+                update_dialog_fields(
+                    "create-formboard",
+                    &json!({
+                        "harness_id": "H_R1",
+                        "include_all": false,
+                        "unfold_mode": "3d_only",
+                        "export_sc_file": true,
+                        "sc_save_location": "source_subfolder"
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        let fb_hook: Value = serde_json::from_str(&nested_ok.unwrap()).unwrap();
+        let fb_info = fb_hook["selected_info"]["value"].as_str().unwrap_or("");
+        assert!(
+            fb_info.contains(r"D:\nested_proj\unfolded"),
+            "nested document.path should resolve unfolded subfolder, got: {fb_info}"
+        );
+
+        // 3) sleeve_target choices always include "" even when sleeves==[], stale "2" resets to "",
+        //    and initial open on default heat_shrink does NOT emit redundant wall_thickness_mm patch.
+        let doc_empty_sl = json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": { "harness_id": "H_R1", "bundle_od_mm": 4.0, "measured_len_mm": 100.0, "sleeves": [] }
+                }
+            }
+        });
+        let (sl_hook_res, _) = host::with_mock_host(
+            move |cmd, _| match cmd {
+                "storage.get" => Ok(doc_empty_sl.to_string()),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || {
+                let p_open: Value = serde_json::from_str(&update_dialog_fields(
+                    "add-sleeve-cover",
+                    &json!({ "action": "add", "harness_id": "H_R1", "sleeve_kind": "heat_shrink", "sleeve_target": "2" }).to_string(),
+                )?)
+                .unwrap();
+                let choices = p_open["sleeve_target"]["choices"].as_array().unwrap();
+                assert!(
+                    choices.iter().any(|c| c["const"] == json!("")),
+                    "sleeve_target choices MUST always include empty const '' even with 0 sleeves: {choices:?}"
+                );
+                assert_eq!(p_open["sleeve_target"]["value"], json!(""), "stale sleeve_target='2' must reset to ''");
+                assert!(
+                    p_open.get("wall_thickness_mm").is_none(),
+                    "initial open with schema-default heat_shrink (0.50mm) must NOT emit wall_thickness_mm patch: {p_open}"
+                );
+
+                // Switching to tape_wrap emits 0.35mm
+                let p_sw: Value = serde_json::from_str(&update_dialog_fields(
+                    "add-sleeve-cover",
+                    &json!({ "action": "add", "harness_id": "H_R1", "sleeve_kind": "tape_wrap", "sleeve_target": "" }).to_string(),
+                )?)
+                .unwrap();
+                assert_eq!(p_sw["wall_thickness_mm"]["value"], json!(0.35));
+
+                // Clearing harness selection still exposes "" choice & clears stale target
+                let p_none: Value = serde_json::from_str(&update_dialog_fields(
+                    "add-sleeve-cover",
+                    &json!({ "action": "add", "harness_id": "", "sleeve_target": "1" }).to_string(),
+                )?)
+                .unwrap();
+                assert_eq!(p_none["sleeve_target"]["value"], json!(""));
+                assert!(
+                    p_none["sleeve_target"]["choices"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|c| c["const"] == json!(""))
+                );
+                Ok::<(), PluginError>(())
+            },
+        );
+        sl_hook_res.expect("v1.5.0 sleeve_target and initial wall checks must pass");
     }
 }

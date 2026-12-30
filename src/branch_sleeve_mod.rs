@@ -1201,26 +1201,30 @@ pub(crate) fn attach_cable_tie_on_frame_tracked(
 }
 
 fn build_sleeve_dropdown_choices(rec: &Value) -> Vec<Value> {
-    let Some(arr) = rec.get("sleeves").and_then(|v| v.as_array()) else {
-        return Vec::new();
+    let arr = rec.get("sleeves").and_then(|v| v.as_array());
+    let len = arr.map(|a| a.len()).unwrap_or(0);
+    let mut out = Vec::with_capacity(len + 1);
+    let auto_title = if len == 0 {
+        "(등록된 피복 없음)".to_string()
+    } else {
+        sanitize_dialog_text(&format!("자동 (클릭/최근 #{len})"), 120)
     };
-    let mut out = Vec::with_capacity(arr.len() + 1);
-    if !arr.is_empty() {
-        out.push(json!({
-            "const": "0",
-            "title": sanitize_dialog_text(&format!("자동 (클릭/최근 #{})", arr.len()), 120)
-        }));
-    }
-    for (i, sl) in arr.iter().enumerate() {
-        let lbl = sl.get("label").and_then(|v| v.as_str()).unwrap_or("피복");
-        let s0 = sl.get("start_pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let s1 = sl.get("end_pct").and_then(|v| v.as_f64()).unwrap_or(100.0);
-        let col = sl.get("color").and_then(|v| v.as_str()).unwrap_or("auto");
-        let col_ko = sleeve_color_label_ko(col);
-        out.push(json!({
-            "const": (i + 1).to_string(),
-            "title": sanitize_dialog_text(&format!("#{}: {lbl} ({s0:.0}~{s1:.0}%, {col_ko})", i + 1), 120)
-        }));
+    out.push(json!({
+        "const": "",
+        "title": auto_title
+    }));
+    if let Some(arr) = arr {
+        for (i, sl) in arr.iter().enumerate() {
+            let lbl = sl.get("label").and_then(|v| v.as_str()).unwrap_or("피복");
+            let s0 = sl.get("start_pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let s1 = sl.get("end_pct").and_then(|v| v.as_f64()).unwrap_or(100.0);
+            let col = sl.get("color").and_then(|v| v.as_str()).unwrap_or("auto");
+            let col_ko = sleeve_color_label_ko(col);
+            out.push(json!({
+                "const": (i + 1).to_string(),
+                "title": sanitize_dialog_text(&format!("#{}: {lbl} ({s0:.0}~{s1:.0}%, {col_ko})", i + 1), 120)
+            }));
+        }
     }
     out
 }
@@ -1624,11 +1628,18 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
         patch.insert("harness_id".to_string(), json!({ "value": hid }));
 
         let sl_choices = build_sleeve_dropdown_choices(&rec);
+        let sl_valid = sl_choices
+            .iter()
+            .any(|c| c.get("const").and_then(|v| v.as_str()) == Some(sleeve_target_raw));
+        let eff_sleeve_target = if sl_valid { sleeve_target_raw } else { "" };
+        if !sleeve_target_raw.is_empty() && !sl_valid {
+            set_both(&mut patch, "sleeve_target", json!(""));
+        }
         crate::harness_mod::merge_field_choices(&mut patch, "sleeve_target", sl_choices, 60);
 
         let eff_idx_opt = if !sleeves.is_empty() {
             Some(resolve_sleeve_target_idx(
-                sleeve_target_raw,
+                eff_sleeve_target,
                 sleeve_index_val,
                 &target_harness,
                 &rec,
@@ -1729,9 +1740,11 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
                             None
                         }
                     });
-                    if let Some(_prev_k) = prev_k_opt {
-                        if is_pipe_sleeve_kind(cur_k) && cur_k != "corrugated_loom" {
-                            set_both(&mut patch, "wall_thickness_mm", json!(recommended_sleeve_wall_mm(cur_k)));
+                    if let Some(prev_k) = prev_k_opt {
+                        let rec_w = recommended_sleeve_wall_mm(cur_k);
+                        let skip_initial_default = prev_k.is_empty() && (rec_w - 0.50).abs() < 1e-6;
+                        if !skip_initial_default && is_pipe_sleeve_kind(cur_k) && cur_k != "corrugated_loom" {
+                            set_both(&mut patch, "wall_thickness_mm", json!(rec_w));
                         }
                     }
                 }
@@ -1749,9 +1762,11 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
                         None
                     }
                 });
-                if let Some(_prev_k) = prev_k_opt {
-                    if is_pipe_sleeve_kind(cur_k) && cur_k != "corrugated_loom" {
-                        set_both(&mut patch, "wall_thickness_mm", json!(recommended_sleeve_wall_mm(cur_k)));
+                if let Some(prev_k) = prev_k_opt {
+                    let rec_w = recommended_sleeve_wall_mm(cur_k);
+                    let skip_initial_default = prev_k.is_empty() && (rec_w - 0.50).abs() < 1e-6;
+                    if !skip_initial_default && is_pipe_sleeve_kind(cur_k) && cur_k != "corrugated_loom" {
+                        set_both(&mut patch, "wall_thickness_mm", json!(rec_w));
                     }
                 }
             } else {
@@ -1836,6 +1851,11 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
     } else {
         LAST_SLEEVE_LOAD_SIG.with(|c| c.borrow_mut().clear());
         LAST_SLEEVE_KIND.with(|ck| ck.borrow_mut().clear());
+        if !sleeve_target_raw.is_empty() {
+            set_both(&mut patch, "sleeve_target", json!(""));
+        }
+        let empty_sl = vec![json!({ "const": "", "title": "(대상 하네스 미선택)" })];
+        crate::harness_mod::merge_field_choices(&mut patch, "sleeve_target", empty_sl, 60);
         let hint = match action {
             "replace" | "delete" => format!("수정·삭제할 피복(또는 해당 전선)을 뷰포트에서 클릭하세요 (저장됨 {}개)", map.len()),
             "delete_all" => format!("피복을 모두 지울 전선을 뷰포트에서 클릭하세요 (저장됨 {}개)", map.len()),
