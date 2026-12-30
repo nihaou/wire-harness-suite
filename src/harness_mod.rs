@@ -563,7 +563,7 @@ fn default_none() -> String { "none".to_string() }
 fn default_same() -> String { "same".to_string() }
 fn default_mid_bulge() -> f64 { 20.0 }
 fn default_nz() -> String { "nz".to_string() }
-fn default_target_length() -> f64 { 150.0 }
+fn default_target_length() -> f64 { 0.0 }
 fn default_extra_length() -> f64 { 10.0 }
 fn default_extra_pct() -> f64 { 5.0 }
 fn default_catenary_segments() -> u32 { 6 }
@@ -7133,6 +7133,433 @@ pub(crate) fn drape_cable_with_gravity(
     Some((ctrl, checked_count, contact_events.max(grounded_count), checked_bodies))
 }
 
+/// v1.3.5: 생성·수정 시 사용자가 지정한 `target_length_mm`(>0)에 맞춰
+/// - 중력 안착(`gravity_flush`) 모드에서는 보스 반대쪽 수평(바닥 밀착) 여유 아치로 길이를 흡수하고
+/// - 일반/우회 모드에서는 `sag_dir_vec` 방향으로 부드럽게 부풀려 정확한 총 길이를 맞춥니다.
+/// - 양단 단자 4점 직선 스템(`0..prot_s`, `n-prot_e..n`)은 0.000mm 불변으로 보호합니다.
+#[allow(clippy::too_many_arguments)]
+fn fit_spline_to_target_length_mm(
+    spline_pts: &mut Vec<[f64; 3]>,
+    use_control: &mut bool,
+    target_len_mm: f64,
+    bundle_od: f64,
+    prot_s: usize,
+    prot_e: usize,
+    gravity_mode: &str,
+    prefer_planar_flush: bool,
+    obstacle_bodies: &[String],
+    clearance_mm: f64,
+    sag_dir_vec: [f64; 3],
+) -> Option<(f64, f64, &'static str)> {
+    if !target_len_mm.is_finite() || target_len_mm <= 0.5 || spline_pts.len() < 2 {
+        return None;
+    }
+    let eff_kind_init = if *use_control && spline_pts.len() >= 3 {
+        "control_spline_3d"
+    } else {
+        "auto_spline_3d"
+    };
+    let cur_len = crate::strip_engine::sample_centerline_for_kind(spline_pts, eff_kind_init)
+        .1
+        .last()
+        .copied()
+        .unwrap_or(0.0);
+    if target_len_mm <= cur_len + 0.45 {
+        if target_len_mm + 1.0 < cur_len {
+            log_msg(
+                Level::Warn,
+                &format!(
+                    "[Harness-Len] 목표 선 길이({target_len_mm:.1}mm)가 현재 자연 경로({cur_len:.1}mm)보다 짧아 현재 경로를 유지합니다."
+                ),
+            );
+        }
+        return None;
+    }
+
+    let extra_needed = target_len_mm - cur_len;
+    // 내부 자유 제어점이 부족하면(2~4점 경로) 양단 보호점을 유지한 채 내부를 균일 분할해 부드러운 아치 확보
+    let min_needed_pts = prot_s + prot_e + 3;
+    if spline_pts.len() < min_needed_pts {
+        let p_a = spline_pts[prot_s.saturating_sub(1)];
+        let p_b = spline_pts[spline_pts.len() - prot_e.max(1)];
+        let insert_at = prot_s.min(spline_pts.len().saturating_sub(prot_e));
+        let remove_end = spline_pts.len().saturating_sub(prot_e);
+        if remove_end >= insert_at {
+            spline_pts.drain(insert_at..remove_end);
+        }
+        let n_add = 5usize;
+        for k in 1..=n_add {
+            let t = (k as f64) / ((n_add + 1) as f64);
+            spline_pts.insert(
+                insert_at + (k - 1),
+                [
+                    p_a[0] + (p_b[0] - p_a[0]) * t,
+                    p_a[1] + (p_b[1] - p_a[1]) * t,
+                    p_a[2] + (p_b[2] - p_a[2]) * t,
+                ],
+            );
+        }
+    }
+    *use_control = true;
+
+    let n = spline_pts.len();
+    let lo = prot_s.min(n.saturating_sub(1));
+    let hi = n.saturating_sub(prot_e);
+    if lo >= hi {
+        return None;
+    }
+
+    let up_hat = vec_neg(gravity_dir_vector(gravity_mode));
+    let p_s = spline_pts[0];
+    let p_e = spline_pts[n - 1];
+    let chord_mid = vec_scale(vec_add(p_s, p_e), 0.5);
+    let chord_vec = vec_sub(p_e, p_s);
+    let mut cur_mid = [0.0; 3];
+    for &pt in &spline_pts[lo..hi] {
+        cur_mid = vec_add(cur_mid, pt);
+    }
+    cur_mid = vec_scale(cur_mid, 1.0 / ((hi - lo) as f64));
+
+    let (bow_dir, side_label) = if prefer_planar_flush {
+        let h_chord = vec_sub(chord_vec, vec_scale(up_hat, vec_dot(chord_vec, up_hat)));
+        let lat_base = vec_norm(vec_cross(h_chord, up_hat))
+            .unwrap_or_else(|| {
+                let ax = if up_hat[0].abs() < 0.8 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+                vec_norm(vec_cross(ax, up_hat)).unwrap_or([1.0, 0.0, 0.0])
+            });
+        // 이미 한쪽(예: 중앙 보스 바깥쪽)으로 휘어져 있는 경우 그 바깥 방향을 유지해 보스를 되관통하지 않음!
+        let cur_off = vec_dot(vec_sub(cur_mid, chord_mid), lat_base);
+        let dir_candidate = if cur_off.abs() > 2.0 {
+            if cur_off > 0.0 { lat_base } else { vec_neg(lat_base) }
+        } else if !obstacle_bodies.is_empty() {
+            let mut du = HashSet::new();
+            let mut ms = HashSet::new();
+            let probe_p = vec_add(cur_mid, vec_scale(lat_base, 18.0));
+            let probe_n = vec_sub(cur_mid, vec_scale(lat_base, 18.0));
+            let (hits, ok) = query_min_distance_across_bodies(
+                obstacle_bodies,
+                &[probe_p, probe_n],
+                &mut du,
+                &mut ms,
+                bundle_od * 0.5 + clearance_mm,
+            );
+            if ok && hits[1].min_dist > hits[0].min_dist + 0.5 {
+                vec_neg(lat_base)
+            } else {
+                lat_base
+            }
+        } else {
+            lat_base
+        };
+        (dir_candidate, "수평·바닥밀착 아치")
+    } else {
+        let ch_u = vec_norm(chord_vec).unwrap_or([1.0, 0.0, 0.0]);
+        let perp = vec_sub(sag_dir_vec, vec_scale(ch_u, vec_dot(sag_dir_vec, ch_u)));
+        let dir = vec_norm(perp).unwrap_or_else(|| {
+            let ax = if ch_u[2].abs() < 0.85 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+            vec_norm(vec_cross(ch_u, ax)).unwrap_or([0.0, 1.0, 0.0])
+        });
+        (dir, "여유 아치")
+    };
+
+    // v1.3.5: 중력 안착(prefer_planar_flush) 시 이미 완성된 양단 수직 핀 아치 숄더를 건드리지 않도록
+    // 바닥면 높이(중앙값 ±2.0mm) 구간의 내부 제어점만 수평 아치 대상으로 선택
+    let (bow_lo, bow_hi) = if prefer_planar_flush && hi >= lo + 5 {
+        let mut hs: Vec<f64> = spline_pts[lo..hi]
+            .iter()
+            .map(|pt| vec_dot(*pt, up_hat))
+            .collect();
+        hs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let floor_h = hs[hs.len() / 2];
+        let mut bl = lo;
+        while bl + 3 < hi && vec_dot(spline_pts[bl], up_hat) > floor_h + 2.0 {
+            bl += 1;
+        }
+        let mut bh = hi;
+        while bh > bl + 3 && vec_dot(spline_pts[bh - 1], up_hat) > floor_h + 2.0 {
+            bh -= 1;
+        }
+        if bh >= bl + 2 {
+            (bl, bh)
+        } else {
+            (lo, hi)
+        }
+    } else {
+        (lo, hi)
+    };
+    let san_ps = bow_lo.max(prot_s);
+    let san_pe = (n - bow_hi).max(prot_e);
+
+    let base_pts = spline_pts.clone();
+    let base_arc: Vec<f64> = {
+        let mut acc = vec![0.0; n];
+        for i in 1..n {
+            acc[i] = acc[i - 1] + dist3(base_pts[i - 1], base_pts[i]);
+        }
+        acc
+    };
+    let s_lo = base_arc[bow_lo.saturating_sub(1)];
+    let s_hi = base_arc[bow_hi.min(n - 1)];
+    let s_span = (s_hi - s_lo).max(1e-6);
+
+    // Hann 윈도우(sin²(πu)): 양단 경계에서 변위=0, 기울기=0이라 급꺾임/아치 붕괴 없이 매끄럽게 확장
+    let eval_bow = |h: f64| -> Vec<[f64; 3]> {
+        let mut c = base_pts.clone();
+        for i in bow_lo..bow_hi {
+            let u = ((base_arc[i] - s_lo) / s_span).clamp(0.0, 1.0);
+            let s = (std::f64::consts::PI * u).sin();
+            let w = s * s;
+            c[i] = vec_add(base_pts[i], vec_scale(bow_dir, h * w));
+        }
+        c
+    };
+
+    let len_of = |c: &[[f64; 3]]| -> f64 {
+        crate::strip_engine::sample_centerline_for_kind(c, "control_spline_3d")
+            .1
+            .last()
+            .copied()
+            .unwrap_or(0.0)
+    };
+
+    let mut lo_h = 0.0_f64;
+    let mut hi_h = (extra_needed * 1.6).max(16.0);
+    for _ in 0..8 {
+        if len_of(&eval_bow(hi_h)) >= target_len_mm || hi_h > 2500.0 {
+            break;
+        }
+        hi_h *= 1.8;
+    }
+    for _ in 0..26 {
+        let mid_h = 0.5 * (lo_h + hi_h);
+        if len_of(&eval_bow(mid_h)) < target_len_mm {
+            lo_h = mid_h;
+        } else {
+            hi_h = mid_h;
+        }
+    }
+    let mut best_h = 0.5 * (lo_h + hi_h);
+    let mut best_pts = eval_bow(best_h);
+
+    let enforce_clearance_and_sanitize = |pts: &mut Vec<[f64; 3]>| {
+        if prefer_planar_flush && !obstacle_bodies.is_empty() && bow_lo < pts.len() {
+            let end_idx = pts.len().saturating_sub(san_pe).max(bow_lo);
+            if end_idx > bow_lo {
+                let contact_r = (bundle_od * 0.5 + clearance_mm.clamp(0.0, 30.0) + 0.05).max(0.35);
+                let mut du = HashSet::new();
+                let mut ms = HashSet::new();
+                let (hits, ok) = query_min_distance_across_bodies(
+                    obstacle_bodies,
+                    &pts[bow_lo..end_idx],
+                    &mut du,
+                    &mut ms,
+                    contact_r,
+                );
+                if ok {
+                    for (k, hit) in hits.iter().enumerate() {
+                        if hit.min_dist.is_finite() && hit.min_dist < contact_r - 0.05 {
+                            let i = bow_lo + k;
+                            let n_out = if hit.exact_distance && hit.min_dist > 1e-4 {
+                                vec_norm(vec_sub(pts[i], hit.closest)).unwrap_or(up_hat)
+                            } else {
+                                bow_dir
+                            };
+                            let mut pushed = vec_add(hit.closest, vec_scale(n_out, contact_r));
+                            let h_diff = vec_dot(vec_sub(pts[i], pushed), up_hat);
+                            if h_diff > 0.0 {
+                                pushed = vec_add(pushed, vec_scale(up_hat, h_diff));
+                            }
+                            pts[i] = pushed;
+                        }
+                    }
+                }
+                // 샘플링된 실제 B-스플라인 곡선 기준 보스 측면 비관통 2패스 보정 (바닥 높이 보존)
+                for _ in 0..2 {
+                    let (sm, cs) = crate::strip_engine::sample_centerline_for_kind(pts, "control_spline_3d");
+                    let tot = cs.last().copied().unwrap_or(0.0);
+                    let e_idx = pts.len().saturating_sub(san_pe).max(bow_lo);
+                    if sm.len() < 4 || tot < 12.0 || e_idx <= bow_lo {
+                        break;
+                    }
+                    let chk_lo = 18.0_f64.min(tot * 0.22);
+                    let chk_hi = (tot - 16.0).max(tot * 0.78);
+                    if chk_hi <= chk_lo + 1.0 {
+                        break;
+                    }
+                    let n_chk = 28usize;
+                    let mut chk_pts = Vec::with_capacity(n_chk);
+                    for m in 0..n_chk {
+                        let st = chk_lo + (chk_hi - chk_lo) * (m as f64) / ((n_chk - 1) as f64);
+                        let mut ix = 0usize;
+                        while ix + 1 < cs.len() && cs[ix + 1] < st {
+                            ix += 1;
+                        }
+                        let ni = (ix + 1).min(sm.len() - 1);
+                        let den = (cs[ni] - cs[ix]).max(1e-6);
+                        let f = ((st - cs[ix]) / den).clamp(0.0, 1.0);
+                        chk_pts.push([
+                            sm[ix][0] + (sm[ni][0] - sm[ix][0]) * f,
+                            sm[ix][1] + (sm[ni][1] - sm[ix][1]) * f,
+                            sm[ix][2] + (sm[ni][2] - sm[ix][2]) * f,
+                        ]);
+                    }
+                    let (chits, cok) = query_min_distance_across_bodies(
+                        obstacle_bodies,
+                        &chk_pts,
+                        &mut du,
+                        &mut ms,
+                        contact_r,
+                    );
+                    if !cok {
+                        break;
+                    }
+                    let mut nudged = false;
+                    for (q, hit) in chk_pts.iter().zip(chits.iter()) {
+                        if !hit.min_dist.is_finite() || hit.min_dist >= contact_r - 0.04 {
+                            continue;
+                        }
+                        let def = (contact_r - hit.min_dist) * 1.45 + 0.14;
+                        let n_out = if hit.min_dist > 1e-4 {
+                            vec_norm(vec_sub(*q, hit.closest)).unwrap_or(bow_dir)
+                        } else if hit.min_dist < -1e-4 {
+                            vec_norm(vec_sub(hit.closest, *q)).unwrap_or(bow_dir)
+                        } else {
+                            bow_dir
+                        };
+                        let mut near = bow_lo;
+                        let mut nd = f64::INFINITY;
+                        for ci in bow_lo..e_idx {
+                            let d = dist3(pts[ci], *q);
+                            if d < nd {
+                                nd = d;
+                                near = ci;
+                            }
+                        }
+                        let orig_h = vec_dot(pts[near], up_hat);
+                        let mut np = vec_add(pts[near], vec_scale(n_out, def));
+                        let dh = orig_h - vec_dot(np, up_hat);
+                        if dh > 0.0 {
+                            np = vec_add(np, vec_scale(up_hat, dh));
+                        }
+                        pts[near] = np;
+                        nudged = true;
+                    }
+                    if !nudged {
+                        break;
+                    }
+                }
+            }
+        }
+        if !prefer_planar_flush {
+            sanitize_control_points_for_smlib_pipe(pts, bundle_od * 0.5, san_ps, san_pe);
+        } else {
+            // 중력 안착 경로는 양단 숄더가 이미 검증 완료되었으므로 바닥 아치 구간에서 최소 반경 미달일 때만 보정
+            let (sm, _) = crate::strip_engine::sample_centerline_for_kind(pts, "control_spline_3d");
+            let floor_r = crate::strip_engine::compute_min_curvature_radius(&sm).map(|(r, _)| r);
+            if floor_r.map(|r| r < (bundle_od * 0.95).max(2.6)).unwrap_or(false) && san_ps + san_pe + 2 < pts.len() {
+                sanitize_control_points_for_smlib_pipe(pts, bundle_od * 0.5, san_ps, san_pe);
+            }
+        }
+    };
+
+    enforce_clearance_and_sanitize(&mut best_pts);
+    let mut final_len = len_of(&best_pts);
+    // 클리어런스/스무딩 보정으로 오차가 커졌으면 보정 포함 실측 길이 기준 폐루프 재탐색(최대 6회)
+    if (final_len - target_len_mm).abs() > 1.2 {
+        let mut c_lo = (best_h * 0.5).max(0.0);
+        let mut c_hi = (best_h * 1.8).max(best_h + 10.0);
+        if final_len < target_len_mm {
+            c_lo = best_h;
+        } else {
+            c_hi = best_h;
+        }
+        for _ in 0..6 {
+            let mh = 0.5 * (c_lo + c_hi);
+            let mut cand = eval_bow(mh);
+            enforce_clearance_and_sanitize(&mut cand);
+            let ml = len_of(&cand);
+            if (ml - target_len_mm).abs() < (final_len - target_len_mm).abs() {
+                best_h = mh;
+                best_pts = cand;
+                final_len = ml;
+            }
+            if ml < target_len_mm {
+                c_lo = mh;
+            } else {
+                c_hi = mh;
+            }
+        }
+    }
+    *spline_pts = best_pts;
+    log_msg(
+        Level::Info,
+        &format!(
+            "[Harness-Len] 목표 선 길이 맞춤({side_label}): 요청={target_len_mm:.1}mm -> 실측={final_len:.1}mm (기존 {cur_len:.1}mm, 외측 여유 +{best_h:.1}mm)"
+        ),
+    );
+    Some((final_len, best_h, side_label))
+}
+
+/// v1.3.5: 미리보기 모드 전용 3D 선 길이 텍스트 라벨(`sketch.text`) — 실제 생성 시에는 전혀 생성되지 않음
+fn emit_preview_length_label(
+    spline_pts: &[[f64; 3]],
+    route_kind: &str,
+    measured_len: f64,
+    target_len_mm: f64,
+    bundle_od: f64,
+    run_id: u64,
+) {
+    let (samples, cum) = crate::strip_engine::sample_centerline_for_kind(spline_pts, route_kind);
+    let total = cum.last().copied().unwrap_or(0.0);
+    if samples.len() < 2 || total < 1.0 {
+        return;
+    }
+    let half = total * 0.5;
+    let mut mid = samples[samples.len() / 2];
+    for i in 0..cum.len().saturating_sub(1) {
+        if cum[i + 1] >= half {
+            let den = (cum[i + 1] - cum[i]).max(1e-6);
+            let f = ((half - cum[i]) / den).clamp(0.0, 1.0);
+            mid = [
+                samples[i][0] + (samples[i + 1][0] - samples[i][0]) * f,
+                samples[i][1] + (samples[i + 1][1] - samples[i][1]) * f,
+                samples[i][2] + (samples[i + 1][2] - samples[i][2]) * f,
+            ];
+            break;
+        }
+    }
+    let z_lbl = mid[2] + (bundle_od * 0.5 + 5.5).max(6.5);
+    let sk_name = format!("Harness3D_R{run_id}_LenLbl");
+    let lbl = if target_len_mm > 0.5 {
+        format!("{measured_len:.1} / {target_len_mm:.1} mm")
+    } else {
+        format!("{measured_len:.1} mm")
+    };
+    if run_cmd(
+        "sketch.create",
+        json!({
+            "name": sk_name,
+            "plane": {
+                "origin": [0.0, 0.0, z_lbl],
+                "x_dir": [1.0, 0.0, 0.0],
+                "y_dir": [0.0, 1.0, 0.0]
+            }
+        }),
+    )
+    .is_ok()
+    {
+        let _ = run_cmd(
+            "sketch.text",
+            json!({
+                "text": lbl,
+                "at": [mid[0] - 10.0, mid[1]],
+                "height": 4.2
+            }),
+        );
+        let _ = run_cmd("sketch.finish", json!({}));
+    }
+}
+
 fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
     let in_preview = is_preview_mode();
     let allow_single_preview = in_preview && p.preview_markers;
@@ -8052,9 +8479,43 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         }
     }
 
+    // v1.3.5: 목표 선 길이(`target_length_mm > 0`)가 지정된 경우 중력 안착/우회 이후에
+    // 보스 반대쪽 수평·바닥밀착 여유 아치(또는 일반 아치)로 정확한 mm 길이에 자동 맞춤
+    let direct_target_len = p.target_length_mm;
+    let mut target_len_applied: Option<(f64, f64, &'static str)> = None;
+    if direct_target_len > 0.5 && p.create_pipe && spline_pts.len() >= 2 && p.mid_bulge_mode != "catenary_total" {
+        let ps = if used_gravity_drape && start_mount.min_stub_len > 0.5 {
+            4.min(spline_pts.len().saturating_sub(1))
+        } else if start_mount.min_stub_len > 0.5 && !start_lead_pts.is_empty() {
+            (1 + start_lead_pts.len()).min(spline_pts.len().saturating_sub(2))
+        } else {
+            1
+        };
+        let pe = if used_gravity_drape && end_mount.min_stub_len > 0.5 {
+            4.min(spline_pts.len().saturating_sub(1))
+        } else if end_mount.min_stub_len > 0.5 && !end_lead_pts.is_empty() {
+            (1 + end_lead_pts.len()).min(spline_pts.len().saturating_sub(2))
+        } else {
+            1
+        };
+        target_len_applied = fit_spline_to_target_length_mm(
+            &mut spline_pts,
+            &mut use_control,
+            direct_target_len,
+            bundle_od,
+            ps,
+            pe,
+            &p.gravity_dir,
+            used_gravity_drape,
+            &active_obstacle_bodies,
+            p.obstacle_clearance_mm,
+            sag_dir_vec,
+        );
+    }
+
     // v1.2.6: 비-중력 제어점 B-스플라인 경로도 SMLib 파이프 스윕 자가교차 사전 차단
     // (중력 안착 경로는 이미 4점 스템을 보존하며 sanitize 완료되었으므로 건드리지 않음)
-    if p.create_pipe && use_control && !used_gravity_drape && spline_pts.len() >= 4 {
+    if p.create_pipe && use_control && !used_gravity_drape && target_len_applied.is_none() && spline_pts.len() >= 4 {
         let ps = if start_mount.min_stub_len > 0.5 && !start_lead_pts.is_empty() {
             (1 + start_lead_pts.len()).min(spline_pts.len() - 2)
         } else {
@@ -8149,6 +8610,16 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
     } else {
         estimate_spline3d_length(&spline_pts)
     };
+    if in_preview {
+        emit_preview_length_label(
+            &spline_pts,
+            route_kind_eff,
+            measured_len,
+            p.target_length_mm,
+            bundle_od,
+            run_id,
+        );
+    }
     let cut_len = measured_len + 2.0 * p.end_slack_mm.max(0.0);
 
     let (min_seg_mm, max_turn_deg, est_min_r) = inspect_spline_ctrl_stats(&spline_pts, use_control);
@@ -8483,6 +8954,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         "waypoint_count": resolved.len(),
         "spline_point_count": spline_pts.len(),
         "measured_length_mm": measured_len,
+        "target_length_mm": p.target_length_mm,
         "estimated_cut_length_mm": cut_len,
         "sag_dir_mode": p.sag_dir_mode,
         "catenary_target_total_mm": catenary_target_total,
@@ -11072,6 +11544,47 @@ pub(crate) fn update_harness_dialog_fields(
     if matches!(entry, "auto-spline-harness" | "route-harness" | "connect-points") {
         let mut patch = serde_json::Map::new();
         crate::specs::apply_wire_family_dialog_patch(&mut patch, &vals, None);
+        if entry == "auto-spline-harness" {
+            let tgt_len = vals.get("target_length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let slack = vals.get("end_slack_mm").and_then(|v| v.as_f64()).unwrap_or(50.0).max(0.0);
+            let wp_pts: Vec<[f64; 3]> = vals
+                .get("waypoints")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            item.get("point")
+                                .or_else(|| item.get("position"))
+                                .or_else(|| item.get("xyz"))
+                                .and_then(parse_vec3)
+                                .or_else(|| parse_vec3(item))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let info = if wp_pts.len() >= 2 {
+                let raw_sum: f64 = wp_pts.windows(2).map(|w| dist3(w[0], w[1])).sum();
+                if tgt_len > 0.5 {
+                    let cut = tgt_len + 2.0 * slack;
+                    if tgt_len + 0.5 < raw_sum {
+                        format!("직선합 {raw_sum:.1}mm | 목표 {tgt_len:.1}mm (직선보다 짧음!)")
+                    } else {
+                        format!("직선합 {raw_sum:.1}mm → 목표 {tgt_len:.1}mm 맞춤 (절단 ~{cut:.1}mm)")
+                    }
+                } else {
+                    let cut = raw_sum + 2.0 * slack;
+                    format!("직선합 {raw_sum:.1}mm (자동) · 절단 ~{cut:.1}mm(+여유 {:.0}×2)", slack)
+                }
+            } else if tgt_len > 0.5 {
+                format!("목표 {tgt_len:.1}mm 지정됨 (지점 2개 이상 선택 시 자동 맞춤)")
+            } else {
+                "지점 2개 이상 선택 시 실시간 선 길이 표시".to_string()
+            };
+            patch.insert(
+                "preview_length_info".to_string(),
+                json!({ "value": sanitize_dialog_text(&info, 220) }),
+            );
+        }
         return Ok(Value::Object(patch).to_string());
     }
 
@@ -11259,6 +11772,11 @@ pub(crate) fn update_harness_dialog_fields(
             if let Some(es) = rec.get("end_slack_mm").and_then(|v| v.as_f64()) {
                 if es.is_finite() {
                     set_saved(&mut patch, "end_slack_mm", json!(es.clamp(0.0, 500.0)));
+                }
+            }
+            if let Some(tl_tgt) = rec.get("target_length_mm").and_then(|v| v.as_f64()) {
+                if tl_tgt.is_finite() && tl_tgt >= 0.0 {
+                    set_saved(&mut patch, "target_length_mm", json!(tl_tgt.clamp(0.0, 20000.0)));
                 }
             }
             if let Some(cl) = rec.get("add_clamps").and_then(|v| v.as_bool()) {
@@ -12711,6 +13229,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "req_r_mm": req_r_mm,
         "est_min_r_mm": final_est_min_r,
         "measured_length_mm": measured_len,
+        "target_length_mm": p.target_length_mm,
         "estimated_cut_length_mm": cut_len,
         "length_status": length_status,
         "bend_status": bend_status,

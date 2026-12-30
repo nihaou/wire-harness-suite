@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.3.4, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.3.5, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.3.4");
+        assert_eq!(manifest["version"], "1.3.5");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -1323,6 +1323,8 @@ mod tests {
                     "model.faces" => Ok(json!({ "body": "Box", "faces": [] }).to_string()),
                     "document.inspect" => Ok(json!({ "bodies": ["Box"], "timeline": [], "sketches": [] }).to_string()),
                     "sketch.create3d" => Ok(json!({ "sketch": 55, "name": v["name"] }).to_string()),
+                    "sketch.create" => Ok(json!({ "sketch": 57, "name": v["name"] }).to_string()),
+                    "sketch.text" => Ok(json!({ "ok": true, "text": v["text"] }).to_string()),
                     "sketch.spline3d" => Ok(json!({ "curves": ["w1"] }).to_string()),
                     "sketch.point3d" => Ok(json!({ "created": { "points": [format!("p{}", calls_ref.borrow().len())] } }).to_string()),
                     "sketch.finish" => Ok(json!({ "sketch": 55, "profiles": 0 }).to_string()),
@@ -1357,6 +1359,9 @@ mod tests {
         let sphere_calls: Vec<_> = calls.iter().filter(|(c, _)| c == "solid.sphere").collect();
         assert_eq!(sphere_calls.len(), 2);
         assert_eq!(sphere_calls[0].1["radius"], 1.8);
+        let text_calls: Vec<_> = calls.iter().filter(|(c, _)| c == "sketch.text").collect();
+        assert_eq!(text_calls.len(), 1, "preview mode must render 1 3D length text label");
+        assert!(text_calls[0].1["text"].as_str().unwrap_or("").contains("mm"));
     }
 
     #[test]
@@ -9084,5 +9089,260 @@ mod tests {
             },
         );
         res.expect("v1.3.4 edit-harness flush ring terminal test must pass");
+    }
+
+    #[test]
+    fn test_v135_target_length_gravity_flush_and_preview_text_label() {
+        fn cyl_disk_sdf(p: [f64; 3], r_outer: f64, z0: f64, z1: f64) -> (f64, [f64; 3]) {
+            let r_xy = (p[0] * p[0] + p[1] * p[1]).sqrt();
+            let dr = r_xy - r_outer;
+            let dz_top = p[2] - z1;
+            let dz_bot = z0 - p[2];
+            let dz = dz_top.max(dz_bot);
+            let ux = if r_xy > 1e-6 { p[0] / r_xy } else { 1.0 };
+            let uy = if r_xy > 1e-6 { p[1] / r_xy } else { 0.0 };
+            if dr <= 0.0 && dz <= 0.0 {
+                if dr >= dz {
+                    (dr, [ux * r_outer, uy * r_outer, p[2]])
+                } else if dz_top >= dz_bot {
+                    (dz_top, [p[0], p[1], z1])
+                } else {
+                    (dz_bot, [p[0], p[1], z0])
+                }
+            } else {
+                let cx = if dr > 0.0 { ux * r_outer } else { p[0] };
+                let cy = if dr > 0.0 { uy * r_outer } else { p[1] };
+                let cz = p[2].clamp(z0, z1);
+                let d = ((p[0] - cx).powi(2) + (p[1] - cy).powi(2) + (p[2] - cz).powi(2)).sqrt();
+                (d, [cx, cy, cz])
+            }
+        }
+        fn flange_6hole_sdf(p: [f64; 3]) -> (f64, [f64; 3]) {
+            let (d_plate, c_plate) = cyl_disk_sdf(p, 50.0, 0.0, 10.0);
+            let (d_boss, c_boss) = cyl_disk_sdf(p, 25.0, 0.0, 30.0);
+            let (mut d_solid, mut c_solid) = if d_plate < d_boss { (d_plate, c_plate) } else { (d_boss, c_boss) };
+            for k in 0..6 {
+                let ang = (k as f64) * 60.0_f64.to_radians();
+                let hx = 35.0 * ang.cos();
+                let hy = 35.0 * ang.sin();
+                let dx = p[0] - hx;
+                let dy = p[1] - hy;
+                let rh = (dx * dx + dy * dy).sqrt();
+                if rh < 5.0 {
+                    let (ux, uy) = if rh > 1e-6 { (dx / rh, dy / rh) } else { (1.0, 0.0) };
+                    let rx = hx + ux * 5.0;
+                    let ry = hy + uy * 5.0;
+                    let rz = p[2].clamp(0.0, 10.0);
+                    let d_rim = ((p[0] - rx).powi(2) + (p[1] - ry).powi(2) + (p[2] - rz).powi(2)).sqrt();
+                    if d_rim > d_solid {
+                        d_solid = d_rim;
+                        c_solid = [rx, ry, rz];
+                    }
+                } else if d_solid < 0.0 && p[2] >= 0.0 && p[2] <= 10.0 {
+                    let d_wall = -(rh - 5.0);
+                    if d_wall > d_solid {
+                        d_solid = d_wall;
+                        c_solid = [hx + (dx / rh) * 5.0, hy + (dy / rh) * 5.0, p[2]];
+                    }
+                }
+            }
+            (d_solid, c_solid)
+        }
+
+        // 1) Schema check: auto-spline-harness dialog_hook returns only declared keys + live preview_length_info
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let ash = manifest["runtime"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "auto-spline-harness")
+            .unwrap();
+        let declared_props: HashSet<String> = ash["input_schema"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert!(declared_props.contains("target_length_mm"));
+        assert!(declared_props.contains("preview_length_info"));
+        assert_eq!(ash["input_schema"]["properties"]["target_length_mm"]["default"], json!(0));
+
+        let hook_raw = update_dialog_fields(
+            "auto-spline-harness",
+            &json!({
+                "waypoints": [
+                    { "type": "vertex", "body": "Flange", "point": [-35.0, 0.0, 10.0] },
+                    { "type": "vertex", "body": "Flange", "point": [-17.5, -30.31, 10.0] },
+                    { "type": "vertex", "body": "Flange", "point": [17.5, -30.31, 10.0] },
+                    { "type": "vertex", "body": "Flange", "point": [35.0, 0.0, 10.0] },
+                    { "type": "vertex", "body": "Flange", "point": [17.5, 30.31, 10.0] }
+                ],
+                "target_length_mm": 230.0,
+                "end_slack_mm": 25.0
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let hook_val: Value = serde_json::from_str(&hook_raw).unwrap();
+        for k in hook_val.as_object().unwrap().keys() {
+            assert!(
+                declared_props.contains(k),
+                "auto-spline-harness dialog_hook returned undeclared key: {k}"
+            );
+        }
+        let info_str = hook_val["preview_length_info"]["value"].as_str().unwrap_or("");
+        assert!(info_str.contains("mm") && info_str.contains("230.0"), "unexpected preview_length_info: {info_str}");
+
+        // 2) Run preview: true and preview: false with target_length_mm=185.0 on 6-hole flange
+        for &is_preview in &[true, false] {
+            let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({ "document": { "harnesses": {}, "connectors": {} } })));
+            let sr = saved_doc.clone();
+            let next_sk = Rc::new(RefCell::new(1200u64));
+            let nsk = next_sk.clone();
+            let text_calls: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+            let tcs = text_calls.clone();
+            let lbl_sketches: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+            let lsk = lbl_sketches.clone();
+            let captured_ctrl: Rc<RefCell<Vec<Vec<[f64; 3]>>>> = Rc::new(RefCell::new(Vec::new()));
+            let ccc = captured_ctrl.clone();
+            let last_sk_name: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+            let lsn = last_sk_name.clone();
+
+            let (res, logs) = host::with_mock_host(
+                move |cmd, args| {
+                    let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                    match cmd {
+                        "plugin.preview" => Ok(json!({ "preview": is_preview }).to_string()),
+                        "model.faces" => Ok(json!({
+                            "body": "Flange",
+                            "faces": [{ "index": 0, "surface_type": "plane", "centroid": [0.0, 0.0, 10.0], "plane_normal": [0.0, 0.0, 1.0] }]
+                        }).to_string()),
+                        "document.inspect" => Ok(json!({ "bodies": ["Flange"], "timeline": [], "sketches": [] }).to_string()),
+                        "inspect.distance_to_body" => {
+                            let pts = v["points"].as_array().unwrap();
+                            assert!(pts.len() <= 256);
+                            let results: Vec<Value> = pts.iter().map(|pt| {
+                                let p = [pt[0].as_f64().unwrap(), pt[1].as_f64().unwrap(), pt[2].as_f64().unwrap()];
+                                let (d, c) = flange_6hole_sdf(p);
+                                json!({ "distance_mm": d, "closest": c })
+                            }).collect();
+                            Ok(json!({ "results": results }).to_string())
+                        }
+                        "storage.get" => Ok(sr.borrow().to_string()),
+                        "storage.patch" => {
+                            if let Some(hm) = v.pointer("/patch/harnesses").and_then(|x| x.as_object()) {
+                                let mut d = sr.borrow_mut();
+                                for (k, val) in hm {
+                                    d["document"]["harnesses"][k] = val.clone();
+                                }
+                            }
+                            Ok(json!({ "ok": true }).to_string())
+                        }
+                        "sketch.create" => {
+                            let id = { let mut n = nsk.borrow_mut(); *n += 1; *n };
+                            let nm = v["name"].as_str().unwrap_or("").to_string();
+                            if nm.contains("_LenLbl") {
+                                lsk.borrow_mut().push(nm.clone());
+                            }
+                            *lsn.borrow_mut() = nm.clone();
+                            Ok(json!({ "sketch": id, "name": nm }).to_string())
+                        }
+                        "sketch.create3d" => {
+                            let id = { let mut n = nsk.borrow_mut(); *n += 1; *n };
+                            let nm = v["name"].as_str().unwrap_or("").to_string();
+                            *lsn.borrow_mut() = nm.clone();
+                            Ok(json!({ "sketch": id, "name": nm }).to_string())
+                        }
+                        "sketch.text" => {
+                            tcs.borrow_mut().push(v["text"].as_str().unwrap_or("").to_string());
+                            Ok(json!({ "ok": true }).to_string())
+                        }
+                        "sketch.spline3d.control_point" => {
+                            let nm = lsn.borrow().clone();
+                            if nm.contains("_CableSk") {
+                                let pts: Vec<[f64; 3]> = v["points"].as_array().unwrap().iter().map(|pt| {
+                                    [pt[0].as_f64().unwrap(), pt[1].as_f64().unwrap(), pt[2].as_f64().unwrap()]
+                                }).collect();
+                                ccc.borrow_mut().push(pts);
+                            }
+                            Ok(json!({ "curves": ["w1"] }).to_string())
+                        }
+                        "sketch.spline3d" | "sketch.line3d" | "sketch.line" | "sketch.circle.center" => {
+                            Ok(json!({ "curves": ["w1"] }).to_string())
+                        }
+                        "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                        "solid.pipe" | "solid.extrude" => Ok(json!({ "feature": 1250, "created_bodies": [v["body_name"]] }).to_string()),
+                        _ => Ok(json!({ "ok": true }).to_string()),
+                    }
+                },
+                || {
+                    let out: Value = serde_json::from_str(&execute_entry(
+                        "auto-spline-harness",
+                        &json!({
+                            "waypoints": [
+                                { "type": "vertex", "body": "Flange", "point": [-35.0, 0.0, 10.0] },
+                                { "type": "vertex", "body": "Flange", "point": [-17.5, -30.31, 10.0] },
+                                { "type": "vertex", "body": "Flange", "point": [17.5, -30.31, 10.0] },
+                                { "type": "vertex", "body": "Flange", "point": [35.0, 0.0, 10.0] },
+                                { "type": "vertex", "body": "Flange", "point": [17.5, 30.31, 10.0] }
+                            ],
+                            "wire_spec": "kiv_1.5sq",
+                            "wire_count": 1,
+                            "strip_jacket": false,
+                            "terminal_finish": "pin_terminal",
+                            "terminal_end_finish": "ring_terminal",
+                            "end_term_orient": "custom",
+                            "end_term_angle_deg": 300.0,
+                            "terminal_straight_mm": 2.0,
+                            "obstacle_targets": [{ "type": "body", "body": "Flange" }],
+                            "obstacle_mode": "gravity_flush",
+                            "gravity_dir": "nz",
+                            "obstacle_clearance_mm": 0.0,
+                            "target_length_mm": 230.0
+                        }).to_string(),
+                    )?).unwrap();
+                    Ok::<Value, PluginError>(out)
+                },
+            );
+            let out = res.expect("v1.3.5 auto-spline-harness with target_length_mm must succeed");
+            let meas = out["measured_length_mm"].as_f64().unwrap();
+            assert!(
+                (meas - 230.0).abs() <= 3.5,
+                "preview={is_preview}: measured_length_mm={meas:.2} must match target 230.0mm ±3.5mm | logs={logs:?}"
+            );
+            assert_eq!(out["target_length_mm"], json!(230.0));
+
+            if is_preview {
+                assert_eq!(lbl_sketches.borrow().len(), 1, "preview=true must create 1 LenLbl sketch");
+                assert!(lbl_sketches.borrow()[0].starts_with("Harness3D_") && lbl_sketches.borrow()[0].ends_with("_LenLbl"));
+                assert_eq!(text_calls.borrow().len(), 1, "preview=true must call sketch.text once");
+                assert!(text_calls.borrow()[0].contains("mm"), "preview label must contain 'mm'");
+            } else {
+                assert!(lbl_sketches.borrow().is_empty(), "preview=false must create 0 LenLbl sketches");
+                assert!(text_calls.borrow().is_empty(), "preview=false must create 0 sketch.text calls");
+            }
+
+            // Verify zero bolt-hole fall-through & zero boss clipping on the bowed gravity-flush spline
+            let ctrls = captured_ctrl.borrow();
+            let ctrl = ctrls.first().expect("must emit control_point spline");
+            let (samples, cum) = crate::strip_engine::sample_centerline_for_kind(ctrl, "control_spline_3d");
+            let tot = *cum.last().unwrap();
+            let mut min_z_interior = f64::INFINITY;
+            for (sp, &s) in samples.iter().zip(cum.iter()) {
+                if s > 16.0 {
+                    if sp[2] < min_z_interior {
+                        min_z_interior = sp[2];
+                    }
+                }
+                if s > 20.0 && s < tot - 16.0 {
+                    let (d_solid, _) = flange_6hole_sdf(*sp);
+                    assert!(d_solid >= 1.25, "preview={is_preview}: spline point {sp:?} (s={s:.1}/{tot:.1}) clips flange/boss (d={d_solid:.2})");
+                }
+            }
+            assert!(
+                min_z_interior >= 11.35,
+                "preview={is_preview}: interior must stay flush on flange top without dropping into bolt holes (min_z={min_z_interior:.2})"
+            );
+        }
     }
 }
