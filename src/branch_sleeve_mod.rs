@@ -5,7 +5,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::harness_mod::{
-    attach_collar_on_frame_tracked, build_nonstripped_cable_with_terminals, build_stripped_from_points,
+    attach_collar_on_frame_tracked, attach_collar_on_frame_tracked_ex,
+    build_nonstripped_cable_with_terminals, build_stripped_from_points,
     dedup_preserve_endpoints, dist3, estimate_spline3d_length, extract_created_curves_3d,
     extract_scalar_sketch_ref, group_harness_bodies, group_harness_timeline,
     hide_sketches_in_browser, invalid_input, is_preview_mode, load_harness_records, log_msg,
@@ -412,10 +413,12 @@ pub(crate) fn build_sleeve_signature_details(
             }
         }
         "tape_wrap" => {
-            // 절연 테이핑: 매끈한 내부 베이스 + 촘촘한 사선 겹침 나선 리지(테이프 겹침선 표현)
-            let ridge_col = if color_hex.eq_ignore_ascii_case("#202124") { "#383d46" } else { color_hex };
-            let tape_pitch = (pipe_od * 0.90).clamp(6.0, 16.0);
-            let ridge_od = (pipe_od * 0.11).clamp(0.7, 1.8);
+            // 절연 테이핑: 얇은 반겹침 베이스(기본 0.35mm) + 미세 사선 겹침 나선 리지(+0.10~0.14mm 돌출)
+            let ridge_col = if color_hex.eq_ignore_ascii_case("#202124") { "#2f343c" } else { color_hex };
+            let tape_pitch = (pipe_od * 1.15).clamp(6.0, 18.0);
+            let ridge_od = (pipe_od * 0.055).clamp(0.28, 0.52);
+            let protrude = (ridge_od * 0.28).clamp(0.10, 0.14);
+            let r_off = protrude - ridge_od * 0.5;
             if span_total >= 8.0 && span_pts.len() >= 2 {
                 if let Ok((tb, tf, ts)) = crate::route_edit_mod::build_helical_strand_body(
                     span_pts,
@@ -423,7 +426,7 @@ pub(crate) fn build_sleeve_signature_details(
                     tape_pitch,
                     0.0,
                     1.0,
-                    ridge_od * 0.25,
+                    r_off,
                     ridge_od,
                     ridge_col,
                     &format!("{sleeve_body}_Lap"),
@@ -654,18 +657,26 @@ pub(crate) fn build_spot_tape_band_group(
     let mut bodies = Vec::new();
     let mut feats = Vec::new();
     let mut sks = Vec::new();
-    if let Ok((b1, f1, s1)) = attach_collar_on_frame_tracked(origin, u, v, bundle_od, band_w, band_th, label) {
+    let base_th = band_th.max(0.10);
+    if let Ok((b1, f1, s1)) = attach_collar_on_frame_tracked_ex(
+        origin, u, v, bundle_od, band_w, base_th, label, 0.03, 0.10,
+    ) {
         bodies.push(b1);
         for f in f1 { push_unique_u64(&mut feats, f); }
         for s in s1 { push_unique_val(&mut sks, &s); }
-        if let Ok((b2, f2, s2)) = attach_collar_on_frame_tracked(
+        // 실제 2겹 반겹침 PVC 스팟 테이프: 기본 0.25mm 위 +0.15mm 겹침 립(밀착 간격 0.0mm)
+        let lap_th = (base_th * 0.60).clamp(0.10, 0.35);
+        let base_outer_od = bundle_od + 2.0 * (0.03 + base_th);
+        if let Ok((b2, f2, s2)) = attach_collar_on_frame_tracked_ex(
             origin,
             u,
             v,
-            bundle_od + band_th * 1.4,
+            base_outer_od,
             (band_w * 0.50).max(3.5),
-            (band_th * 0.90).max(0.5),
+            lap_th,
             &format!("{label}_Lap"),
+            0.0,
+            0.10,
         ) {
             bodies.push(b2);
             for f in f2 { push_unique_u64(&mut feats, f); }
@@ -742,10 +753,10 @@ pub(crate) fn resolve_tie_dims(kind: &str, width_mm: f64, thickness_mm: f64) -> 
     } else {
         4.5
     };
-    let th = if thickness_mm.is_finite() && thickness_mm >= 0.3 {
-        thickness_mm.clamp(0.3, 10.0)
+    let th = if thickness_mm.is_finite() && thickness_mm >= 0.1 {
+        thickness_mm.clamp(0.1, 10.0)
     } else if is_tape {
-        0.8
+        0.25
     } else {
         1.6
     };
@@ -807,7 +818,7 @@ pub(crate) fn resolve_effective_od_at_pct(
                         .get("wall_thickness_mm")
                         .or_else(|| sl.get("wall_mm"))
                         .and_then(|v| v.as_f64())
-                        .unwrap_or(1.2);
+                        .unwrap_or(if kind == "tape_wrap" { 0.35 } else { 1.2 });
                     base_od + 2.0 * w
                 })
         };
@@ -1512,6 +1523,7 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
     use std::cell::RefCell;
     thread_local! {
         static LAST_SLEEVE_LOAD_SIG: RefCell<String> = const { RefCell::new(String::new()) };
+        static LAST_SLEEVE_KIND: RefCell<String> = const { RefCell::new(String::new()) };
     }
 
     let vals: Value = serde_json::from_str(values_str).unwrap_or_else(|_| json!({}));
@@ -1622,7 +1634,7 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
                             set_both(&mut patch, "end_pct", json!(s1.clamp(1.0, 100.0)));
                         }
                         if let Some(w) = sl.get("wall_thickness_mm").or_else(|| sl.get("wall_mm")).and_then(|v| v.as_f64()) {
-                            set_both(&mut patch, "wall_thickness_mm", json!(w.clamp(0.2, 10.0)));
+                            set_both(&mut patch, "wall_thickness_mm", json!(w.clamp(0.1, 10.0)));
                         }
                         let lm = sl.get("tie_layout_mode").and_then(|v| v.as_str()).unwrap_or("pitch");
                         set_both(&mut patch, "tie_layout_mode", json!(lm));
@@ -1655,11 +1667,51 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
                         set_both(&mut patch, "corrugated_od_mm", json!(cod.clamp(0.0, 200.0)));
                         let cp = sl.get("corrugated_pitch_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
                         set_both(&mut patch, "corrugated_pitch_mm", json!(cp.clamp(0.0, 50.0)));
+                        LAST_SLEEVE_KIND.with(|ck| *ck.borrow_mut() = k_str.to_string());
+                    }
+                } else {
+                    let cur_k = vals.get("sleeve_kind").and_then(|v| v.as_str()).unwrap_or("heat_shrink");
+                    let prev_k_opt = LAST_SLEEVE_KIND.with(|ck| {
+                        let prev = ck.borrow().clone();
+                        if prev != cur_k {
+                            *ck.borrow_mut() = cur_k.to_string();
+                            Some(prev)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(prev_k) = prev_k_opt {
+                        if cur_k == "tape_wrap" {
+                            set_both(&mut patch, "wall_thickness_mm", json!(0.35));
+                        } else if prev_k == "tape_wrap" && is_pipe_sleeve_kind(cur_k) {
+                            set_both(&mut patch, "wall_thickness_mm", json!(1.2));
+                        }
                     }
                 }
             }
         } else {
             LAST_SLEEVE_LOAD_SIG.with(|c| c.borrow_mut().clear());
+            if !matches!(action, "delete" | "delete_all") {
+                let cur_k = vals.get("sleeve_kind").and_then(|v| v.as_str()).unwrap_or("heat_shrink");
+                let prev_k_opt = LAST_SLEEVE_KIND.with(|ck| {
+                    let prev = ck.borrow().clone();
+                    if prev != cur_k {
+                        *ck.borrow_mut() = cur_k.to_string();
+                        Some(prev)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(prev_k) = prev_k_opt {
+                    if cur_k == "tape_wrap" {
+                        set_both(&mut patch, "wall_thickness_mm", json!(0.35));
+                    } else if prev_k == "tape_wrap" && is_pipe_sleeve_kind(cur_k) {
+                        set_both(&mut patch, "wall_thickness_mm", json!(1.2));
+                    }
+                }
+            } else {
+                LAST_SLEEVE_KIND.with(|ck| ck.borrow_mut().clear());
+            }
         }
 
         let cur_kind = vals.get("sleeve_kind").and_then(|v| v.as_str()).unwrap_or("heat_shrink");
@@ -1738,6 +1790,7 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
         }
     } else {
         LAST_SLEEVE_LOAD_SIG.with(|c| c.borrow_mut().clear());
+        LAST_SLEEVE_KIND.with(|ck| ck.borrow_mut().clear());
         let hint = match action {
             "replace" | "delete" => format!("수정·삭제할 피복(또는 해당 전선)을 뷰포트에서 클릭하세요 (저장됨 {}개)", map.len()),
             "delete_all" => format!("피복을 모두 지울 전선을 뷰포트에서 클릭하세요 (저장됨 {}개)", map.len()),
@@ -1971,7 +2024,7 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             let old_cp = old_sl.get("corrugated_pitch_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let new_lo = p.start_pct.clamp(0.0, 99.0);
             let new_hi = p.end_pct.clamp(new_lo + 1.0, 100.0);
-            let new_wall = p.wall_thickness_mm.clamp(0.2, 10.0);
+            let new_wall = p.wall_thickness_mm.clamp(0.1, 10.0);
             let is_shared = old_kind.starts_with("shared_");
             let corr_same = p.sleeve_kind != "corrugated_loom"
                 || (old_cs == p.corrugated_spec
@@ -2091,7 +2144,7 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
     }
 
     let base_od = rec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(8.0);
-    let mut wall = p.wall_thickness_mm.clamp(0.2, 10.0);
+    let mut wall = p.wall_thickness_mm.clamp(0.1, 10.0);
     let mut sleeve_od = base_od + 2.0 * wall;
     let mut pipe_od = sleeve_od;
     let mut corr_pitch_eff = 0.0_f64;
@@ -3679,7 +3732,7 @@ pub(crate) fn rebuild_sleeves_on_path(
                     .unwrap_or(bundle_od + 2.4);
                 ((prev_od - bundle_od) * 0.5).clamp(0.4, 5.0)
             })
-            .clamp(0.2, 10.0);
+            .clamp(0.1, 10.0);
         let lo_pct = sl
             .get("start_pct")
             .and_then(|v| v.as_f64())

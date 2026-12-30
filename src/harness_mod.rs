@@ -2465,6 +2465,7 @@ pub(crate) fn ortho_frame_from_tangent(t: [f64; 3]) -> ([f64; 3], [f64; 3]) {
 
 /// v1.2.4: `construct.plane.along_path`(데이텀/구성 평면)을 생성하지 않고,
 /// Bishop 프레임 `(origin, x_dir, y_dir)` 위 직접 동심원 스케치 + 대칭 돌출로 중공 클램프/타이/그로밋 칼라를 생성합니다.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn attach_collar_on_frame_tracked(
     origin: [f64; 3],
     x_dir: [f64; 3],
@@ -2474,13 +2475,29 @@ pub(crate) fn attach_collar_on_frame_tracked(
     thickness: f64,
     label: &str,
 ) -> Result<(String, Vec<u64>, Vec<Value>), PluginError> {
+    attach_collar_on_frame_tracked_ex(origin, x_dir, y_dir, inner_od, width, thickness, label, 0.1, 0.5)
+}
+
+/// 반경 여유(`radial_gap`)와 최소 두께(`min_thickness`)를 직접 제어하는 칼라 생성 함수 (박막 스팟 테이프용).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attach_collar_on_frame_tracked_ex(
+    origin: [f64; 3],
+    x_dir: [f64; 3],
+    y_dir: [f64; 3],
+    inner_od: f64,
+    width: f64,
+    thickness: f64,
+    label: &str,
+    radial_gap: f64,
+    min_thickness: f64,
+) -> Result<(String, Vec<u64>, Vec<Value>), PluginError> {
     let collar_sk_name = format!("{label}_Sk");
     let collar_body = format!("{label}_Collar");
     let mut created_features: Vec<u64> = Vec::new();
     let mut created_sketches: Vec<Value> = Vec::new();
 
-    let inner_r = inner_od * 0.5 + 0.1;
-    let outer_r = inner_r + thickness.max(0.5);
+    let inner_r = inner_od * 0.5 + radial_gap.max(0.0);
+    let outer_r = inner_r + thickness.max(min_thickness.max(0.08));
     let mid_r = 0.5 * (inner_r + outer_r);
 
     let sk_res = run_cmd(

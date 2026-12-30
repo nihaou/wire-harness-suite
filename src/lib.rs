@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.4.3, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.4.4, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.4.3");
+        assert_eq!(manifest["version"], "1.4.4");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -10579,7 +10579,6 @@ mod tests {
     #[test]
     fn test_v143_selected_cable_real_3d_unfold_and_step_export() {
         let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
-        assert_eq!(manifest["version"], json!("1.4.3"));
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
         assert!(cmds.iter().any(|c| c == "file.export_step"));
         let cgs = manifest["runtime"]["permissions"]["command_groups"].as_array().unwrap();
@@ -10834,5 +10833,152 @@ mod tests {
             },
         );
         dh.expect("v1.4.3 dialog hook must pass");
+    }
+
+    #[test]
+    fn test_v144_realistic_tape_wrap_and_spot_tape_dimensions() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let slv = manifest["runtime"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "add-sleeve-cover")
+            .unwrap();
+        let props = slv["input_schema"]["properties"].as_object().unwrap();
+        assert_eq!(props["wall_thickness_mm"]["minimum"], json!(0.1));
+        assert_eq!(props["tie_thickness_mm"]["minimum"], json!(0));
+
+        let saved_doc = json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "body": "Harness_R1_KIV",
+                        "bundle_od_mm": 3.0,
+                        "route_kind": "auto_spline_3d",
+                        "spline_points": [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]],
+                        "all_bodies": ["Harness_R1_KIV"],
+                        "owned_features": [10, 11],
+                        "owned_sketches": [10],
+                        "sleeves": []
+                    }
+                },
+                "polarity_harnesses": {}
+            }
+        });
+
+        // 1) Dialog hook recommends 0.35mm when switching into tape_wrap, restores 1.2mm on heat_shrink
+        let d1 = saved_doc.clone();
+        let (dh, _) = host::with_mock_host(
+            move |cmd, _| match cmd {
+                "storage.get" => Ok(d1.to_string()),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || {
+                let p_tape: Value = serde_json::from_str(&update_dialog_fields(
+                    "add-sleeve-cover",
+                    &json!({ "action": "add", "harness_id": "H_R1", "sleeve_kind": "tape_wrap" }).to_string(),
+                )?)
+                .unwrap();
+                assert_eq!(p_tape["wall_thickness_mm"]["value"], json!(0.35));
+                let p_hs: Value = serde_json::from_str(&update_dialog_fields(
+                    "add-sleeve-cover",
+                    &json!({ "action": "add", "harness_id": "H_R1", "sleeve_kind": "heat_shrink" }).to_string(),
+                )?)
+                .unwrap();
+                assert_eq!(p_hs["wall_thickness_mm"]["value"], json!(1.2));
+                Ok::<(), PluginError>(())
+            },
+        );
+        dh.expect("v1.4.4 dialog hook wall recommendation must pass");
+
+        // 2) tape_wrap (0.35mm wall) on Ø3.0mm wire -> base OD 3.70mm + slim ridge OD 0.28mm (<=0.12mm protrude)
+        let d2 = saved_doc.clone();
+        let pipe_calls: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let pc = pipe_calls.clone();
+        let circles: Rc<RefCell<Vec<f64>>> = Rc::new(RefCell::new(Vec::new()));
+        let cc = circles.clone();
+        let next_id = Rc::new(RefCell::new(300u64));
+        let nid = next_id.clone();
+        let (r_exec, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": true }).to_string()),
+                    "storage.get" => Ok(d2.to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    "sketch.create" | "sketch.create3d" => {
+                        let id = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.circle.center" => {
+                        cc.borrow_mut().push(v["radius"].as_f64().unwrap_or(0.0));
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.line3d" | "sketch.spline3d" | "sketch.spline3d.control_point" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" => {
+                        pc.borrow_mut().push((
+                            v["body_name"].as_str().unwrap_or("").to_string(),
+                            v["diameter"].as_str().unwrap_or("").to_string(),
+                        ));
+                        Ok(json!({ "feature": 400, "created_bodies": [v["body_name"]] }).to_string())
+                    }
+                    "solid.extrude" => {
+                        Ok(json!({ "feature": 401, "created_bodies": [v["body_name"]] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                let out_tape: Value = serde_json::from_str(&execute_entry(
+                    "add-sleeve-cover",
+                    &json!({
+                        "action": "add",
+                        "harness_id": "H_R1",
+                        "sleeve_kind": "tape_wrap",
+                        "wall_thickness_mm": 0.35,
+                        "start_pct": 10.0,
+                        "end_pct": 90.0
+                    })
+                    .to_string(),
+                )?)
+                .unwrap();
+                assert!((out_tape["sleeve_od_mm"].as_f64().unwrap() - 3.70).abs() < 1e-3);
+
+                circles.borrow_mut().clear();
+                execute_entry(
+                    "add-sleeve-cover",
+                    &json!({
+                        "action": "add",
+                        "harness_id": "H_R1",
+                        "sleeve_kind": "spot_tape_pitch",
+                        "tie_layout_mode": "count",
+                        "tie_count": 1,
+                        "start_pct": 10.0,
+                        "end_pct": 90.0
+                    })
+                    .to_string(),
+                )?;
+                Ok::<(), PluginError>(())
+            },
+        );
+        r_exec.expect("v1.4.4 tape_wrap & spot_tape_pitch must pass");
+        let lap_pipe = pipe_calls
+            .borrow()
+            .iter()
+            .find(|(n, _)| n.contains("_Lap"))
+            .cloned()
+            .expect("tape_wrap must emit slim helical _Lap ridge");
+        let lap_d: f64 = lap_pipe.1.replace(" mm", "").trim().parse().unwrap();
+        assert!(lap_d <= 0.35, "tape_wrap helical lap ridge must be ultra-thin (<=0.35mm), got {lap_d}");
+
+        // spot_tape_pitch on Ø3.0mm wire: base 1.53..1.78 (0.25mm), lap 1.78..1.93 (0.15mm)
+        let rs = circles.borrow();
+        assert_eq!(rs.len(), 4, "expected 2 concentric circle pairs for base + lap");
+        assert!((rs[0] - 1.78).abs() < 1e-3 && (rs[1] - 1.53).abs() < 1e-3, "base spot tape must be 0.25mm thick, got {rs:?}");
+        assert!((rs[2] - 1.93).abs() < 1e-3 && (rs[3] - 1.78).abs() < 1e-3, "lap spot tape must sit flush (0.15mm thick), got {rs:?}");
     }
 }

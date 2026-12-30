@@ -2088,8 +2088,8 @@ fn build_unfolded_sleeves_on_curve(
             .get("wall_thickness_mm")
             .or_else(|| sl.get("wall_mm"))
             .and_then(|v| v.as_f64())
-            .unwrap_or(1.2)
-            .clamp(0.2, 10.0)
+            .unwrap_or(if kind == "tape_wrap" { 0.35 } else { 1.2 })
+            .clamp(0.1, 10.0)
             * scale;
         let tie_layout_mode = sl.get("tie_layout_mode").and_then(|v| v.as_str()).unwrap_or("pitch");
         let saved_pitch_mm = sl.get("add_ties_pitch_mm").and_then(|v| v.as_f64()).unwrap_or(0.0) * scale;

@@ -500,8 +500,8 @@ pub(crate) fn build_helical_strand_body(
     let pitch = pitch_mm.clamp((bundle_od * 0.65).max(5.5), 32.0);
     let turns = (total_len / pitch).clamp(1.2, 14.0);
     let n_pts = ((turns * 6.0).ceil() as usize).clamp(12, 84);
-    let r_helix = bundle_od * 0.5 + radius_offset_mm.max(0.2);
-    let band_od = strand_od_mm.clamp(0.6, 5.0);
+    let r_helix = bundle_od * 0.5 + radius_offset_mm.max(-0.5);
+    let band_od = strand_od_mm.clamp(0.22, 5.0);
     let dir = if direction < 0.0 { -1.0 } else { 1.0 };
 
     let mut helix_pts: Vec<[f64; 3]> = Vec::with_capacity(n_pts + 1);
