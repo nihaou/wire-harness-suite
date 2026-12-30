@@ -233,13 +233,19 @@ pub fn panel_declaration() -> PanelDeclarations {
                     PanelNode {
                         widget: PanelWidget::Toolbar(vec![
                             PanelButton {
-                                label: "3D 드래그".to_string(),
+                                label: "경로 편집(M이동)".to_string(),
                                 icon: None,
                                 entry: "panel-drag-start".to_string(),
                                 enabled: bind_flag("/has_sel"),
                             },
                             PanelButton {
-                                label: "드래그 반영".to_string(),
+                                label: "점 추가·삭제".to_string(),
+                                icon: None,
+                                entry: "edit-route-points".to_string(),
+                                enabled: bind_flag("/has_sel"),
+                            },
+                            PanelButton {
+                                label: "반영/완료".to_string(),
                                 icon: None,
                                 entry: "panel-drag-apply".to_string(),
                                 enabled: bind_flag("/has_drag"),

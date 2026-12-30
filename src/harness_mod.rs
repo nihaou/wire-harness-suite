@@ -530,7 +530,7 @@ fn default_strip_spread() -> f64 { 1.5 }
 fn default_terminal_len() -> f64 { 8.0 }
 fn default_terminal_straight_mm() -> f64 { 2.0 }
 fn default_obstacle_clearance() -> f64 { 2.5 }
-fn default_obstacle_mode() -> String { "avoid_only".to_string() }
+fn default_obstacle_mode() -> String { "gravity_flush".to_string() }
 fn default_clamp_pitch() -> f64 { 80.0 }
 fn default_solid() -> String { "solid".to_string() }
 fn default_wire_mode() -> String { "wire".to_string() }
@@ -6113,7 +6113,7 @@ fn find_best_obstacle_escape_point(
 /// - Phase A: 바닥면/벽면에 붙어 찍힌 내부 경유점을 직접 외곽으로 띄웁니다(단자 직선 리드 구간은 보호).
 /// - Phase B: 실제 평가 곡선(40점)을 최대 5패스 검사해 경로살 스침·보스 관통·B-스플라인 수축까지 완전 우회합니다.
 #[allow(clippy::too_many_arguments)]
-fn avoid_scene_obstacles(
+pub(crate) fn avoid_scene_obstacles(
     spline_pts: &mut Vec<[f64; 3]>,
     use_control: bool,
     bundle_od: f64,
@@ -6460,7 +6460,7 @@ fn resample_polyline_uniform(pts: &[[f64; 3]], count: usize) -> Vec<[f64; 3]> {
 ///   들뜸·물결(S-wave) 없이 완전 밀착시키고, 보스·벽면 외곽을 매끄럽게 감싸 돌아갑니다.
 /// - `inspect.distance_to_body`를 지원하지 않는 구버전 바디에서는 `None`을 반환해 기존 회피 엔진으로 폴백합니다.
 #[allow(clippy::too_many_arguments)]
-fn drape_cable_with_gravity(
+pub(crate) fn drape_cable_with_gravity(
     guide_waypoints: &[[f64; 3]],
     start_exit_dir: Option<[f64; 3]>,
     start_stem_mm: f64,
@@ -7966,6 +7966,15 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
                 active_obstacle_bodies = bodies_used;
             }
         } else {
+            let eff_avoid_clear = if p.obstacle_mode == "avoid_only" && p.obstacle_clearance_mm <= 0.01 {
+                log_msg(
+                    Level::Info,
+                    "[Harness-Avoid] 단순 우회 모드: 이격 여유가 0.0mm이므로 바닥 밀착과 구분하기 위해 기본 2.5mm 이격을 자동 적용합니다.",
+                );
+                2.5
+            } else {
+                p.obstacle_clearance_mm
+            };
             let prot_s = if start_mount.min_stub_len > 0.5 && !start_lead_pts.is_empty() { 2 } else { 1 };
             let prot_e = if end_mount.min_stub_len > 0.5 && !end_lead_pts.is_empty() { 2 } else { 1 };
             let exempt_s = if start_mount.min_stub_len > 0.5 {
@@ -7984,7 +7993,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
                 bundle_od,
                 &selected_obstacles,
                 &empty_exclude,
-                p.obstacle_clearance_mm,
+                eff_avoid_clear,
                 prot_s,
                 prot_e,
                 exempt_s,
@@ -8019,7 +8028,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
                             bundle_od,
                             &selected_obstacles,
                             &empty_exclude,
-                            p.obstacle_clearance_mm,
+                            eff_avoid_clear,
                             prot_s,
                             prot_e,
                             exempt_s,
@@ -8495,6 +8504,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             "harness_id": hid,
             "route_kind": route_kind_eff,
             "owns_primary_sketch": true,
+            "raw_guide_waypoints": base_wp_json.clone(),
             "base_waypoints": base_wp_json,
             "spline_points": spline_pts,
             "cable_points": built.cable_curve_pts.as_ref().unwrap_or(&spline_pts),
@@ -11634,7 +11644,8 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         })?;
 
     let base_pts: Vec<[f64; 3]> = old_rec
-        .get("base_waypoints")
+        .get("raw_guide_waypoints")
+        .or_else(|| old_rec.get("base_waypoints"))
         .or_else(|| old_rec.get("spline_points"))
         .and_then(|v| v.as_array())
         .map(|arr| arr.iter().filter_map(parse_vec3).collect())
@@ -11684,7 +11695,14 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     let old_term_s = old_rec.get("terminal_finish").and_then(|v| v.as_str()).unwrap_or("none");
     let old_term_e = old_rec.get("terminal_end_finish").and_then(|v| v.as_str()).unwrap_or("same");
     let old_term_st = old_rec.get("terminal_straight_mm").and_then(|v| v.as_f64()).unwrap_or(2.0);
-    let bend_changed = old_req_r_mm
+    let old_obs_mode = old_rec.get("obstacle_mode").and_then(|v| v.as_str()).unwrap_or("avoid_only");
+    let old_grav_dir = old_rec.get("gravity_dir").and_then(|v| v.as_str()).unwrap_or("nz");
+    let old_obs_clear = old_rec.get("obstacle_clearance_mm").and_then(|v| v.as_f64()).unwrap_or(2.5);
+    let obstacle_mode_changed = old_obs_mode != p.obstacle_mode
+        || (p.obstacle_mode == "gravity_flush" && old_grav_dir != p.gravity_dir)
+        || (old_obs_clear - p.obstacle_clearance_mm).abs() > 0.05;
+    let bend_changed = obstacle_mode_changed
+        || old_req_r_mm
         .map(|r| (r - req_r_mm).abs() > 0.25)
         .unwrap_or(true)
         || old_duty != p.routing_duty
@@ -11951,6 +11969,19 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                 edit_obstacle_bodies_used = bodies_used;
             }
         } else {
+            // v1.3.0: 단순 우회(avoid_only) 모드에서 기존 중력 밀착 잔재가 남지 않도록 원본 핵심 경유점에서 재계산!
+            if old_obs_mode == "gravity_flush" && p.obstacle_mode == "avoid_only" && !rerounded_for_bend {
+                pts = base_pts.clone();
+            }
+            let eff_avoid_clear = if p.obstacle_mode == "avoid_only" && p.obstacle_clearance_mm <= 0.01 {
+                log_msg(
+                    Level::Info,
+                    "[Harness-Avoid] 단순 우회 모드: 이격 여유가 0.0mm이므로 바닥 밀착과 구분하기 위해 기본 2.5mm 이격을 자동 적용합니다.",
+                );
+                2.5
+            } else {
+                p.obstacle_clearance_mm
+            };
             let prot_s = if saved_start_min_stub > 0.5 && pts.len() >= 3 { 2 } else { 1 };
             let prot_e = if saved_end_min_stub > 0.5 && pts.len() >= 3 { 2 } else { 1 };
             let exempt_s = if saved_start_min_stub > 0.5 { saved_start_min_stub.clamp(4.0, 28.0) } else { 3.5 };
@@ -11961,7 +11992,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                 bundle_od,
                 &edit_selected_obstacles,
                 &self_body_exclude,
-                p.obstacle_clearance_mm,
+                eff_avoid_clear,
                 prot_s,
                 prot_e,
                 exempt_s,
@@ -11985,7 +12016,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                             bundle_od,
                             &edit_selected_obstacles,
                             &self_body_exclude,
-                            p.obstacle_clearance_mm,
+                            eff_avoid_clear,
                             prot_s,
                             prot_e,
                             exempt_s,
@@ -12354,6 +12385,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "harness_id": hid,
         "route_kind": new_route_kind,
         "owns_primary_sketch": true,
+        "raw_guide_waypoints": base_pts,
         "base_waypoints": base_pts,
         "spline_points": pts,
         "cable_points": built.cable_curve_pts.as_ref().unwrap_or(&pts),

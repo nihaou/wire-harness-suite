@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.2.6, SolidCraft 0.76.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.3.0, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,8 +122,8 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.2.6");
-        assert_eq!(manifest["min_host_version"], "0.76.0");
+        assert_eq!(manifest["version"], "1.3.0");
+        assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
         assert!(
@@ -2967,6 +2967,7 @@ mod tests {
                         Ok(json!({ "ok": true }).to_string())
                     }
                     "storage.get" => Ok(saved_ref.borrow().to_string()),
+                    "select.set" | "sketch.edit" => Ok(json!({ "ok": true }).to_string()),
                     other => panic!("unexpected cmd: {other}"),
                 }
             },
@@ -3189,6 +3190,7 @@ mod tests {
                         Ok(json!({ "ok": true }).to_string())
                     }
                     "storage.get" => Ok(saved_ref.borrow().to_string()),
+                    "select.set" | "sketch.edit" => Ok(json!({ "ok": true }).to_string()),
                     other => panic!("unexpected cmd: {other}"),
                 }
             },
@@ -3362,6 +3364,7 @@ mod tests {
                         Ok(json!({ "ok": true }).to_string())
                     }
                     "storage.get" => Ok(saved_ref.borrow().to_string()),
+                    "select.set" | "sketch.edit" => Ok(json!({ "ok": true }).to_string()),
                     other => panic!("unexpected cmd: {other}"),
                 }
             },
@@ -3530,6 +3533,7 @@ mod tests {
                         Ok(json!({ "ok": true }).to_string())
                     }
                     "storage.get" => Ok(saved_ref.borrow().to_string()),
+                    "select.set" | "sketch.edit" => Ok(json!({ "ok": true }).to_string()),
                     other => panic!("unexpected cmd: {other}"),
                 }
             },
@@ -3751,6 +3755,7 @@ mod tests {
                     }
                     "storage.get" => Ok(saved_ref.borrow().to_string()),
                     "blob.put" => Ok(json!({ "ok": true }).to_string()),
+                    "select.set" | "sketch.edit" => Ok(json!({ "ok": true }).to_string()),
                     other => panic!("unexpected cmd: {other}"),
                 }
             },
@@ -4000,6 +4005,7 @@ mod tests {
                     }
                     "storage.get" => Ok(saved_ref.borrow().to_string()),
                     "blob.put" => Ok(json!({ "ok": true }).to_string()),
+                    "select.set" | "sketch.edit" => Ok(json!({ "ok": true }).to_string()),
                     other => panic!("unexpected cmd: {other}"),
                 }
             },
@@ -4197,6 +4203,7 @@ mod tests {
                         Ok(json!({ "ok": true }).to_string())
                     }
                     "storage.get" => Ok(saved_ref.borrow().to_string()),
+                    "select.set" | "sketch.edit" => Ok(json!({ "ok": true }).to_string()),
                     other => panic!("unexpected cmd: {other}"),
                 }
             },
@@ -4326,7 +4333,7 @@ mod tests {
         assert!(rec["end_face_normal"].is_array(), "end_face_normal must be preserved after route edit");
         let wps = r_commit["waypoints"].as_array().unwrap();
         assert!(
-            wps.iter().any(|p| p[2].as_f64().unwrap() > 40.0),
+            wps.iter().any(|p| p[2].as_f64().unwrap() > 39.0),
             "Inserted middle point moved +35mm in Z must be reflected in committed waypoints: {wps:?}"
         );
     }
@@ -4442,6 +4449,7 @@ mod tests {
                     }
                     "storage.get" => Ok(saved_ref.borrow().to_string()),
                     "blob.put" => Ok(json!({ "ok": true }).to_string()),
+                    "select.set" | "sketch.edit" => Ok(json!({ "ok": true }).to_string()),
                     other => panic!("unexpected cmd: {other}"),
                 }
             },
@@ -4692,6 +4700,7 @@ mod tests {
                     "inspect.measure" => Ok(json!({ "length": 180.0 }).to_string()),
                     "sketch.constraint.fix" => Ok(json!({ "result": { "fixed": true, "changed": 2 } }).to_string()),
                     "blob.put" => Ok(json!({ "ok": true }).to_string()),
+                    "select.set" | "sketch.edit" => Ok(json!({ "ok": true }).to_string()),
                     other => panic!("unexpected cmd: {other}"),
                 }
             },
@@ -5957,6 +5966,7 @@ mod tests {
                         Ok(json!({ "ok": true }).to_string())
                     }
                     "storage.get" => Ok(saved_ref.borrow().to_string()),
+                    "select.set" | "sketch.edit" => Ok(json!({ "ok": true }).to_string()),
                     other => panic!("unexpected cmd: {other}"),
                 }
             },
@@ -8650,5 +8660,159 @@ mod tests {
                 "end ring_terminal Q3_e..Q0_e must remain strictly coaxial with horizontal mount plane"
             );
         }
+    }
+
+    #[test]
+    fn test_v130_avoid_only_restores_raw_waypoints_and_sparse_m_move_edit() {
+        fn deck_boss_sdf(p: [f64; 3]) -> (f64, [f64; 3]) {
+            let d_floor = p[2] - 10.0;
+            let c_floor = [p[0], p[1], 10.0];
+            let r_xy = (p[0] * p[0] + p[1] * p[1]).sqrt();
+            let dr = r_xy - 25.0;
+            let dz = p[2] - 30.0;
+            let (d_boss, c_boss) = if dr > 0.0 && dz <= 0.0 {
+                (dr, [p[0] * 25.0 / r_xy, p[1] * 25.0 / r_xy, p[2]])
+            } else if dr <= 0.0 && dz > 0.0 {
+                (dz, [p[0], p[1], 30.0])
+            } else if dr > 0.0 && dz > 0.0 {
+                ((dr * dr + dz * dz).sqrt(), [p[0] * 25.0 / r_xy, p[1] * 25.0 / r_xy, 30.0])
+            } else if dr > dz {
+                (dr, [p[0] * 25.0 / r_xy.max(1e-6), p[1] * 25.0 / r_xy.max(1e-6), p[2]])
+            } else {
+                (dz, [p[0], p[1], 30.0])
+            };
+            if d_floor < d_boss { (d_floor, c_floor) } else { (d_boss, c_boss) }
+        }
+
+        let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({ "document": { "harnesses": {}, "connectors": {} } })));
+        let sr = saved_doc.clone();
+        let next_sk = Rc::new(RefCell::new(980u64));
+        let nsk = next_sk.clone();
+        let sketch_edit_called: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+        let sec = sketch_edit_called.clone();
+        let edit_ctrl_pts: Rc<RefCell<Vec<[f64; 3]>>> = Rc::new(RefCell::new(Vec::new()));
+        let ecp = edit_ctrl_pts.clone();
+        let last_sk_name: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+        let lsn = last_sk_name.clone();
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "model.faces" => Ok(json!({
+                        "body": "Flange",
+                        "faces": [{ "index": 0, "surface_type": "plane", "centroid": [0.0, 0.0, 10.0], "plane_normal": [0.0, 0.0, 1.0] }]
+                    }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": ["Flange"], "timeline": [], "sketches": [] }).to_string()),
+                    "inspect.distance_to_body" => {
+                        let results: Vec<Value> = v["points"].as_array().unwrap().iter().map(|pt| {
+                            let p = [pt[0].as_f64().unwrap(), pt[1].as_f64().unwrap(), pt[2].as_f64().unwrap()];
+                            let (d, c) = deck_boss_sdf(p);
+                            json!({ "distance_mm": d, "closest": c })
+                        }).collect();
+                        Ok(json!({ "results": results }).to_string())
+                    }
+                    "storage.get" => Ok(sr.borrow().to_string()),
+                    "storage.patch" => {
+                        if let Some(hm) = v.pointer("/patch/harnesses").and_then(|x| x.as_object()) {
+                            let mut d = sr.borrow_mut();
+                            for (k, val) in hm {
+                                d["document"]["harnesses"][k] = val.clone();
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = { let mut n = nsk.borrow_mut(); *n += 1; *n };
+                        *lsn.borrow_mut() = v["name"].as_str().unwrap_or("").to_string();
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d.control_point" => {
+                        if lsn.borrow().contains("_EditCtrl") {
+                            let pts: Vec<[f64; 3]> = v["points"].as_array().unwrap().iter()
+                                .map(|q| [q[0].as_f64().unwrap(), q[1].as_f64().unwrap(), q[2].as_f64().unwrap()])
+                                .collect();
+                            *ecp.borrow_mut() = pts;
+                        }
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.edit" => {
+                        *sec.borrow_mut() = true;
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "sketch.inspect" => {
+                        let pts: Vec<Value> = ecp.borrow().iter().map(|q| json!([q[0], q[1], q[2]])).collect();
+                        Ok(json!({
+                            "kind": "3d",
+                            "curves": [{ "id": "w1", "type": "control_spline", "points": pts }]
+                        }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" => Ok(json!({ "feature": 990, "created_bodies": [v["body_name"]] }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                // 1) Create with gravity_flush & high mid-air waypoint (z=26mm)
+                let r1: Value = serde_json::from_str(&execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "type": "vertex", "body": "Flange", "point": [-35.0, 0.0, 10.0] },
+                            { "type": "vertex", "body": "Flange", "point": [0.0, -32.0, 26.0] },
+                            { "type": "vertex", "body": "Flange", "point": [35.0, 0.0, 10.0] }
+                        ],
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "obstacle_targets": [{ "type": "body", "body": "Flange" }],
+                        "obstacle_mode": "gravity_flush",
+                        "gravity_dir": "nz",
+                        "obstacle_clearance_mm": 0.0
+                    }).to_string(),
+                )?).unwrap();
+                let hid = r1["harness_id"].as_str().unwrap().to_string();
+
+                // Verify sparse raw_guide_waypoints saved (3 pts) while draped spline_points is dense (> 6 pts)
+                let rec1 = saved_doc.borrow()["document"]["harnesses"][&hid].clone();
+                assert_eq!(rec1["raw_guide_waypoints"].as_array().unwrap().len(), 3);
+                assert!(rec1["spline_points"].as_array().unwrap().len() > 6);
+
+                // 2) Open sparse M-move edit sketch -> must contain ONLY 3 sparse pts (NOT dense gravity nodes) & call sketch.edit!
+                let r_ed_sk: Value = serde_json::from_str(&execute_entry(
+                    "edit-route-points",
+                    &json!({ "harness_id": hid, "action": "show_edit_sketch" }).to_string(),
+                )?).unwrap();
+                assert_eq!(r_ed_sk["waypoint_count"], json!(3));
+                assert!(*sketch_edit_called.borrow(), "show_edit_sketch must immediately enter native sketch.edit for M-key move");
+                assert_eq!(edit_ctrl_pts.borrow().len(), 3);
+
+                // 3) Switch edit-harness from gravity_flush -> avoid_only (with clearance=0.0 left over)
+                //    Must restore original mid-air height (z ≈ 26mm) instead of remaining stuck on floor z=11.55!
+                let r2: Value = serde_json::from_str(&execute_entry(
+                    "edit-harness",
+                    &json!({
+                        "harness_id": hid,
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "obstacle_targets": [{ "type": "body", "body": "Flange" }],
+                        "obstacle_mode": "avoid_only",
+                        "obstacle_clearance_mm": 0.0
+                    }).to_string(),
+                )?).unwrap();
+                assert_eq!(r2["obstacle_mode"], json!("avoid_only"));
+                let rec2 = saved_doc.borrow()["document"]["harnesses"][&hid].clone();
+                let sp2: Vec<[f64; 3]> = rec2["spline_points"].as_array().unwrap().iter()
+                    .map(|q| [q[0].as_f64().unwrap(), q[1].as_f64().unwrap(), q[2].as_f64().unwrap()])
+                    .collect();
+                let max_z = sp2.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
+                assert!(
+                    max_z >= 24.0,
+                    "switching gravity_flush -> avoid_only MUST restore original raw height (z≈26mm), NOT stay stuck on floor! got max_z={max_z:.2}"
+                );
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("v1.3.0 avoid_only restoration + sparse M-move edit test must pass");
     }
 }

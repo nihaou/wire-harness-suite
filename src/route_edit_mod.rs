@@ -1159,6 +1159,49 @@ fn extract_record_waypoints(rec: &Value) -> Vec<[f64; 3]> {
         .unwrap_or_default()
 }
 
+/// v1.3.0: M키 네이티브 이동·점 추가/삭제 편집용 **핵심 간결 경유점(3~7개)** 추출.
+/// 중력 안착(18~22개 조밀 노드)으로 인해 드래그가 불편해지는 문제를 방지합니다.
+fn extract_sparse_guide_waypoints(rec: &Value) -> Vec<[f64; 3]> {
+    for key in ["raw_guide_waypoints", "base_waypoints"] {
+        let pts: Vec<[f64; 3]> = rec
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(parse_vec3).collect())
+            .unwrap_or_default();
+        if pts.len() >= 2 && pts.len() <= 10 {
+            return pts;
+        }
+        if pts.len() > 10 {
+            return decimate_waypoints_uniform(&pts, 7);
+        }
+    }
+    let sp = extract_record_waypoints(rec);
+    if sp.len() > 9 {
+        decimate_waypoints_uniform(&sp, 7)
+    } else {
+        sp
+    }
+}
+
+fn decimate_waypoints_uniform(pts: &[[f64; 3]], max_pts: usize) -> Vec<[f64; 3]> {
+    if pts.len() <= max_pts || max_pts < 2 {
+        return pts.to_vec();
+    }
+    let mut out = Vec::with_capacity(max_pts);
+    let last = pts.len() - 1;
+    for k in 0..max_pts {
+        let idx = ((k as f64) * (last as f64) / ((max_pts - 1) as f64)).round() as usize;
+        let q = pts[idx.min(last)];
+        if out.last().map(|p| dist3(*p, q) > 0.4).unwrap_or(true) {
+            out.push(q);
+        }
+    }
+    if out.last().map(|p| dist3(*p, pts[last]) > 0.2).unwrap_or(false) {
+        out.push(pts[last]);
+    }
+    out
+}
+
 fn format_waypoints_summary(pts: &[[f64; 3]]) -> String {
     if pts.is_empty() {
         return "(경유점 없음)".to_string();
@@ -2003,16 +2046,102 @@ fn rebuild_single_harness_route(
         jacket_wall_mm,
     )?;
 
+    // v1.3.0: 핵심 경유점(raw_pts) 보존 후, 저장된 장애물 모드(gravity_flush / avoid_only) 자동 재적용
+    let saved_raw_guide: Vec<[f64; 3]> = raw_pts.to_vec();
+    let saved_obs_mode = old_rec
+        .get("obstacle_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("avoid_only")
+        .to_string();
+    let saved_grav_dir = old_rec
+        .get("gravity_dir")
+        .and_then(|v| v.as_str())
+        .unwrap_or("nz")
+        .to_string();
+    let saved_obs_clear = old_rec
+        .get("obstacle_clearance_mm")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(if saved_obs_mode == "gravity_flush" { 0.0 } else { 2.5 });
+    let saved_avoid_flag = old_rec
+        .get("avoid_obstacles")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let saved_obs_bodies: Vec<String> = old_rec
+        .get("obstacle_bodies")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+
     // SMLib 스윕 실패 사전 방어 (근접 중복점 정제 + 급꺾임 코너 완화)
-    let is_control_spline = desired_route_kind == "control_spline_3d" && raw_pts.len() >= 3;
+    let mut is_control_spline = desired_route_kind == "control_spline_3d" && raw_pts.len() >= 3;
     let is_polyline_route = desired_route_kind == "polyline_fillet";
-    let (pts, stabilize_notes) = stabilize_route_points_for_sweep(
+    let (mut pts, stabilize_notes) = stabilize_route_points_for_sweep(
         raw_pts,
         bundle_od,
         is_control_spline,
         has_locked_start_anchor(old_rec),
         has_locked_end_anchor(old_rec),
     );
+
+    if !is_polyline_route && !saved_obs_bodies.is_empty() && pts.len() >= 2 && doc_snap.is_some() {
+        let mut excl: HashSet<&str> = HashSet::new();
+        if let Some(b) = old_rec.get("body").and_then(|v| v.as_str()) {
+            excl.insert(b);
+        }
+        if let Some(arr) = old_rec.get("all_bodies").and_then(|v| v.as_array()) {
+            for b in arr.iter().filter_map(|v| v.as_str()) {
+                excl.insert(b);
+            }
+        }
+        let s_exit_opt = old_rec.get("start_exit_dir").and_then(parse_vec3);
+        let e_exit_opt = old_rec.get("end_exit_dir").and_then(parse_vec3);
+        let s_stem = old_rec.get("start_min_stub_mm").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 45.0);
+        let e_stem = old_rec.get("end_min_stub_mm").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 45.0);
+        let (req_r_re, _) = crate::harness_mod::resolve_effective_bend_radius_ex(
+            &sizing_mode,
+            &wire_spec,
+            bundle_od,
+            &routing_duty,
+            bend_mult_override,
+            bend_radius_mm,
+            bend_factor,
+        );
+        if saved_obs_mode == "gravity_flush" {
+            if let Some((draped_pts, _, _, _)) = crate::harness_mod::drape_cable_with_gravity(
+                &saved_raw_guide,
+                s_exit_opt,
+                s_stem,
+                e_exit_opt,
+                e_stem,
+                bundle_od,
+                req_r_re,
+                &saved_obs_bodies,
+                &excl,
+                saved_obs_clear,
+                &saved_grav_dir,
+            ) {
+                pts = draped_pts;
+                is_control_spline = pts.len() >= 3;
+            }
+        } else if saved_avoid_flag {
+            let eff_clear = if saved_obs_clear <= 0.01 { 2.5 } else { saved_obs_clear };
+            let prot_s = if s_stem > 0.5 && pts.len() >= 3 { 2 } else { 1 };
+            let prot_e = if e_stem > 0.5 && pts.len() >= 3 { 2 } else { 1 };
+            let _ = crate::harness_mod::avoid_scene_obstacles(
+                &mut pts,
+                is_control_spline,
+                bundle_od,
+                &saved_obs_bodies,
+                &excl,
+                eff_clear,
+                prot_s,
+                prot_e,
+                s_stem.clamp(3.5, 28.0),
+                e_stem.clamp(3.5, 28.0),
+            );
+        }
+    }
+
     let eff_route_kind = if is_polyline_route {
         "polyline_fillet"
     } else if is_control_spline && pts.len() >= 3 {
@@ -2456,8 +2585,14 @@ fn rebuild_single_harness_route(
         "harness_id": hid,
         "route_kind": final_route_kind,
         "owns_primary_sketch": true,
-        "base_waypoints": pts,
+        "raw_guide_waypoints": saved_raw_guide,
+        "base_waypoints": saved_raw_guide,
         "spline_points": pts,
+        "avoid_obstacles": saved_avoid_flag,
+        "obstacle_mode": saved_obs_mode,
+        "gravity_dir": saved_grav_dir,
+        "obstacle_bodies": saved_obs_bodies,
+        "obstacle_clearance_mm": saved_obs_clear,
         "cable_points": built.cable_curve_pts.as_ref().unwrap_or(&pts),
         "cable_route_kind": built.cable_curve_kind.as_deref().unwrap_or(final_route_kind),
         "sketch": path_sketch,
@@ -2741,7 +2876,8 @@ fn handle_show_edit_sketch(
     let mut locked_lead_points_all: Vec<String> = Vec::new();
 
     for (hid, mut old_rec) in targets {
-        let pts = extract_record_waypoints(&old_rec);
+        // v1.3.0: 중력 안착(18~22개 조밀 노드) 대신 핵심 간결 경유점(3~7개)만 열어 M키 이동이 간편하도록 개선!
+        let pts = extract_sparse_guide_waypoints(&old_rec);
         if pts.len() < 2 {
             continue;
         }
@@ -2887,6 +3023,15 @@ fn handle_show_edit_sketch(
             map.insert(hid.clone(), old_rec);
         }
 
+        let _ = run_cmd(
+            "select.set",
+            json!({ "items": [final_sk] }),
+        );
+        if opened_ids.is_empty() && !in_preview {
+            // 첫 대상 편집 스케치를 SolidCraft 네이티브 3D 스케치 편집 모드로 즉시 진입(M키/드래그 바로 사용 가능)
+            let _ = run_cmd("sketch.edit", json!({ "sketch": final_sk }));
+        }
+
         opened_ids.push(hid);
         opened_sketches.push(final_sk);
         last_pts = ctrl_pts;
@@ -2897,9 +3042,10 @@ fn handle_show_edit_sketch(
     log_msg(
         Level::Info,
         &format!(
-            "[Harness-RouteEdit] 3D 드래그 제어점 스케치 {}개 표시 완료({}) | 직진리드 고정={}점 | 케이블 임시숨김={} | 스케치 편집으로 제어점을 드래그한 뒤 '드래그 스케치 전체 동기화'를 실행하세요.",
+            "[Harness-RouteEdit] 경로 편집(M이동) 핵심 경유점 스케치 {}개 열기 완료({}) | 점 {}개 | 직진리드 고정={}점 | 케이블 임시숨김={} | M키 또는 드래그로 점을 옮긴 뒤 [반영/완료]를 누르세요.",
             opened_ids.len(),
             opened_ids.join(", "),
+            last_pts.len(),
             locked_lead_points_all.len(),
             p.hide_while_editing
         ),
@@ -3195,7 +3341,11 @@ pub(crate) fn execute_route_edit(params: &str) -> Result<String, PluginError> {
             )
         })?;
 
-    let mut pts = extract_record_waypoints(&old_rec);
+    // v1.3.0: 점 추가·삭제·이동·초기화는 중력 조밀 노드가 아닌 핵심 간결 경유점(raw_guide_waypoints)에서 직접 수행
+    let mut pts = extract_sparse_guide_waypoints(&old_rec);
+    if pts.len() < 2 {
+        pts = extract_record_waypoints(&old_rec);
+    }
     if pts.len() < 2 {
         return Err(invalid_input(
             "target_harness",
