@@ -1,10 +1,10 @@
-# SolidCraft 와이어 하네스 통합 스위트 (v1.2.5 · SolidCraft 0.76.0+)
+# SolidCraft 와이어 하네스 통합 스위트 (v1.2.6 · SolidCraft 0.76.0+)
 
 상용 와이어 하네스 전문 CAD(SOLIDWORKS Electrical 3D · Siemens Capital/NX · Creo Cabling · Zuken E3 · EPLAN Harness proD) 수준의 핵심 워크플로우를 **단일 SolidCraft 플러그인(`wire-harness-suite`)**으로 통합했습니다. **Model 리본의 1-클릭 원스톱 도킹 패널 버튼 + 4개 한글 드롭다운 그룹(`ribbon_groups`)**에서 총 32개 엔트리를 실행할 수 있습니다. *(최소 지원 호스트: **SolidCraft 0.76.0+**)*
 
 ## 설치 방법
 - **GitHub URL 설치 (권장 · 자동 업데이트 지원):** SolidCraft `Preferences > Plugins > Install from URL…` → `nihaou/wire-harness-suite`
-- **ZIP 수동 설치:** [Releases](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 `wire-harness-suite-1.2.5.zip` 다운로드 후 `Preferences > Plugins > Install plugin…`
+- **ZIP 수동 설치:** [Releases](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 `wire-harness-suite-1.2.6.zip` 다운로드 후 `Preferences > Plugins > Install plugin…`
 
 ## 포함된 엔트리 (원스톱 도킹 패널 + 4개 리본 그룹)
 - **하네스 관리 패널 (`open-harness-panel`)**: 팝업 없이 리본 1-클릭 즉시 열기 (`x-solidcraft-dialog: false`, `ui-v2` + `forms@0.1` + `design@0.1`)
@@ -12,6 +12,16 @@
 2. **2. 편집·피복·DRC** (6): `edit-harness`, `add-sleeve-cover`, `check-harness-drc`, `route-split-cores`, `add-branch-core`, `delete-harness`
 3. **3. BOM·전개도** (5): `create-formboard`, `export-harness-bom`, `inspect-harness`, `import-wire-netlist`, `manage-wire-specs`
 4. **4. 커넥터·클립** (5): `create-vg95234`, `register-port`, `mate-connectors`, `unmate-connectors`, `list-ports`
+
+## v1.2.6 볼트 관통홀 추락 방지 (5-점 십자 교량) & SMLib `Bad NonMonotonic CPts` 스윕 자가교차 원천 차단
+- **볼트 관통홀/슬롯 교량 지지 (`5-point cross-probe hole bridging`)**:
+  - 중력 자연 안착 시 전선이 플랜지의 오픈 볼트 관통홀(Ø10~Ø15mm) 아래로 빠졌다가 반대편 홀로 다시 올라오던 문제를 해결했습니다.
+  - 각 내부 노드마다 5점 십자 풋프린트 프로브(단일 90점 배치 호출, 호스트 256점 한도 준수) + 종방향 이웃 브리징을 결합해 **관통홀 위에서는 평탄하게 가로지르고 고체 바닥면에는 0.0mm 밀착**됩니다.
+- **중력 안착 제어점 100% 보존 트리밍 (`build_terminal_aligned_from_control_points`)**:
+  - `CableSk` 단자 직선 동축 트리밍 시 내부 밀착 제어점을 재샘플링하거나 장애물을 무시하는 원호로 덮어쓰지 않고 그대로 보존합니다.
+- **SMLib `solid.pipe` 스윕 안전 정화기 (`sanitize_control_points_for_smlib_pipe`)**:
+  - 양단 단자 4점 공선 직선 스템은 `0.000mm` 불변으로 유지하면서, 수직 핀단자 직후 급반전 어깨를 대칭 반원 아치 2점으로 분할하고 실제 평가 B-스플라인 곡률 반경(`R_min >= 2.0 * pipe_r`) 및 역폴딩 제로를 수학적으로 보장하여 `SmBSplineSurface::Test #5 Bad NonMonotonic CPts` 오류를 원천 차단했습니다.
+  - 실제 6-관통볼트홀 플랜지(보스 R25, Ø10 관통홀 6개, 핀단자→링단자) 회귀 테스트를 추가해 홀 추락 0건·보스 비관통·바닥 밀착·최소곡률반경·단자 공선 동축성을 모두 검증했습니다.
 
 ## v1.2.5 중력 자연 안착(바닥 밀착 0.0mm) 물리 시뮬레이션 & 2단계 `전선 종류 → 선 굵기` 선택 (18종 · 181규격)
 - **중력 자연 안착 · 바닥 밀착 물리 엔진 (`drape_cable_with_gravity`)**:

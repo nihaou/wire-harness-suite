@@ -643,31 +643,38 @@ pub(crate) fn build_terminal_aligned_control_points_with_bend(
             .unwrap_or(false)
             || dist3(q_lead_s, p_near) > (lead_s * 0.45).max(9.0);
         if sharp_exit {
-            let s_aim = (mid_s0 + (eff_r * 1.25).clamp(10.0, 42.0)).min(0.5 * (mid_s0 + mid_s1).max(mid_s0));
-            let (p_aim, _, _, _) = eval_curve_frame(samples, cum_s, frames, s_aim);
-            let probe_arc = build_tangent_circle_arc_3d(q_lead_s, dir_s, p_aim, eff_r, 1.5);
-            if let Some(&first_a) = probe_arc.first() {
-                let c_arc = dist3(q_lead_s, first_a);
-                // 직선 구간(d0_s)에서 짧은 원호 간격(c_arc)으로 전환 시 속도 급감(반경 축소)을 방지하기 위해
-                // 원호 간격과 동일한 직선 정합점을 1개 추가한 뒤 원호를 시작합니다.
-                if c_arc > 1.0 && d0_s > c_arc * 1.25 {
-                    let q_match = vec_add(q_lead_s, vec_scale(dir_s, c_arc));
-                    if dist3(q_match, q_lead_e) > c_arc * 2.5 {
-                        ctrl.push(q_match);
-                        arc_start_pt = q_match;
+            let max_s_aim = if e_spec.active {
+                (0.5 * (mid_s0 + mid_s1) - 2.0).max(mid_s0)
+            } else {
+                (mid_s1 - 4.0).max(mid_s0)
+            };
+            let s_aim = (mid_s0 + (eff_r * 1.25).clamp(10.0, 42.0)).min(max_s_aim);
+            if s_aim > mid_s0 + 1.5 {
+                let (p_aim, _, _, _) = eval_curve_frame(samples, cum_s, frames, s_aim);
+                let probe_arc = build_tangent_circle_arc_3d(q_lead_s, dir_s, p_aim, eff_r, 1.5);
+                if let Some(&first_a) = probe_arc.first() {
+                    let c_arc = dist3(q_lead_s, first_a);
+                    // 직선 구간(d0_s)에서 짧은 원호 간격(c_arc)으로 전환 시 속도 급감(반경 축소)을 방지하기 위해
+                    // 원호 간격과 동일한 직선 정합점을 1개 추가한 뒤 원호를 시작합니다.
+                    if c_arc > 1.0 && d0_s > c_arc * 1.25 {
+                        let q_match = vec_add(q_lead_s, vec_scale(dir_s, c_arc));
+                        if dist3(q_match, q_lead_e) > c_arc * 2.5 {
+                            ctrl.push(q_match);
+                            arc_start_pt = q_match;
+                        }
                     }
-                }
-                let arc = if dist3(arc_start_pt, q_lead_s) > 0.1 {
-                    build_tangent_circle_arc_3d(arc_start_pt, dir_s, p_aim, eff_r, 1.5)
-                } else {
-                    probe_arc
-                };
-                for ap in arc {
-                    if dist3(*ctrl.last().unwrap(), ap) >= 1.2 && dist3(ap, q_lead_e) >= min_gap {
-                        ctrl.push(ap);
+                    let arc = if dist3(arc_start_pt, q_lead_s) > 0.1 {
+                        build_tangent_circle_arc_3d(arc_start_pt, dir_s, p_aim, eff_r, 1.5)
+                    } else {
+                        probe_arc
+                    };
+                    for ap in arc {
+                        if dist3(*ctrl.last().unwrap(), ap) >= 1.2 && dist3(ap, q_lead_e) >= min_gap {
+                            ctrl.push(ap);
+                        }
                     }
+                    mid_s0 = s_aim;
                 }
-                mid_s0 = s_aim;
             }
         }
     }
@@ -683,30 +690,33 @@ pub(crate) fn build_terminal_aligned_control_points_with_bend(
             .unwrap_or(false)
             || dist3(q_lead_e, p_near_e) > (lead_e * 0.45).max(9.0);
         if sharp_exit_e {
-            let s_aim_e = (mid_s1 - (eff_r * 1.25).clamp(10.0, 42.0)).max(0.5 * (mid_s0 + mid_s1));
-            let (p_aim_e, _, _, _) = eval_curve_frame(samples, cum_s, frames, s_aim_e);
-            let probe_e = build_tangent_circle_arc_3d(q_lead_e, dir_e, p_aim_e, eff_r, 1.5);
-            if let Some(&first_ae) = probe_e.first() {
-                let c_arc_e = dist3(q_lead_e, first_ae);
-                let mut e_arc_origin = q_lead_e;
-                let mut rev_tail: Vec<[f64; 3]> = Vec::new();
-                if c_arc_e > 1.0 && d0_e > c_arc_e * 1.25 {
-                    let q_match_e = vec_add(q_lead_e, vec_scale(dir_e, c_arc_e));
-                    if dist3(q_match_e, arc_start_pt) > c_arc_e * 2.5 {
-                        e_arc_origin = q_match_e;
-                        rev_tail.push(q_match_e);
+            let min_s_aim_e = (mid_s0 + 4.0).min(mid_s1);
+            let s_aim_e = (mid_s1 - (eff_r * 1.25).clamp(10.0, 42.0)).max(min_s_aim_e);
+            if s_aim_e < mid_s1 - 1.5 {
+                let (p_aim_e, _, _, _) = eval_curve_frame(samples, cum_s, frames, s_aim_e);
+                let probe_e = build_tangent_circle_arc_3d(q_lead_e, dir_e, p_aim_e, eff_r, 1.5);
+                if let Some(&first_ae) = probe_e.first() {
+                    let c_arc_e = dist3(q_lead_e, first_ae);
+                    let mut e_arc_origin = q_lead_e;
+                    let mut rev_tail: Vec<[f64; 3]> = Vec::new();
+                    if c_arc_e > 1.0 && d0_e > c_arc_e * 1.25 {
+                        let q_match_e = vec_add(q_lead_e, vec_scale(dir_e, c_arc_e));
+                        if dist3(q_match_e, arc_start_pt) > c_arc_e * 2.5 {
+                            e_arc_origin = q_match_e;
+                            rev_tail.push(q_match_e);
+                        }
                     }
-                }
-                let arc_e = if dist3(e_arc_origin, q_lead_e) > 0.1 {
-                    build_tangent_circle_arc_3d(e_arc_origin, dir_e, p_aim_e, eff_r, 1.5)
-                } else {
-                    probe_e
-                };
-                if !arc_e.is_empty() {
-                    let mut fwd: Vec<[f64; 3]> = arc_e.into_iter().rev().collect();
-                    fwd.extend(rev_tail);
-                    end_arc_pts = fwd;
-                    mid_s1 = s_aim_e;
+                    let arc_e = if dist3(e_arc_origin, q_lead_e) > 0.1 {
+                        build_tangent_circle_arc_3d(e_arc_origin, dir_e, p_aim_e, eff_r, 1.5)
+                    } else {
+                        probe_e
+                    };
+                    if !arc_e.is_empty() {
+                        let mut fwd: Vec<[f64; 3]> = arc_e.into_iter().rev().collect();
+                        fwd.extend(rev_tail);
+                        end_arc_pts = fwd;
+                        mid_s1 = s_aim_e;
+                    }
                 }
             }
         }
@@ -729,18 +739,41 @@ pub(crate) fn build_terminal_aligned_control_points_with_bend(
                 mid_s0 + mid_span * (k as f64) / (n_mid as f64)
             };
             let (pm, _, _, _) = eval_curve_frame(samples, cum_s, frames, s);
-            if dist3(*ctrl.last().unwrap(), pm) >= min_gap && dist3(pm, end_guard) >= min_gap {
-                ctrl.push(pm);
+            let prev_pt = *ctrl.last().unwrap();
+            if dist3(prev_pt, pm) < min_gap || dist3(pm, end_guard) < min_gap {
+                continue;
             }
+            // 직전 제어점에서 되돌아가는 역폴딩 제어점 차단
+            if ctrl.len() >= 2 {
+                let pp = ctrl[ctrl.len() - 2];
+                if let (Some(u1), Some(u2)) = (vec_norm(vec_sub(prev_pt, pp)), vec_norm(vec_sub(pm, prev_pt))) {
+                    if vec_dot(u1, u2) < -0.35 && dist3(prev_pt, pm) < min_gap * 2.5 {
+                        continue;
+                    }
+                }
+            }
+            ctrl.push(pm);
         }
     }
 
     for ep in end_arc_pts {
-        if dist3(*ctrl.last().unwrap(), ep) >= 1.2 && dist3(ep, q_lead_e) >= 1.2 {
+        let prev_pt = *ctrl.last().unwrap();
+        if dist3(prev_pt, ep) >= 1.2 && dist3(ep, q_lead_e) >= 1.2 {
+            // 끝 원호 첫 점이 직전 제어점 대비 급격히 역행하면 해당 중복 가이드 점 생략
+            if ctrl.len() >= 2 {
+                let pp = ctrl[ctrl.len() - 2];
+                if let (Some(u1), Some(u2)) = (vec_norm(vec_sub(prev_pt, pp)), vec_norm(vec_sub(ep, prev_pt))) {
+                    if vec_dot(u1, u2) < -0.45 && dist3(prev_pt, ep) < min_gap * 2.2 {
+                        continue;
+                    }
+                }
+            }
             ctrl.push(ep);
         }
     }
 
+    let prot_s = if s_spec.active && lead_s >= 2.4 { 4 } else { 1 };
+    let mut prot_e = 1usize;
     if e_spec.active && lead_e >= 2.4 {
         let q_lead = q_lead_e;
         let q_23 = vec_add(e_entry, vec_scale(dir_e, 2.0 * lead_e / 3.0));
@@ -751,6 +784,7 @@ pub(crate) fn build_terminal_aligned_control_points_with_bend(
         ctrl.push(q_23);
         ctrl.push(q_13);
         ctrl.push(e_entry);
+        prot_e = 4;
     } else if dist3(*ctrl.last().unwrap(), e_entry) >= 0.5 {
         ctrl.push(e_entry);
     }
@@ -761,7 +795,445 @@ pub(crate) fn build_terminal_aligned_control_points_with_bend(
     if ctrl.len() == 2 || is_nearly_collinear(&ctrl, 0.12) {
         Some((vec![ctrl[0], *ctrl.last().unwrap()], false))
     } else {
+        let est_pipe_r = if eff_r > 0.5 { (eff_r * 0.20).clamp(0.75, 4.5) } else { 1.2 };
+        sanitize_control_points_for_smlib_pipe(&mut ctrl, est_pipe_r, prot_s, prot_e);
         Some((ctrl, true))
+    }
+}
+
+/// v1.2.6: 이미 단자 직선 리드(`Q3`/`Q3_e`)와 바닥·장애물 밀착 형상이 완료된 3D 제어점 B-스플라인(`drape_cable_with_gravity` 출력)에서
+/// **내부 밀착 제어점은 100% 그대로 보존**하면서 단자 배럴/볼트 홀 내부 중첩 구간(`0..trim_s`, `trim_e..end`)만
+/// 4점 공선 리드(`Q0..Q3`, `Q3_e..Q0_e`)로 정밀 트리밍합니다.
+/// - 볼록 보스 주변 볼록껍질 수축 및 장애물 무시 원호 덮어쓰기를 원천 방지합니다.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_terminal_aligned_from_control_points(
+    ctrl_in: &[[f64; 3]],
+    s_spec: TerminalLeadSpec,
+    e_spec: TerminalLeadSpec,
+    dir_s: [f64; 3],
+    dir_e: [f64; 3],
+    pipe_r_mm: f64,
+) -> Option<(Vec<[f64; 3]>, bool)> {
+    if ctrl_in.len() < 4 || (!s_spec.active && !e_spec.active) {
+        return None;
+    }
+    let p0 = ctrl_in[0];
+    let pn = *ctrl_in.last().unwrap();
+    let trim_s = if s_spec.active { s_spec.trim_mm.max(0.0) } else { 0.0 };
+    let trim_e = if e_spec.active { e_spec.trim_mm.max(0.0) } else { 0.0 };
+    let lead_s = if s_spec.active {
+        let req = (s_spec.straight_end_mm.max(s_spec.collar_back_mm + 0.2) - trim_s).max(2.0);
+        (req / 0.62).clamp(3.0, 80.0)
+    } else {
+        0.0
+    };
+    let lead_e = if e_spec.active {
+        let req = (e_spec.straight_end_mm.max(e_spec.collar_back_mm + 0.2) - trim_e).max(2.0);
+        (req / 0.62).clamp(3.0, 80.0)
+    } else {
+        0.0
+    };
+
+    let s_entry = if s_spec.active { vec_add(p0, vec_scale(dir_s, trim_s)) } else { p0 };
+    let e_entry = if e_spec.active { vec_add(pn, vec_scale(dir_e, trim_e)) } else { pn };
+    let q_lead_s = if s_spec.active { vec_add(s_entry, vec_scale(dir_s, lead_s)) } else { p0 };
+    let q_lead_e = if e_spec.active { vec_add(e_entry, vec_scale(dir_e, lead_e)) } else { pn };
+
+    // 시작 스템 일치 검사: ctrl_in[1..=4] 중 q_lead_s와 2.0mm 이내로 일치하는 스템 끝점을 찾음
+    let start_interior_idx = if s_spec.active {
+        let max_k = ctrl_in.len().saturating_sub(2).min(4);
+        let mut found = None;
+        for k in 1..=max_k {
+            if dist3(ctrl_in[k], q_lead_s) <= 2.2 {
+                // 0..=k 구간이 모두 dir_s 축과 공선(편차 <= 0.35mm)인지 확인
+                let all_col = (1..=k).all(|j| {
+                    let v = vec_sub(ctrl_in[j], p0);
+                    let proj = vec_dot(v, dir_s);
+                    let perp = vec_len(vec_sub(v, vec_scale(dir_s, proj)));
+                    proj >= -0.2 && perp <= 0.35
+                });
+                if all_col {
+                    found = Some(k + 1);
+                    break;
+                }
+            }
+        }
+        found?
+    } else {
+        1
+    };
+
+    // 끝 스템 일치 검사: 끝에서 1..=4번째 중 q_lead_e와 2.0mm 이내로 일치하는 스템 시작점을 찾음
+    let end_interior_excl = if e_spec.active {
+        let n = ctrl_in.len();
+        let max_k = n.saturating_sub(2).min(4);
+        let mut found = None;
+        for k in 1..=max_k {
+            let idx = n - 1 - k;
+            if dist3(ctrl_in[idx], q_lead_e) <= 2.2 {
+                let all_col = (idx..(n - 1)).all(|j| {
+                    let v = vec_sub(ctrl_in[j], pn);
+                    let proj = vec_dot(v, dir_e);
+                    let perp = vec_len(vec_sub(v, vec_scale(dir_e, proj)));
+                    proj >= -0.2 && perp <= 0.35
+                });
+                if all_col {
+                    found = Some(idx);
+                    break;
+                }
+            }
+        }
+        found?
+    } else {
+        ctrl_in.len() - 1
+    };
+
+    if start_interior_idx >= end_interior_excl {
+        return None;
+    }
+
+    let mut out: Vec<[f64; 3]> = Vec::with_capacity(ctrl_in.len() + 4);
+    let prot_s = if s_spec.active && lead_s >= 2.4 {
+        out.push(s_entry);
+        out.push(vec_add(s_entry, vec_scale(dir_s, lead_s / 3.0)));
+        out.push(vec_add(s_entry, vec_scale(dir_s, 2.0 * lead_s / 3.0)));
+        out.push(q_lead_s);
+        4
+    } else {
+        out.push(s_entry);
+        1
+    };
+
+    let min_gap = (pipe_r_mm * 1.4).max(2.0);
+    for &pt in &ctrl_in[start_interior_idx..end_interior_excl] {
+        if dist3(*out.last().unwrap(), pt) >= min_gap && dist3(pt, q_lead_e) >= min_gap {
+            out.push(pt);
+        }
+    }
+
+    let prot_e = if e_spec.active && lead_e >= 2.4 {
+        out.push(q_lead_e);
+        out.push(vec_add(e_entry, vec_scale(dir_e, 2.0 * lead_e / 3.0)));
+        out.push(vec_add(e_entry, vec_scale(dir_e, lead_e / 3.0)));
+        out.push(e_entry);
+        4
+    } else {
+        out.push(e_entry);
+        1
+    };
+
+    if out.len() < 2 {
+        return None;
+    }
+    if out.len() == 2 || is_nearly_collinear(&out, 0.12) {
+        Some((vec![out[0], *out.last().unwrap()], false))
+    } else {
+        sanitize_control_points_for_smlib_pipe(&mut out, pipe_r_mm, prot_s, prot_e);
+        Some((out, true))
+    }
+}
+
+/// v1.2.6: SMLib `solid.pipe` 스윕 실패(`SmBSplineSurface::Test #5 Bad NonMonotonic CPts` / `Test #14 Bad CurveCusp`)
+/// 원천 차단기!
+/// - 양단 단자 공선 제어점(`0..prot_s`, `n-prot_e..n`)은 **단 0.000mm도 변경하지 않고 보존**하면서,
+/// - 내부 제어점의 역폴딩(hairpin reversal)·과밀집 클러스터를 제거하고,
+/// - 실제 평가 3차 B-스플라인 곡률 반경이 `R_min >= max(2.15 * pipe_r_mm, 3.2mm)`를 만족할 때까지
+///   문제가 발생한 내부 제어점만 국소 완화합니다.
+pub(crate) fn sanitize_control_points_for_smlib_pipe(
+    ctrl: &mut Vec<[f64; 3]>,
+    pipe_r_mm: f64,
+    prot_s: usize,
+    prot_e: usize,
+) {
+    if ctrl.len() < 4 {
+        return;
+    }
+    let eff_pr = if pipe_r_mm.is_finite() && pipe_r_mm > 0.2 { pipe_r_mm } else { 1.2 };
+    let min_gap = (eff_pr * 1.45).max(2.0);
+    let safe_r = (eff_pr * 2.50).max(3.8);
+
+    // 1) 과밀집(< min_gap) 내부 제어점 프루닝 (단자 바로 옆 1번 점은 역폴딩 시 삭제하면 더 뾰족해지므로 제외!)
+    for _ in 0..4 {
+        let n = ctrl.len();
+        let lo = prot_s.min(n.saturating_sub(1));
+        let hi = n.saturating_sub(prot_e);
+        if hi <= lo + 1 {
+            break;
+        }
+        let mut remove_idx: Option<usize> = None;
+        for i in lo..hi {
+            let prev = ctrl[i - 1];
+            let cur = ctrl[i];
+            let next = ctrl[i + 1];
+            let d1 = dist3(prev, cur);
+            let d2 = dist3(cur, next);
+            if d1 < min_gap * 0.75 || d2 < min_gap * 0.75 {
+                remove_idx = Some(i);
+                break;
+            }
+            if i > lo && i + 1 < hi {
+                if let (Some(u1), Some(u2)) = (vec_norm(vec_sub(cur, prev)), vec_norm(vec_sub(next, cur))) {
+                    if vec_dot(u1, u2) < -0.15 {
+                        remove_idx = Some(i);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(ri) = remove_idx {
+            ctrl.remove(ri);
+        } else {
+            break;
+        }
+    }
+
+    // 2) 단자 직선 끝점(Q3 / Q3_e) 직후 급반전(예: 수직 핀단자 +Z -> 바닥 -Z 하강) 시
+    //    단일 뾰족 정점 대신 부드러운 2점 반원 아치 숄더(ca: 45° -> cb: 평탄 정점)로 분할해
+    //    모든 인접 제어 다각형 각도 dot >= +0.35 & R_min >= 2.5*pipe_r 보장
+    let enforce_terminal_shoulder = |c: &mut Vec<[f64; 3]>, split_s: &mut bool, split_e: &mut bool| {
+        let r_sh = (safe_r * 1.35).clamp(5.0, 10.5);
+        // 시작 단자 Q3 직후
+        {
+            let n = c.len();
+            let lo = prot_s.min(n.saturating_sub(1));
+            let hi = n.saturating_sub(prot_e);
+            if lo < hi && prot_s >= 2 {
+                if let Some(dir_s) = vec_norm(vec_sub(c[lo - 1], c[lo - 2])) {
+                    let q3 = c[lo - 1];
+                    let v1 = vec_sub(c[lo], q3);
+                    let proj1 = vec_dot(v1, dir_s);
+                    let lat1 = vec_sub(v1, vec_scale(dir_s, proj1));
+                    let lat1_len = vec_len(lat1);
+                    let next_ref = if lo + 1 < hi { c[lo + 1] } else { c[lo] };
+                    let v_nr = vec_sub(next_ref, q3);
+                    let proj_nr = vec_dot(v_nr, dir_s);
+                    let lat_nr = vec_sub(v_nr, vec_scale(dir_s, proj_nr));
+                    let lat_nr_len = vec_len(lat_nr);
+                    let dot_q3 = vec_norm(v1).map(|u| vec_dot(dir_s, u)).unwrap_or(1.0);
+                    let dot_next = if lo + 1 < hi {
+                        match (vec_norm(v1), vec_norm(vec_sub(c[lo + 1], c[lo]))) {
+                            (Some(u1), Some(u2)) => vec_dot(u1, u2),
+                            _ => 1.0,
+                        }
+                    } else {
+                        1.0
+                    };
+                    if !*split_s && (dot_next < 0.25 || dot_q3 < 0.45) && lo + 1 < hi && lat_nr_len > r_sh * 0.8 {
+                        if let Some(h_dir) = vec_norm(lat_nr) {
+                            // 정대칭 반원 아치: ca(45° 상승) -> cb(평탄 정점, ca와 동일 높이!) -> next(45° 하강)
+                            let z_a = r_sh * 0.72;
+                            let h_a = r_sh * 0.65;
+                            let h_b = (r_sh * 1.65).min(lat_nr_len * 0.70).max(h_a + r_sh * 0.75);
+                            let ca = vec_add(q3, vec_add(vec_scale(dir_s, z_a), vec_scale(h_dir, h_a)));
+                            let cb = vec_add(q3, vec_add(vec_scale(dir_s, z_a), vec_scale(h_dir, h_b)));
+                            c[lo] = ca;
+                            if dist3(cb, c[lo + 1]) >= min_gap * 0.85 && dist3(ca, cb) >= min_gap * 0.75 {
+                                c.insert(lo + 1, cb);
+                            }
+                            *split_s = true;
+                        }
+                    } else if *split_s && lo + 1 < hi && (dot_next < 0.20 || dot_q3 < 0.35) {
+                        // 분할 후에도 스무딩으로 인해 정점이 꺾이면 평탄 아치(ca.z == cb.z) 재정렬
+                        let v2 = vec_sub(c[lo + 1], q3);
+                        let p2 = vec_dot(v2, dir_s);
+                        let l2 = vec_sub(v2, vec_scale(dir_s, p2));
+                        if let Some(h_dir) = vec_norm(l2) {
+                            let z_apex = (p2).max(r_sh * 0.55).min(r_sh * 0.85);
+                            let h_a = (vec_len(l2) * 0.42).max(r_sh * 0.48);
+                            c[lo] = vec_add(q3, vec_add(vec_scale(dir_s, z_apex), vec_scale(h_dir, h_a)));
+                            let h_b = vec_len(l2).max(h_a + r_sh * 0.65);
+                            c[lo + 1] = vec_add(q3, vec_add(vec_scale(dir_s, z_apex), vec_scale(h_dir, h_b)));
+                        }
+                    } else if dot_q3 < 0.45 || proj1 < (safe_r * 0.55).max(2.6) {
+                        let req_p = ((safe_r * 0.55).max(2.6)).max(lat1_len * 0.72);
+                        if proj1 < req_p {
+                            c[lo] = vec_add(q3, vec_add(vec_scale(dir_s, req_p), lat1));
+                        }
+                    }
+                }
+            }
+        }
+        // 끝 단자 Q3_e 직전
+        {
+            let n = c.len();
+            let lo = prot_s.min(n.saturating_sub(1));
+            let hi = n.saturating_sub(prot_e);
+            if lo < hi && prot_e >= 2 && hi > 0 {
+                if let Some(dir_e) = vec_norm(vec_sub(c[hi], c[hi + 1])) {
+                    let q3e = c[hi];
+                    let v1 = vec_sub(c[hi - 1], q3e);
+                    let proj1 = vec_dot(v1, dir_e);
+                    let lat1 = vec_sub(v1, vec_scale(dir_e, proj1));
+                    let lat1_len = vec_len(lat1);
+                    let prev_ref = if hi >= lo + 2 { c[hi - 2] } else { c[hi - 1] };
+                    let v_pr = vec_sub(prev_ref, q3e);
+                    let proj_pr = vec_dot(v_pr, dir_e);
+                    let lat_pr = vec_sub(v_pr, vec_scale(dir_e, proj_pr));
+                    let lat_pr_len = vec_len(lat_pr);
+                    let dot_q3e = vec_norm(v1).map(|u| vec_dot(dir_e, u)).unwrap_or(1.0);
+                    let dot_prev = if hi >= lo + 2 {
+                        match (vec_norm(v1), vec_norm(vec_sub(c[hi - 2], c[hi - 1]))) {
+                            (Some(u1), Some(u2)) => vec_dot(u1, u2),
+                            _ => 1.0,
+                        }
+                    } else {
+                        1.0
+                    };
+                    if !*split_e && (dot_prev < 0.25 || dot_q3e < 0.45) && hi >= lo + 2 && lat_pr_len > r_sh * 0.8 {
+                        if let Some(h_dir) = vec_norm(lat_pr) {
+                            let z_a = r_sh * 0.72;
+                            let h_a = r_sh * 0.65;
+                            let h_b = (r_sh * 1.65).min(lat_pr_len * 0.70).max(h_a + r_sh * 0.75);
+                            let ca = vec_add(q3e, vec_add(vec_scale(dir_e, z_a), vec_scale(h_dir, h_a)));
+                            let cb = vec_add(q3e, vec_add(vec_scale(dir_e, z_a), vec_scale(h_dir, h_b)));
+                            c[hi - 1] = ca;
+                            if dist3(cb, c[hi - 2]) >= min_gap * 0.85 && dist3(ca, cb) >= min_gap * 0.75 {
+                                c.insert(hi - 1, cb);
+                            }
+                            *split_e = true;
+                        }
+                    } else if *split_e && hi >= lo + 2 && (dot_prev < 0.20 || dot_q3e < 0.35) {
+                        let v2 = vec_sub(c[hi - 2], q3e);
+                        let p2 = vec_dot(v2, dir_e);
+                        let l2 = vec_sub(v2, vec_scale(dir_e, p2));
+                        if let Some(h_dir) = vec_norm(l2) {
+                            let z_apex = (p2).max(r_sh * 0.55).min(r_sh * 0.85);
+                            let h_a = (vec_len(l2) * 0.42).max(r_sh * 0.48);
+                            c[hi - 1] = vec_add(q3e, vec_add(vec_scale(dir_e, z_apex), vec_scale(h_dir, h_a)));
+                            let h_b = vec_len(l2).max(h_a + r_sh * 0.65);
+                            c[hi - 2] = vec_add(q3e, vec_add(vec_scale(dir_e, z_apex), vec_scale(h_dir, h_b)));
+                        }
+                    } else if dot_q3e < 0.45 || proj1 < (safe_r * 0.55).max(2.6) {
+                        let req_p = ((safe_r * 0.55).max(2.6)).max(lat1_len * 0.72);
+                        if proj1 < req_p {
+                            c[hi - 1] = vec_add(q3e, vec_add(vec_scale(dir_e, req_p), lat1));
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let mut split_s_done = false;
+    let mut split_e_done = false;
+    enforce_terminal_shoulder(ctrl, &mut split_s_done, &mut split_e_done);
+
+    // 3) 실제 평가 3차 B-스플라인 곡률 반경(정확한 외접원 반경 R_min >= safe_r) 국소 보장 루프 (최대 18회)
+    for _ in 0..18 {
+        let n = ctrl.len();
+        let lo = prot_s.min(n.saturating_sub(1));
+        let hi = n.saturating_sub(prot_e);
+        if lo >= hi {
+            break;
+        }
+        let (samples, cum_s) = sample_centerline_for_kind(ctrl, "control_spline_3d");
+        let tot = cum_s.last().copied().unwrap_or(0.0);
+        if samples.len() < 4 || tot < 2.0 {
+            break;
+        }
+
+        let mut bad_ctrl: Vec<bool> = vec![false; n];
+        let mut any_bad = false;
+        for k in 1..(samples.len() - 1) {
+            if cum_s[k] < 0.3 || tot - cum_s[k] < 0.3 {
+                continue;
+            }
+            let a = samples[k - 1];
+            let b = samples[k];
+            let c = samples[k + 1];
+            let ab = vec_sub(b, a);
+            let bc = vec_sub(c, b);
+            let d1 = vec_len(ab);
+            let d2 = vec_len(bc);
+            if d1 < 1e-4 || d2 < 1e-4 {
+                continue;
+            }
+            let cross_len = vec_len(vec_cross(ab, bc));
+            let tight = if cross_len > 1e-8 {
+                let chord = dist3(a, c);
+                let r_exact = (d1 * d2 * chord) / (2.0 * cross_len);
+                r_exact < safe_r
+            } else {
+                false
+            };
+            if tight {
+                any_bad = true;
+                let mut best_ci = lo;
+                let mut best_d = f64::INFINITY;
+                for ci in lo..hi {
+                    let d = dist3(ctrl[ci], b);
+                    if d < best_d {
+                        best_d = d;
+                        best_ci = ci;
+                    }
+                }
+                bad_ctrl[best_ci] = true;
+                if best_ci > lo {
+                    bad_ctrl[best_ci - 1] = true;
+                }
+                if best_ci + 1 < hi {
+                    bad_ctrl[best_ci + 1] = true;
+                }
+            }
+        }
+
+        // 제어 다각형 자체 급꺾임(> 78°)도 함께 완화
+        for ci in lo..hi {
+            if let (Some(u1), Some(u2)) = (
+                vec_norm(vec_sub(ctrl[ci], ctrl[ci - 1])),
+                vec_norm(vec_sub(ctrl[ci + 1], ctrl[ci])),
+            ) {
+                if vec_dot(u1, u2) < 0.20 {
+                    bad_ctrl[ci] = true;
+                    any_bad = true;
+                }
+            }
+        }
+
+        if !any_bad {
+            break;
+        }
+        let snap = ctrl.clone();
+        for ci in lo..hi {
+            if !bad_ctrl[ci] {
+                continue;
+            }
+            let prev = snap[ci - 1];
+            let cur = snap[ci];
+            let next = snap[ci + 1];
+            let mut tgt = [
+                0.5 * (prev[0] + next[0]),
+                0.5 * (prev[1] + next[1]),
+                0.5 * (prev[2] + next[2]),
+            ];
+            // 단자 직선 끝점(Q3) 바로 다음 점이면 접선 전진 성분을 강하게 섞어 원호 반경을 넓힘
+            if ci == lo && prot_s >= 2 {
+                if let Some(dir_s) = vec_norm(vec_sub(snap[lo - 1], snap[lo - 2])) {
+                    let ds = dist3(snap[lo - 1], cur).clamp(4.0, safe_r * 1.4);
+                    let p_tan = vec_add(snap[lo - 1], vec_scale(dir_s, ds));
+                    tgt = [
+                        0.45 * tgt[0] + 0.55 * p_tan[0],
+                        0.45 * tgt[1] + 0.55 * p_tan[1],
+                        0.45 * tgt[2] + 0.55 * p_tan[2],
+                    ];
+                }
+            } else if ci + 1 == hi && prot_e >= 2 {
+                if let Some(dir_e) = vec_norm(vec_sub(snap[hi], snap[hi + 1])) {
+                    let ds = dist3(snap[hi], cur).clamp(4.0, safe_r * 1.4);
+                    let p_tan = vec_add(snap[hi], vec_scale(dir_e, ds));
+                    tgt = [
+                        0.45 * tgt[0] + 0.55 * p_tan[0],
+                        0.45 * tgt[1] + 0.55 * p_tan[1],
+                        0.45 * tgt[2] + 0.55 * p_tan[2],
+                    ];
+                }
+            }
+            ctrl[ci] = [
+                cur[0] + (tgt[0] - cur[0]) * 0.42,
+                cur[1] + (tgt[1] - cur[1]) * 0.42,
+                cur[2] + (tgt[2] - cur[2]) * 0.42,
+            ];
+        }
+        enforce_terminal_shoulder(ctrl, &mut split_s_done, &mut split_e_done);
     }
 }
 

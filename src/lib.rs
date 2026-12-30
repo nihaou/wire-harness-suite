@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.2.5, SolidCraft 0.76.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.2.6, SolidCraft 0.76.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.2.5");
+        assert_eq!(manifest["version"], "1.2.6");
         assert_eq!(manifest["min_host_version"], "0.76.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -8396,5 +8396,259 @@ mod tests {
             },
         );
         res.expect("v1.2.5 gravity flush drape test must pass");
+    }
+
+    #[test]
+    fn test_v126_gravity_flush_6hole_flange_bridges_bolt_holes_and_smlib_safe() {
+        // 사용자 실제 CAD 형상 완벽 재현:
+        // - 외경 R=50mm, 두께 z=0..10mm 플랜지 원판
+        // - 중앙 보스 외경 R=25mm, 내경(보어) R=13mm, z=10..30mm
+        // - r=35mm 볼트 원주상 60° 간격 Ø10mm (r=5mm) 관통 볼트홀 6개!
+        fn cyl_disk_sdf(p: [f64; 3], r_outer: f64, z0: f64, z1: f64) -> (f64, [f64; 3]) {
+            let r_xy = (p[0] * p[0] + p[1] * p[1]).sqrt();
+            let dr = r_xy - r_outer;
+            let dz_top = p[2] - z1;
+            let dz_bot = z0 - p[2];
+            let dz = dz_top.max(dz_bot);
+            let ux = if r_xy > 1e-6 { p[0] / r_xy } else { 1.0 };
+            let uy = if r_xy > 1e-6 { p[1] / r_xy } else { 0.0 };
+            if dr <= 0.0 && dz <= 0.0 {
+                if dr >= dz {
+                    (dr, [ux * r_outer, uy * r_outer, p[2]])
+                } else if dz_top >= dz_bot {
+                    (dz_top, [p[0], p[1], z1])
+                } else {
+                    (dz_bot, [p[0], p[1], z0])
+                }
+            } else {
+                let cx = if dr > 0.0 { ux * r_outer } else { p[0] };
+                let cy = if dr > 0.0 { uy * r_outer } else { p[1] };
+                let cz = p[2].clamp(z0, z1);
+                let d = ((p[0] - cx).powi(2) + (p[1] - cy).powi(2) + (p[2] - cz).powi(2)).sqrt();
+                (d, [cx, cy, cz])
+            }
+        }
+
+        // 정확한 6-관통볼트홀 플랜지 SDF + 최근접점
+        fn flange_6hole_sdf(p: [f64; 3]) -> (f64, [f64; 3]) {
+            // 1) 솔리드 기본 원판(R=50, z=0..10)과 중앙 보스(R=25, z=0..30)의 합집합
+            let (d_plate, c_plate) = cyl_disk_sdf(p, 50.0, 0.0, 10.0);
+            let (d_boss, c_boss) = cyl_disk_sdf(p, 25.0, 0.0, 30.0);
+            let (mut d_solid, mut c_solid) = if d_plate < d_boss {
+                (d_plate, c_plate)
+            } else {
+                (d_boss, c_boss)
+            };
+
+            // 2) 6개 Ø10mm (r=5mm) 관통 볼트홀 차집합 (r=35mm, 0/60/120/180/240/300°)
+            //    홀 내부(r_h < 5mm)에서는 원통 내벽(z∈[0,10]) 또는 상·하단 림(z=10/z=0)이 최근접 표면!
+            for k in 0..6 {
+                let ang = (k as f64) * 60.0_f64.to_radians();
+                let hx = 35.0 * ang.cos();
+                let hy = 35.0 * ang.sin();
+                let dx = p[0] - hx;
+                let dy = p[1] - hy;
+                let rh = (dx * dx + dy * dy).sqrt();
+                if rh < 5.0 {
+                    // 점 p가 관통홀 원통 내부에 있음 -> 외부(양수 거리)이며 최근접점은 홀 벽/림
+                    let (ux, uy) = if rh > 1e-6 { (dx / rh, dy / rh) } else { (1.0, 0.0) };
+                    let rx = hx + ux * 5.0;
+                    let ry = hy + uy * 5.0;
+                    let rz = p[2].clamp(0.0, 10.0);
+                    let d_rim = ((p[0] - rx).powi(2) + (p[1] - ry).powi(2) + (p[2] - rz).powi(2)).sqrt();
+                    if d_rim > d_solid {
+                        d_solid = d_rim;
+                        c_solid = [rx, ry, rz];
+                    }
+                } else if d_solid < 0.0 && p[2] >= 0.0 && p[2] <= 10.0 {
+                    // 원판 내부에 있을 때 홀 벽이 더 가까우면 그쪽이 최근접 경계
+                    let d_wall = -(rh - 5.0);
+                    if d_wall > d_solid {
+                        let ux = dx / rh;
+                        let uy = dy / rh;
+                        d_solid = d_wall;
+                        c_solid = [hx + ux * 5.0, hy + uy * 5.0, p[2]];
+                    }
+                }
+            }
+            (d_solid, c_solid)
+        }
+
+        let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({ "document": { "harnesses": {}, "connectors": {} } })));
+        let sr = saved_doc.clone();
+        let next_sk = Rc::new(RefCell::new(920u64));
+        let nsk = next_sk.clone();
+        let captured_cable_ctrl: Rc<RefCell<Vec<Vec<[f64; 3]>>>> = Rc::new(RefCell::new(Vec::new()));
+        let ccc = captured_cable_ctrl.clone();
+        let last_sk_name: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+        let lsn = last_sk_name.clone();
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "model.faces" => Ok(json!({
+                        "body": "Flange",
+                        "faces": [{ "index": 0, "surface_type": "plane", "centroid": [0.0, 0.0, 10.0], "plane_normal": [0.0, 0.0, 1.0] }]
+                    }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": ["Flange"], "timeline": [], "sketches": [] }).to_string()),
+                    "inspect.distance_to_body" => {
+                        let pts = v["points"].as_array().unwrap();
+                        assert!(pts.len() <= 256, "single inspect.distance_to_body call must stay <= 256 pts, got {}", pts.len());
+                        let results: Vec<Value> = pts.iter().map(|pt| {
+                            let p = [pt[0].as_f64().unwrap(), pt[1].as_f64().unwrap(), pt[2].as_f64().unwrap()];
+                            let (d, c) = flange_6hole_sdf(p);
+                            json!({ "distance_mm": d, "closest": c })
+                        }).collect();
+                        Ok(json!({ "results": results }).to_string())
+                    }
+                    "storage.get" => Ok(sr.borrow().to_string()),
+                    "storage.patch" => {
+                        if let Some(hm) = v.pointer("/patch/harnesses").and_then(|x| x.as_object()) {
+                            let mut d = sr.borrow_mut();
+                            for (k, val) in hm {
+                                d["document"]["harnesses"][k] = val.clone();
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = { let mut n = nsk.borrow_mut(); *n += 1; *n };
+                        *lsn.borrow_mut() = v["name"].as_str().unwrap_or("").to_string();
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d.control_point" => {
+                        if lsn.borrow().contains("_CableSk") {
+                            let pts: Vec<[f64; 3]> = v["points"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|q| [q[0].as_f64().unwrap(), q[1].as_f64().unwrap(), q[2].as_f64().unwrap()])
+                                .collect();
+                            ccc.borrow_mut().push(pts);
+                        }
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.spline3d" | "sketch.line3d" | "sketch.circle.center" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" => Ok(json!({ "feature": 960, "created_bodies": [v["body_name"]] }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                // 사용자 스크린샷 정확 재현:
+                // 좌측 홀(-35, 0, 10) 수직 핀단자 -> 앞쪽 볼트홀(-17.5, -30.31) & (17.5, -30.31) & (35, 0) 위를 통과 ->
+                // 우측 상단 홀(17.5, 30.31, 10) 수평 링단자 (앞쪽 홀 방향 -Y 지향!)
+                let r: Value = serde_json::from_str(&execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "type": "vertex", "body": "Flange", "point": [-35.0, 0.0, 10.0] },
+                            { "type": "vertex", "body": "Flange", "point": [-17.5, -30.31, 10.0] },
+                            { "type": "vertex", "body": "Flange", "point": [17.5, -30.31, 10.0] },
+                            { "type": "vertex", "body": "Flange", "point": [35.0, 0.0, 10.0] },
+                            { "type": "vertex", "body": "Flange", "point": [17.5, 30.31, 10.0] }
+                        ],
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "terminal_finish": "pin_terminal",
+                        "terminal_end_finish": "ring_terminal",
+                        "terminal_end_orient": "custom",
+                        "terminal_end_angle_deg": 270.0,
+                        "terminal_straight_mm": 2.0,
+                        "obstacle_targets": [{ "type": "body", "body": "Flange" }],
+                        "obstacle_mode": "gravity_flush",
+                        "gravity_dir": "nz",
+                        "obstacle_clearance_mm": 0.0
+                    }).to_string(),
+                )?).unwrap();
+                assert_eq!(r["obstacle_mode"], json!("gravity_flush"));
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("v1.2.6 6-hole flange gravity flush test must succeed");
+
+        let cables = captured_cable_ctrl.borrow();
+        assert_eq!(cables.len(), 1, "CableSk control_point spline must be emitted");
+        let jpts = &cables[0];
+        assert!(jpts.len() >= 10, "CableSk must preserve draped control points, got {}", jpts.len());
+
+        // 1) 제어 다각형 역폴딩(Bad NonMonotonic CPts 유발) ZERO 검증!
+        for i in 1..(jpts.len() - 1) {
+            let v1 = [jpts[i][0] - jpts[i - 1][0], jpts[i][1] - jpts[i - 1][1], jpts[i][2] - jpts[i - 1][2]];
+            let v2 = [jpts[i + 1][0] - jpts[i][0], jpts[i + 1][1] - jpts[i][1], jpts[i + 1][2] - jpts[i][2]];
+            let l1 = (v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2]).sqrt();
+            let l2 = (v2[0] * v2[0] + v2[1] * v2[1] + v2[2] * v2[2]).sqrt();
+            assert!(l1 >= 1.0 && l2 >= 1.0, "micro-clustered CableSk control segment at idx {i}: l1={l1:.2}, l2={l2:.2}");
+            let dot = (v1[0] * v2[0] + v1[1] * v2[1] + v1[2] * v2[2]) / (l1 * l2);
+            assert!(
+                dot > -0.15,
+                "CableSk control polygon must NEVER double back (Bad NonMonotonic CPts) at idx {i}: dot={dot:.3}, pts={:?}->{:?}->{:?}",
+                jpts[i - 1], jpts[i], jpts[i + 1]
+            );
+        }
+
+        // 2) 실제 평가 B-스플라인 검증: 볼트 관통홀 빠짐 ZERO + 바닥 밀착 + 보스 비관통 + SMLib 최소곡률반경 >= 3.0mm!
+        let (samples, cum) = crate::strip_engine::sample_centerline_for_kind(jpts, "control_spline_3d");
+        let tot = *cum.last().unwrap();
+        let (r_min, r_pos) = crate::strip_engine::compute_min_curvature_radius(&samples).unwrap_or((999.0, [0.0; 3]));
+        assert!(
+            r_min >= 3.0,
+            "CableSk evaluated B-spline R_min={r_min:.2}mm at ({:.1},{:.1},{:.1}) must be >= 2.0*pipe_r (3.0mm) | jpts={jpts:?}",
+            r_pos[0], r_pos[1], r_pos[2]
+        );
+
+        let mut floor_zs: Vec<f64> = Vec::new();
+        for (q, &s) in samples.iter().zip(cum.iter()) {
+            // 핀단자 직선 스템(초반 16mm) 이후 모든 구간에서 절대 볼트 관통홀 아래(z < 11.35mm)로 빠지면 안됨!
+            if s > 16.0 {
+                assert!(
+                    q[2] >= 11.35,
+                    "wire MUST NOT fall through Ø10mm bolt holes! got z={:.2}mm at s={s:.1}mm ({:.1},{:.1},{:.1})",
+                    q[2], q[0], q[1], q[2]
+                );
+            }
+            if s > 20.0 && s < tot - 16.0 {
+                let (d, _) = flange_6hole_sdf(*q);
+                assert!(
+                    d >= 1.35,
+                    "CableSk must not clip center boss or flange floor (pipe_r=1.5mm), got d={d:.2}mm at ({:.1},{:.1},{:.1})",
+                    q[0], q[1], q[2]
+                );
+            }
+            if s > tot * 0.45 && s < tot * 0.80 {
+                floor_zs.push(q[2]);
+            }
+        }
+        assert!(!floor_zs.is_empty());
+        let min_fz = floor_zs.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_fz = floor_zs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            min_fz >= 11.40 && max_fz <= 12.25,
+            "mid-span over bolt holes must stay FLUSH on z=10 deck (target ~11.55mm): min={min_fz:.2}, max={max_fz:.2}"
+        );
+        assert!(
+            max_fz - min_fz <= 0.65,
+            "mid-span over bolt holes must be flat without hole dips: span={:.2}mm (min={min_fz:.2}, max={max_fz:.2})",
+            max_fz - min_fz
+        );
+
+        // 3) 양단 단자 4점 공선 직선 동축 유지 검증 (시작 핀 = +Z, 끝 링 = 수평)
+        for k in 1..4 {
+            assert!(
+                (jpts[k][0] - jpts[0][0]).abs() < 1e-4 && (jpts[k][1] - jpts[0][1]).abs() < 1e-4,
+                "start pin_terminal Q0..Q3 must remain strictly coaxial with +Z"
+            );
+        }
+        let n = jpts.len();
+        for k in 1..4 {
+            assert!(
+                (jpts[n - 1 - k][2] - jpts[n - 1][2]).abs() < 1e-4,
+                "end ring_terminal Q3_e..Q0_e must remain strictly coaxial with horizontal mount plane"
+            );
+        }
     }
 }

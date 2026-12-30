@@ -13,10 +13,11 @@ use crate::specs::{
 use crate::strip_engine::{
     build_direct_end_terminals, build_per_core_finishes, build_stripped_cores_and_colors,
     build_tangent_circle_arc_3d, build_terminal_aligned_control_points_with_bend,
-    compute_bishop_frames, compute_min_curvature_radius, eval_curve_frame, resolve_strip_specs,
-    resolve_terminal_axis, sample_3d_arc_points, sample_centerline, sample_centerline_for_kind,
-    sample_subcurve_points, terminal_end_lead_spec_ex, terminal_lead_q3_mm, trim_polyline_ends,
-    CoreFanoutTarget, TerminalLeadSpec, TerminalOptions, JACKET_COLOR_HEX,
+    build_terminal_aligned_from_control_points, compute_bishop_frames,
+    compute_min_curvature_radius, eval_curve_frame, resolve_strip_specs, resolve_terminal_axis,
+    sample_3d_arc_points, sample_centerline, sample_centerline_for_kind, sample_subcurve_points,
+    sanitize_control_points_for_smlib_pipe, terminal_end_lead_spec_ex, terminal_lead_q3_mm,
+    trim_polyline_ends, CoreFanoutTarget, TerminalLeadSpec, TerminalOptions, JACKET_COLOR_HEX,
 };
 use crate::vg95234_builder::{
     build_vg95234_for_harness_end, resolve_boot_clock_deg, HarnessEndVgOutput,
@@ -4771,20 +4772,51 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                 );
                 let dir_s = vec_scale(t_term_s, -1.0);
                 let dir_e = vec_scale(t_term_e, -1.0);
-                let aligned = build_terminal_aligned_control_points_with_bend(
-                    &samples,
-                    &cum_s,
-                    &frames,
-                    s_lead,
-                    e_lead,
-                    dir_s,
-                    dir_e,
-                    min_bend_r,
-                );
-                let (jpts, use_ctrl) = match aligned {
+                let pipe_r_mm = bundle_od * 0.5;
+                // v1.2.6: 중력 자연 안착(control_spline_3d)처럼 이미 단자 스템(Q3/Q3_e)과 바닥 밀착 형상이
+                // 완료된 제어점 곡선은 내부 제어점을 그대로 보존해 보스 수축·원호 덮어쓰기를 원천 방지
+                let aligned = if route_kind == "control_spline_3d" {
+                    build_terminal_aligned_from_control_points(
+                        centerline_pts,
+                        s_lead,
+                        e_lead,
+                        dir_s,
+                        dir_e,
+                        pipe_r_mm,
+                    )
+                    .or_else(|| {
+                        build_terminal_aligned_control_points_with_bend(
+                            &samples,
+                            &cum_s,
+                            &frames,
+                            s_lead,
+                            e_lead,
+                            dir_s,
+                            dir_e,
+                            min_bend_r,
+                        )
+                    })
+                } else {
+                    build_terminal_aligned_control_points_with_bend(
+                        &samples,
+                        &cum_s,
+                        &frames,
+                        s_lead,
+                        e_lead,
+                        dir_s,
+                        dir_e,
+                        min_bend_r,
+                    )
+                };
+                let (mut jpts, use_ctrl) = match aligned {
                     Some(v) => v,
                     None => (sample_subcurve_points(&samples, &cum_s, &frames, trim_s, total_len - trim_e), false),
                 };
+                if use_ctrl && jpts.len() >= 4 {
+                    let ps = if s_lead.active { 4 } else { 1 };
+                    let pe = if e_lead.active { 4 } else { 1 };
+                    sanitize_control_points_for_smlib_pipe(&mut jpts, pipe_r_mm, ps, pe);
+                }
                 if jpts.len() >= 2 {
                     let sk_name = format!("Harness3D_R{run_id}_{tag}_CableSk");
                     let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_name }))?;
@@ -6482,6 +6514,47 @@ fn drape_cable_with_gravity(
     // 0.05mm 미세 커널 여유: 시각적으로 100% 바닥 밀착되면서 SMLib 접촉 자가간섭을 방지
     let contact_r = (bundle_od * 0.5 + eff_clear + 0.05).max(0.35);
     let g_hat = gravity_dir_vector(gravity_mode);
+    let up_hat = vec_neg(g_hat);
+    let height_of = |pt: [f64; 3]| -> f64 { vec_dot(pt, up_hat) };
+    let lift_to_height = |pt: [f64; 3], min_h: f64| -> [f64; 3] {
+        let cur_h = vec_dot(pt, up_hat);
+        if cur_h < min_h {
+            vec_add(pt, vec_scale(up_hat, min_h - cur_h))
+        } else {
+            pt
+        }
+    };
+    let deck_height_of_probe = |probe_pt: [f64; 3], hit: &MultiBodyDistHit, max_d: f64| -> Option<f64> {
+        if !hit.min_dist.is_finite() || !hit.exact_distance || hit.min_dist > max_d {
+            return None;
+        }
+        let n_p = if hit.min_dist > 1e-4 {
+            vec_norm(vec_sub(probe_pt, hit.closest))?
+        } else if hit.min_dist < -1e-4 {
+            vec_norm(vec_sub(hit.closest, probe_pt))?
+        } else {
+            up_hat
+        };
+        if vec_dot(n_p, up_hat) > 0.72 {
+            Some(vec_dot(hit.closest, up_hat))
+        } else {
+            None
+        }
+    };
+    let is_wall_probe = |probe_pt: [f64; 3], hit: &MultiBodyDistHit, max_d: f64| -> bool {
+        if !hit.min_dist.is_finite() || !hit.exact_distance || hit.min_dist > max_d {
+            return false;
+        }
+        let n_p = if hit.min_dist > 1e-4 {
+            vec_norm(vec_sub(probe_pt, hit.closest))
+        } else if hit.min_dist < -1e-4 {
+            vec_norm(vec_sub(hit.closest, probe_pt))
+        } else {
+            None
+        };
+        n_p.map(|n| vec_dot(n, up_hat) <= 0.72).unwrap_or(false)
+    };
+
     let start_tip = guide_waypoints[0];
     let end_tip = *guide_waypoints.last().unwrap();
     let s_dir = start_exit_dir.and_then(vec_norm);
@@ -6500,14 +6573,52 @@ fn drape_cable_with_gravity(
         end_tip
     };
 
-    let mut init_poly: Vec<[f64; 3]> = Vec::with_capacity(guide_waypoints.len() + 2);
+    let eff_req_r = req_r_mm.max(bundle_od * 2.2).clamp(4.5, 80.0);
+    // 5-점 십자 풋프린트 반경: Ø10~Ø15mm 볼트 관통홀을 임의 오프셋에서도 3개 이상 팔이 고체 바닥을 감지해
+    // 100% 교량 지지하면서, 플랜지 보스 측면(r=25~35mm 간격 10mm)을 침범하지 않도록 7.8~13.0mm로 최적화
+    let bridge_w = (bundle_od * 2.6).clamp(7.8, 13.0);
+
+    let mut init_poly: Vec<[f64; 3]> = Vec::with_capacity(guide_waypoints.len() + 6);
     init_poly.push(p_s_exit);
+    // 수직 핀단자(중력 반대 방향 +Z 진출) 초기 부드러운 상부 엘보 1점 시딩 → 급꺾임/과도한 높낮이 방지
+    if has_s_stem && vec_dot(s_dir.unwrap(), g_hat) < -0.5 {
+        let next_ref = if guide_waypoints.len() >= 3 { guide_waypoints[1] } else { p_e_exit };
+        let v_to = vec_sub(next_ref, p_s_exit);
+        let h_proj = vec_sub(v_to, vec_scale(up_hat, vec_dot(v_to, up_hat)));
+        if let Some(h_dir) = vec_norm(h_proj) {
+            let r_arch = (bundle_od * 2.2).clamp(5.0, 8.5);
+            if vec_len(h_proj) > r_arch * 1.4 {
+                let p_a1 = vec_add(
+                    p_s_exit,
+                    vec_add(vec_scale(s_dir.unwrap(), r_arch * 0.45), vec_scale(h_dir, r_arch * 0.70)),
+                );
+                init_poly.push(p_a1);
+            }
+        }
+    }
     for &wp in &guide_waypoints[1..guide_waypoints.len().saturating_sub(1)] {
         if dist3(wp, start_tip) > (start_stem_mm * 0.65).max(2.0)
             && dist3(wp, end_tip) > (end_stem_mm * 0.65).max(2.0)
             && dist3(*init_poly.last().unwrap(), wp) > 1.0
         {
             init_poly.push(wp);
+        }
+    }
+    if has_e_stem && vec_dot(e_dir.unwrap(), g_hat) < -0.5 {
+        let prev_ref = *init_poly.last().unwrap();
+        let v_to = vec_sub(prev_ref, p_e_exit);
+        let h_proj = vec_sub(v_to, vec_scale(up_hat, vec_dot(v_to, up_hat)));
+        if let Some(h_dir) = vec_norm(h_proj) {
+            let r_arch = (bundle_od * 2.2).clamp(5.0, 8.5);
+            if vec_len(h_proj) > r_arch * 1.4 {
+                let p_b1 = vec_add(
+                    p_e_exit,
+                    vec_add(vec_scale(e_dir.unwrap(), r_arch * 0.45), vec_scale(h_dir, r_arch * 0.70)),
+                );
+                if dist3(*init_poly.last().unwrap(), p_b1) > 2.0 {
+                    init_poly.push(p_b1);
+                }
+            }
         }
     }
     if dist3(*init_poly.last().unwrap(), p_e_exit) > 1.0 {
@@ -6517,7 +6628,8 @@ fn drape_cable_with_gravity(
         return None;
     }
 
-    let n_nodes = 22usize;
+    let n_nodes = 20usize;
+    let m_int = n_nodes - 2; // 18개 내부 노드 × 5점 십자 프로브 = 90점/호출 (호스트 한도 256점 이내!)
     let mut nodes = resample_polyline_uniform(&init_poly, n_nodes);
     if nodes.len() < 4 {
         return None;
@@ -6526,10 +6638,27 @@ fn drape_cable_with_gravity(
     let mut dist_unsupported: HashSet<String> = HashSet::new();
     let mut mesh_skip: HashSet<String> = HashSet::new();
 
-    // 1) 거리 API 지원 확인 + 보스/벽 내부 깊숙이 관통한 초기 노드 선행 탈출
+    // 1) 보스/벽 내부 깊숙이 관통한 초기 노드 선행 탈출 + 양단 수평 단자 바닥 지지 여부 판정 (단일 배치 호출)
+    let mut init_batch: Vec<[f64; 3]> = Vec::with_capacity(m_int + 4);
+    init_batch.extend_from_slice(&nodes[1..(n_nodes - 1)]);
+    // 양단 출구 주변 바닥 감지 프로브 (수평 링단자가 볼트홀 바로 위에 놓여도 바닥 기준 유지)
+    let s_side_ref = s_dir
+        .and_then(|d| vec_norm(vec_cross(d, up_hat)))
+        .unwrap_or_else(|| {
+            let ax = if up_hat[0].abs() < 0.8 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            vec_norm(vec_cross(ax, up_hat)).unwrap_or([1.0, 0.0, 0.0])
+        });
+    let e_side_ref = e_dir
+        .and_then(|d| vec_norm(vec_cross(d, up_hat)))
+        .unwrap_or(s_side_ref);
+    init_batch.push(vec_add(p_s_exit, vec_scale(s_side_ref, bridge_w)));
+    init_batch.push(vec_sub(p_s_exit, vec_scale(s_side_ref, bridge_w)));
+    init_batch.push(vec_add(p_e_exit, vec_scale(e_side_ref, bridge_w)));
+    init_batch.push(vec_sub(p_e_exit, vec_scale(e_side_ref, bridge_w)));
+
     let (init_hits, any_dist_api) = query_min_distance_across_bodies(
         &obstacle_bodies,
-        &nodes[1..(n_nodes - 1)],
+        &init_batch,
         &mut dist_unsupported,
         &mut mesh_skip,
         contact_r,
@@ -6538,8 +6667,23 @@ fn drape_cable_with_gravity(
         return None;
     }
 
+    let mut on_contact: Vec<Option<[f64; 3]>> = vec![None; n_nodes];
+    // 양단 출구가 수평 바닥면 위에 안착된 경우(예: 링단자) 종방향 홀 브리징의 고정 앵커로 등록
+    let s_horiz_on_deck = s_dir.map(|d| vec_dot(d, up_hat).abs() < 0.35).unwrap_or(false)
+        && (deck_height_of_probe(init_batch[m_int], &init_hits[m_int], contact_r + 4.0).is_some()
+            || deck_height_of_probe(init_batch[m_int + 1], &init_hits[m_int + 1], contact_r + 4.0).is_some());
+    let e_horiz_on_deck = e_dir.map(|d| vec_dot(d, up_hat).abs() < 0.35).unwrap_or(false)
+        && (deck_height_of_probe(init_batch[m_int + 2], &init_hits[m_int + 2], contact_r + 4.0).is_some()
+            || deck_height_of_probe(init_batch[m_int + 3], &init_hits[m_int + 3], contact_r + 4.0).is_some());
+    if s_horiz_on_deck {
+        on_contact[0] = Some(up_hat);
+    }
+    if e_horiz_on_deck {
+        on_contact[n_nodes - 1] = Some(up_hat);
+    }
+
     let mut contact_events = 0usize;
-    for k in 0..(n_nodes - 2) {
+    for k in 0..m_int {
         let i = k + 1;
         let hit = &init_hits[k];
         if hit.min_dist.is_finite() && hit.min_dist < -0.5 {
@@ -6561,25 +6705,86 @@ fn drape_cable_with_gravity(
     }
 
     let init_chain_len: f64 = nodes.windows(2).map(|w| dist3(w[0], w[1])).sum();
-    let base_ds = (init_chain_len / ((n_nodes - 1) as f64)).max(2.0);
-    let min_ds = (base_ds * 0.55).max(1.5);
-    let max_ds = (base_ds * 1.45).max(min_ds + 1.5);
-    let eff_req_r = req_r_mm.clamp(bundle_od * 1.2, 80.0);
+    let base_ds = (init_chain_len / ((n_nodes - 1) as f64)).max(2.5);
+    let min_ds = (base_ds * 0.60).max(2.0);
+    let max_ds = (base_ds * 1.38).max(min_ds + 1.5);
 
-    let mut on_contact: Vec<Option<[f64; 3]>> = vec![None; n_nodes];
-    let n_iters = if obstacle_bodies.len() <= 2 { 22usize } else { 16usize };
+    let n_iters = if obstacle_bodies.len() <= 2 { 20usize } else { 15usize };
 
-    // 2) 중력 + 탄성 굽힘 강성 + 바닥 접선 평활화 + 정밀 SDF 접촉 투영 반복
+    // 5-점 십자 풋프린트 접촉·홀브리징 단일 배치 평가 클로저용 보조 함수
+    let build_cross_probes = |nds: &[[f64; 3]]| -> Vec<[f64; 3]> {
+        let mut batch = Vec::with_capacity(m_int * 5);
+        for i in 1..(n_nodes - 1) {
+            let p = nds[i];
+            let raw_t = vec_sub(nds[i + 1], nds[i - 1]);
+            let t_horiz = vec_sub(raw_t, vec_scale(up_hat, vec_dot(raw_t, up_hat)));
+            let tan_u = vec_norm(t_horiz).unwrap_or_else(|| {
+                let ax = if up_hat[0].abs() < 0.8 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+                vec_norm(vec_cross(ax, up_hat)).unwrap_or([1.0, 0.0, 0.0])
+            });
+            let side_u = vec_norm(vec_cross(tan_u, up_hat)).unwrap_or([0.0, 1.0, 0.0]);
+            batch.push(p);
+            batch.push(vec_add(p, vec_scale(side_u, bridge_w)));
+            batch.push(vec_sub(p, vec_scale(side_u, bridge_w)));
+            batch.push(vec_add(p, vec_scale(tan_u, bridge_w)));
+            batch.push(vec_sub(p, vec_scale(tan_u, bridge_w)));
+        }
+        batch
+    };
+
+    // 2) 중력 + 5-점 십자 홀 브리징 + 종방향 홀 브리징 + 탄성 강성 + 정밀 SDF 표면 접촉 반복
     for iter in 0..n_iters {
         let frac = (iter as f64) / (n_iters as f64);
-        let step_g = 2.6 * (1.0 - 0.55 * frac);
+        let step_g = 2.6 * (1.0 - 0.50 * frac);
 
+        // (A) 중력 인가 (단자 직후 첫 노드 nodes[1]/nodes[n-2]는 중력으로 급꺾임되지 않도록 보호, 2번 노드부터 빠르게 바닥 안착)
         for i in 1..(n_nodes - 1) {
-            let ws = if has_s_stem { ((i as f64) / 3.0).min(1.0) } else { 1.0 };
-            let we = if has_e_stem { (((n_nodes - 1 - i) as f64) / 3.0).min(1.0) } else { 1.0 };
-            nodes[i] = vec_add(nodes[i], vec_scale(g_hat, step_g * ws * we));
+            let ws = if has_s_stem {
+                if i == 1 { 0.0 } else { ((i as f64) / 3.0).min(1.0) }
+            } else {
+                1.0
+            };
+            let we = if has_e_stem {
+                if i == n_nodes - 2 { 0.0 } else { (((n_nodes - 1 - i) as f64) / 3.0).min(1.0) }
+            } else {
+                1.0
+            };
+            let grounded_floor = on_contact[i]
+                .map(|n| vec_dot(n, up_hat) > 0.72)
+                .unwrap_or(false);
+            let g_step = if grounded_floor { step_g * 0.35 } else { step_g };
+            nodes[i] = vec_add(nodes[i], vec_scale(g_hat, g_step * ws * we));
         }
 
+        // (B) 종방향 홀/슬롯 브리징: 좌우 7노드 이내 바닥 지지면이 같은 높이(|Δh| < 4mm)이면 홀 위를 평탄하게 교량 지지
+        for i in 1..(n_nodes - 1) {
+            let is_floor = on_contact[i]
+                .map(|n| vec_dot(n, up_hat) > 0.72)
+                .unwrap_or(false);
+            if is_floor {
+                continue;
+            }
+            let left_f = (1..=7)
+                .filter_map(|d| i.checked_sub(d))
+                .find(|&li| on_contact[li].map(|n| vec_dot(n, up_hat) > 0.72).unwrap_or(false));
+            let right_f = (1..=7)
+                .map(|d| i + d)
+                .take_while(|&ri| ri < n_nodes)
+                .find(|&ri| on_contact[ri].map(|n| vec_dot(n, up_hat) > 0.72).unwrap_or(false));
+            if let (Some(li), Some(ri)) = (left_f, right_f) {
+                let hl = height_of(nodes[li]);
+                let hr = height_of(nodes[ri]);
+                if (hl - hr).abs() < 4.0 {
+                    let t = ((i - li) as f64) / ((ri - li).max(1) as f64);
+                    let h_bridge = hl * (1.0 - t) + hr * t;
+                    if height_of(nodes[i]) < h_bridge {
+                        nodes[i] = lift_to_height(nodes[i], h_bridge);
+                    }
+                }
+            }
+        }
+
+        // (C) 탄성 굽힘 강성 & 바닥 착지부 부드러운 엘보 + 양단 접선(C1) 유지
         let mut next_nodes = nodes.clone();
         for i in 1..(n_nodes - 1) {
             let prev = nodes[i - 1];
@@ -6594,7 +6799,7 @@ fn drape_cable_with_gravity(
             if i == 1 && has_s_stem {
                 let ds0 = dist3(nodes[0], cur).max(min_ds);
                 let p_tan = vec_add(nodes[0], vec_scale(s_dir.unwrap(), ds0));
-                let w_tan = if vec_dot(s_dir.unwrap(), g_hat) < -0.5 { 0.42 } else { 0.55 };
+                let w_tan = if vec_dot(s_dir.unwrap(), g_hat) < -0.5 { 0.45 } else { 0.58 };
                 m_target = [
                     p_tan[0] * w_tan + m_target[0] * (1.0 - w_tan),
                     p_tan[1] * w_tan + m_target[1] * (1.0 - w_tan),
@@ -6603,7 +6808,7 @@ fn drape_cable_with_gravity(
             } else if i == n_nodes - 2 && has_e_stem {
                 let dse = dist3(nodes[n_nodes - 1], cur).max(min_ds);
                 let p_tan = vec_add(nodes[n_nodes - 1], vec_scale(e_dir.unwrap(), dse));
-                let w_tan = if vec_dot(e_dir.unwrap(), g_hat) < -0.5 { 0.42 } else { 0.55 };
+                let w_tan = if vec_dot(e_dir.unwrap(), g_hat) < -0.5 { 0.45 } else { 0.58 };
                 m_target = [
                     p_tan[0] * w_tan + m_target[0] * (1.0 - w_tan),
                     p_tan[1] * w_tan + m_target[1] * (1.0 - w_tan),
@@ -6613,13 +6818,12 @@ fn drape_cable_with_gravity(
 
             let r_loc = circumradius_3pts(prev, cur, next);
             let tight_bend = r_loc.map(|r| r < eff_req_r).unwrap_or(false);
-            let alpha = if tight_bend { 0.44 } else { 0.28 };
+            let alpha = if tight_bend { 0.46 } else { 0.30 };
             let mut delta = vec_scale(vec_sub(m_target, cur), alpha);
 
-            // 바닥에 안착된 노드는 평활화가 위로 띄우지 못하도록 접선 평면으로 투영
             if let Some(n_out) = on_contact[i] {
                 let vn = vec_dot(delta, n_out);
-                if vn > 0.0 && !r_loc.map(|r| r < eff_req_r * 0.55).unwrap_or(false) {
+                if vn > 0.0 && !tight_bend {
                     delta = vec_sub(delta, vec_scale(n_out, vn));
                 }
             }
@@ -6627,6 +6831,7 @@ fn drape_cable_with_gravity(
         }
         nodes = next_nodes;
 
+        // (D) 균일 호장 분포 유지 (PBD 2패스)
         for _ in 0..2 {
             for i in 0..(n_nodes - 1) {
                 let diff = vec_sub(nodes[i + 1], nodes[i]);
@@ -6650,94 +6855,188 @@ fn drape_cable_with_gravity(
             }
         }
 
+        // (E) 정밀 3D CAD 표면 접촉 투영 + 5-점 십자 볼트 관통홀 즉시 교량 지지 (단일 90점 배치 호출!)
+        let cross_pts = build_cross_probes(&nodes);
         let (hits, _) = query_min_distance_across_bodies(
             &obstacle_bodies,
-            &nodes[1..(n_nodes - 1)],
+            &cross_pts,
             &mut dist_unsupported,
             &mut mesh_skip,
             contact_r,
         );
-        for k in 0..(n_nodes - 2) {
+        let deck_probe_d = contact_r + 4.5;
+        for k in 0..m_int {
             let i = k + 1;
-            let hit = &hits[k];
-            if !hit.min_dist.is_finite() {
-                on_contact[i] = None;
-                continue;
+            let base = k * 5;
+            let h_c = &hits[base];
+            let mut cur_contact: Option<[f64; 3]> = None;
+
+            // 1) 중심점 직접 표면 접촉/관통 밀어내기
+            if h_c.min_dist.is_finite() {
+                if h_c.min_dist < contact_r {
+                    let n_out = if h_c.exact_distance && h_c.min_dist > 1e-4 {
+                        vec_norm(vec_sub(nodes[i], h_c.closest)).unwrap_or(up_hat)
+                    } else if h_c.exact_distance && h_c.min_dist < -1e-4 {
+                        vec_norm(vec_sub(h_c.closest, nodes[i])).unwrap_or(up_hat)
+                    } else {
+                        up_hat
+                    };
+                    nodes[i] = vec_add(h_c.closest, vec_scale(n_out, contact_r));
+                    cur_contact = Some(n_out);
+                    contact_events += 1;
+                } else if h_c.min_dist <= contact_r + 0.45 {
+                    cur_contact = vec_norm(vec_sub(nodes[i], h_c.closest));
+                }
             }
-            if hit.min_dist < contact_r {
-                let n_out = if hit.exact_distance && hit.min_dist > 1e-4 {
-                    vec_norm(vec_sub(nodes[i], hit.closest)).unwrap_or_else(|| vec_neg(g_hat))
-                } else if hit.exact_distance && hit.min_dist < -1e-4 {
-                    vec_norm(vec_sub(hit.closest, nodes[i])).unwrap_or_else(|| vec_neg(g_hat))
+
+            // 2) 5-점 십자 풋프린트 볼트 관통홀/슬롯 교량 감지 (중심이 바닥면에 직접 안 닿아도 홀 위면 즉시 지지!)
+            let is_already_floor = cur_contact
+                .map(|n| vec_dot(n, up_hat) > 0.72)
+                .unwrap_or(false);
+            if !is_already_floor {
+                let d_l = deck_height_of_probe(cross_pts[base + 1], &hits[base + 1], deck_probe_d);
+                let d_r = deck_height_of_probe(cross_pts[base + 2], &hits[base + 2], deck_probe_d);
+                let d_f = deck_height_of_probe(cross_pts[base + 3], &hits[base + 3], deck_probe_d);
+                let d_b = deck_height_of_probe(cross_pts[base + 4], &hits[base + 4], deck_probe_d);
+                let mut d_vals: Vec<f64> = Vec::with_capacity(4);
+                for opt in [d_l, d_r, d_f, d_b] {
+                    if let Some(h) = opt {
+                        d_vals.push(h);
+                    }
+                }
+                let wall_arms = (1..=4)
+                    .filter(|&a| is_wall_probe(cross_pts[base + a], &hits[base + a], contact_r + 3.0))
+                    .count();
+                let opp_side_ok = matches!((d_l, d_r), (Some(a), Some(b)) if (a - b).abs() <= 3.5);
+                let opp_tan_ok = matches!((d_f, d_b), (Some(a), Some(b)) if (a - b).abs() <= 3.5);
+                let spread_ok = if d_vals.len() >= 2 {
+                    let mn = d_vals.iter().copied().fold(f64::INFINITY, f64::min);
+                    let mx = d_vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    (mx - mn) <= 3.5
                 } else {
-                    vec_neg(g_hat)
+                    false
                 };
-                nodes[i] = vec_add(hit.closest, vec_scale(n_out, contact_r));
-                on_contact[i] = Some(n_out);
-                contact_events += 1;
-            } else if hit.min_dist <= contact_r + 0.45 {
-                on_contact[i] = vec_norm(vec_sub(nodes[i], hit.closest));
-            } else {
-                on_contact[i] = None;
+                // 3개 이상 팔이 동일 높이 바닥 감지 OR 마주보는 한 쌍이 바닥 감지 OR 보스 벽 인접 홀(2팔 바닥 + 1팔 벽)
+                let over_hole = opp_side_ok
+                    || opp_tan_ok
+                    || (d_vals.len() >= 3 && spread_ok)
+                    || (d_vals.len() >= 2 && spread_ok && wall_arms >= 1);
+                if over_hole && !d_vals.is_empty() {
+                    let avg_deck = d_vals.iter().sum::<f64>() / (d_vals.len() as f64);
+                    let h_bridge = avg_deck + contact_r;
+                    if height_of(nodes[i]) <= h_bridge + 0.55 {
+                        nodes[i] = lift_to_height(nodes[i], h_bridge);
+                        cur_contact = Some(up_hat);
+                        contact_events += 1;
+                    }
+                }
             }
+            on_contact[i] = cur_contact;
         }
     }
 
-    // 3) 최종 순수 접촉 정밀 보정
+    // 3) 최종 순수 접촉 + 홀 브리징 정밀 보정
+    let final_cross = build_cross_probes(&nodes);
     let (final_hits, _) = query_min_distance_across_bodies(
         &obstacle_bodies,
-        &nodes[1..(n_nodes - 1)],
+        &final_cross,
         &mut dist_unsupported,
         &mut mesh_skip,
         contact_r,
     );
     let mut grounded_count = 0usize;
-    for k in 0..(n_nodes - 2) {
+    let deck_probe_d = contact_r + 4.5;
+    for k in 0..m_int {
         let i = k + 1;
-        let hit = &final_hits[k];
+        let base = k * 5;
+        let hit = &final_hits[base];
+        let mut floor_locked = false;
         if hit.min_dist.is_finite() {
             if hit.min_dist < contact_r {
                 let n_out = if hit.exact_distance && hit.min_dist > 1e-4 {
-                    vec_norm(vec_sub(nodes[i], hit.closest)).unwrap_or_else(|| vec_neg(g_hat))
+                    vec_norm(vec_sub(nodes[i], hit.closest)).unwrap_or(up_hat)
                 } else if hit.exact_distance && hit.min_dist < -1e-4 {
-                    vec_norm(vec_sub(hit.closest, nodes[i])).unwrap_or_else(|| vec_neg(g_hat))
+                    vec_norm(vec_sub(hit.closest, nodes[i])).unwrap_or(up_hat)
                 } else {
-                    vec_neg(g_hat)
+                    up_hat
                 };
                 nodes[i] = vec_add(hit.closest, vec_scale(n_out, contact_r));
                 grounded_count += 1;
-            } else if hit.min_dist <= contact_r + 0.4 {
+                floor_locked = vec_dot(n_out, up_hat) > 0.72;
+            } else if hit.min_dist <= contact_r + 0.45 {
                 grounded_count += 1;
+                floor_locked = vec_norm(vec_sub(nodes[i], hit.closest))
+                    .map(|n| vec_dot(n, up_hat) > 0.72)
+                    .unwrap_or(false);
+            }
+        }
+        if !floor_locked {
+            let d_l = deck_height_of_probe(final_cross[base + 1], &final_hits[base + 1], deck_probe_d);
+            let d_r = deck_height_of_probe(final_cross[base + 2], &final_hits[base + 2], deck_probe_d);
+            let d_f = deck_height_of_probe(final_cross[base + 3], &final_hits[base + 3], deck_probe_d);
+            let d_b = deck_height_of_probe(final_cross[base + 4], &final_hits[base + 4], deck_probe_d);
+            let d_vals: Vec<f64> = [d_l, d_r, d_f, d_b].into_iter().flatten().collect();
+            let opp_ok = matches!((d_l, d_r), (Some(a), Some(b)) if (a - b).abs() <= 3.5)
+                || matches!((d_f, d_b), (Some(a), Some(b)) if (a - b).abs() <= 3.5);
+            if (opp_ok || d_vals.len() >= 3) && !d_vals.is_empty() {
+                let avg_deck = d_vals.iter().sum::<f64>() / (d_vals.len() as f64);
+                let h_bridge = avg_deck + contact_r;
+                if height_of(nodes[i]) <= h_bridge + 0.55 {
+                    nodes[i] = lift_to_height(nodes[i], h_bridge);
+                    grounded_count += 1;
+                }
             }
         }
     }
 
-    // 4) 최종 제어점 B-스플라인 조립
-    let mut ctrl: Vec<[f64; 3]> = Vec::with_capacity(n_nodes + 4);
-    ctrl.push(start_tip);
-    if has_s_stem && dist3(start_tip, p_s_exit) > 0.5 {
+    // 4) 4점 공선 단자 스템 + 균일 간격 내부 제어점 조립
+    //    (CableSk 트리밍 시 내부 밀착 제어점이 100% 그대로 보존되도록 정확한 4점 스템을 배치)
+    let min_ctrl_gap = (bundle_od * 1.8).max(5.5);
+    let mut ctrl: Vec<[f64; 3]> = Vec::with_capacity(24);
+    if has_s_stem && dist3(start_tip, p_s_exit) > 1.5 {
+        let sd = s_dir.unwrap();
+        let ds_s = (start_stem_mm * 0.22).clamp(2.0, (start_stem_mm / 3.0).max(2.0));
+        ctrl.push(start_tip);
+        ctrl.push(vec_sub(p_s_exit, vec_scale(sd, 2.0 * ds_s)));
+        ctrl.push(vec_sub(p_s_exit, vec_scale(sd, ds_s)));
         ctrl.push(p_s_exit);
+    } else {
+        ctrl.push(start_tip);
     }
     let prot_s = ctrl.len();
+
     for i in 1..(n_nodes - 1) {
         let pt = nodes[i];
-        if dist3(*ctrl.last().unwrap(), pt) >= 2.0 && dist3(pt, p_e_exit) >= 2.0 {
+        if dist3(*ctrl.last().unwrap(), pt) >= min_ctrl_gap && dist3(pt, p_e_exit) >= min_ctrl_gap {
             ctrl.push(pt);
         }
     }
-    if has_e_stem && dist3(*ctrl.last().unwrap(), p_e_exit) > 0.5 && dist3(p_e_exit, end_tip) > 0.5 {
-        ctrl.push(p_e_exit);
-    }
-    let prot_e = if has_e_stem { 2 } else { 1 };
-    ctrl.push(end_tip);
 
-    // 5) 실제 평가 B-스플라인 곡선 2패스 보정 (볼록 보스 감싸기 시 볼록껍질 수축만 최소 보정)
+    let prot_e = if has_e_stem && dist3(p_e_exit, end_tip) > 1.5 {
+        let ed = e_dir.unwrap();
+        let ds_e = (end_stem_mm * 0.22).clamp(2.0, (end_stem_mm / 3.0).max(2.0));
+        ctrl.push(p_e_exit);
+        ctrl.push(vec_sub(p_e_exit, vec_scale(ed, ds_e)));
+        ctrl.push(vec_sub(p_e_exit, vec_scale(ed, 2.0 * ds_e)));
+        ctrl.push(end_tip);
+        4
+    } else {
+        ctrl.push(end_tip);
+        1
+    };
+
+    // 5) SMLib Bad NonMonotonic CPts 원천 차단 곡률 정화 (단자 4점 스템은 0.000mm 불변 보존!)
+    sanitize_control_points_for_smlib_pipe(&mut ctrl, bundle_od * 0.5, prot_s, prot_e);
+
+    // 6) 실제 평가 B-스플라인 곡선 3패스 보정 (볼록 보스 감싸기 시 볼록껍질 수축만 정밀 보정)
     let exempt_s = if has_s_stem { start_stem_mm.clamp(4.0, 28.0) } else { 3.5 };
     let exempt_e = if has_e_stem { end_stem_mm.clamp(4.0, 28.0) } else { 3.5 };
-    for _ in 0..2 {
+    for _ in 0..3 {
+        let lo_c = prot_s.min(ctrl.len().saturating_sub(1));
+        let hi_c = ctrl.len().saturating_sub(prot_e);
         let (samples, cum_s) = sample_centerline_for_kind(&ctrl, "control_spline_3d");
         let tot = cum_s.last().copied().unwrap_or(0.0);
-        if samples.len() < 4 || tot < 8.0 {
+        if samples.len() < 4 || tot < 8.0 || lo_c >= hi_c {
             break;
         }
         let s_lo = exempt_s.min(tot * 0.25);
@@ -6769,27 +7068,19 @@ fn drape_cable_with_gravity(
             &mut mesh_skip,
             contact_r,
         );
-        let lo_c = prot_s.min(ctrl.len().saturating_sub(1));
-        let hi_c = ctrl.len().saturating_sub(prot_e);
-        if lo_c >= hi_c {
-            break;
-        }
         let mut nudged = false;
         let mut best_push: HashMap<usize, [f64; 3]> = HashMap::new();
         for (q, hit) in chk_pts.iter().zip(chits.iter()) {
-            if !hit.min_dist.is_finite() || hit.min_dist >= contact_r - 0.08 {
+            if !hit.min_dist.is_finite() || hit.min_dist >= contact_r - 0.04 {
                 continue;
             }
-            if dist3(*q, start_tip) < exempt_s || dist3(*q, end_tip) < exempt_e {
-                continue;
-            }
-            let deficit = (contact_r - hit.min_dist) * 1.25;
+            let deficit = (contact_r - hit.min_dist) * 1.40 + 0.12;
             let n_out = if hit.min_dist > 1e-4 {
-                vec_norm(vec_sub(*q, hit.closest)).unwrap_or_else(|| vec_neg(g_hat))
+                vec_norm(vec_sub(*q, hit.closest)).unwrap_or(up_hat)
             } else if hit.min_dist < -1e-4 {
-                vec_norm(vec_sub(hit.closest, *q)).unwrap_or_else(|| vec_neg(g_hat))
+                vec_norm(vec_sub(hit.closest, *q)).unwrap_or(up_hat)
             } else {
-                vec_neg(g_hat)
+                up_hat
             };
             let push_v = vec_scale(n_out, deficit);
             let mut near = lo_c;
@@ -7631,6 +7922,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
     let mut obstacles_avoided_hits = 0usize;
     let mut obstacles_checked_bodies = 0usize;
     let mut active_obstacle_bodies: Vec<String> = selected_obstacles.clone();
+    let mut used_gravity_drape = false;
     if obstacle_avoid_active && p.create_pipe && spline_pts.len() >= 2 {
         let s_exit_dir_opt = start_mount.exit_dir.or_else(|| start_exit_resolved.map(|(d, _, _)| d));
         let e_exit_dir_opt = end_mount.exit_dir.or_else(|| end_exit_resolved.map(|(d, _, _)| d));
@@ -7667,6 +7959,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         if let Some((draped_pts, checked, hits, bodies_used)) = draped {
             spline_pts = draped_pts;
             use_control = spline_pts.len() >= 3;
+            used_gravity_drape = true;
             obstacles_checked_bodies = checked;
             obstacles_avoided_hits = hits;
             if !selected_obstacles.is_empty() {
@@ -7736,6 +8029,24 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
                     }
                 }
             }
+        }
+    }
+
+    // v1.2.6: 비-중력 제어점 B-스플라인 경로도 SMLib 파이프 스윕 자가교차 사전 차단
+    // (중력 안착 경로는 이미 4점 스템을 보존하며 sanitize 완료되었으므로 건드리지 않음)
+    if p.create_pipe && use_control && !used_gravity_drape && spline_pts.len() >= 4 {
+        let ps = if start_mount.min_stub_len > 0.5 && !start_lead_pts.is_empty() {
+            (1 + start_lead_pts.len()).min(spline_pts.len() - 2)
+        } else {
+            1
+        };
+        let pe = if end_mount.min_stub_len > 0.5 && !end_lead_pts.is_empty() {
+            (1 + end_lead_pts.len()).min(spline_pts.len() - 2)
+        } else {
+            1
+        };
+        if ps + pe < spline_pts.len() {
+            sanitize_control_points_for_smlib_pipe(&mut spline_pts, bundle_od * 0.5, ps, pe);
         }
     }
 
