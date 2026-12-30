@@ -11998,8 +11998,26 @@ pub(crate) fn cleanup_drc_markers_for_harness(
     }
     let mut removed_bodies: Vec<String> = Vec::new();
     if !del_bodies.is_empty() {
-        if run_cmd("solid.remove", json!({ "bodies": del_bodies })).is_ok() {
-            removed_bodies = del_bodies;
+        // timeline.delete / 선행 cleanup_old_harness_ex로 이미 사라진 바디는 solid.remove 재호출 생략
+        let live_set: Option<HashSet<String>> = run_cmd(
+            "document.inspect",
+            json!({ "bodies": "names" }),
+        )
+        .ok()
+        .and_then(|d| {
+            d.get("bodies").and_then(|v| v.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().or_else(|| x.get("name").and_then(|n| n.as_str())).map(String::from))
+                    .collect()
+            })
+        });
+        let survivors: Vec<String> = match live_set {
+            Some(ref live) => del_bodies.iter().filter(|b| live.contains(b.as_str())).cloned().collect(),
+            None if feats_deleted == 0 => del_bodies.clone(),
+            None => Vec::new(),
+        };
+        if !survivors.is_empty() && run_cmd("solid.remove", json!({ "bodies": survivors })).is_ok() {
+            removed_bodies = survivors;
         }
     }
     (feats_deleted, removed_bodies)
@@ -12024,6 +12042,14 @@ fn cleanup_orphan_marker_spheres(
             del_bodies.push(b.clone());
         }
     }
+    let is_numbered_plugin_prefix = |nm: &str, pfx: &str| -> bool {
+        if let Some(rest) = nm.strip_prefix(pfx) {
+            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+            digits > 0 && rest.as_bytes().get(digits) == Some(&b'_')
+        } else {
+            false
+        }
+    };
     let is_target_marker_name = |nm: &str| -> bool {
         if nm.starts_with("DRC_") {
             // 삭제 대상 하네스 소속이거나, 남아있는 하네스 목록 어디에도 속하지 않는 고아 DRC 구체는 삭제
@@ -12035,12 +12061,25 @@ fn cleanup_orphan_marker_spheres(
             }
             return !remaining_ids.iter().any(|id| nm.starts_with(&format!("DRC_{id}_")));
         }
+        // 특정 삭제 하네스 ID로 생성된 잔여 피복/타이/리브 스케치·바디 정리 (예: H_R1_CableTie_R2_1_HeadSk)
+        if deleted_ids.iter().any(|id| nm.starts_with(&format!("{id}_"))) {
+            return true;
+        }
+        // 미소속 잔여 H_R<숫자>_* 스케치·바디도 정리 (다른 살아 있는 하네스 소속은 보호)
+        if is_numbered_plugin_prefix(nm, "H_R") {
+            let belongs_to_live = remaining_ids.iter().any(|id| nm.starts_with(&format!("{id}_")));
+            if !belongs_to_live {
+                return true;
+            }
+        }
         if sweep_temp_markers {
             return nm.starts_with("WH_PreviewPt")
                 || nm.starts_with("WH_PreviewMove")
                 || nm.starts_with("WH_EditPt")
                 || nm == "WH_DelPt"
                 || nm.starts_with("WH_DelPt_")
+                || is_numbered_plugin_prefix(nm, "Harness3D_R")
+                || is_numbered_plugin_prefix(nm, "Harness_R")
                 || nm.contains("_TermMk")
                 || nm.contains("_GuideMk")
                 || nm.contains("_MateMk")
@@ -12072,6 +12111,16 @@ fn cleanup_orphan_marker_spheres(
                 }
             }
         }
+        if let Some(sks) = doc.get("sketches").and_then(|v| v.as_array()) {
+            for sk in sks {
+                if let Some(sid) = sk.get("id").and_then(|v| v.as_u64()) {
+                    let nm = sk.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    if is_target_marker_name(nm) {
+                        push_unique_u64(&mut del_feats, sid);
+                    }
+                }
+            }
+        }
         if let Some(bs) = doc.get("bodies").and_then(|v| v.as_array()) {
             for b in bs {
                 if let Some(bn) = b.as_str().or_else(|| b.get("name").and_then(|n| n.as_str())) {
@@ -12092,8 +12141,26 @@ fn cleanup_orphan_marker_spheres(
     }
     let mut removed_bodies: Vec<String> = Vec::new();
     if !del_bodies.is_empty() {
-        if run_cmd("solid.remove", json!({ "bodies": del_bodies })).is_ok() {
-            removed_bodies = del_bodies;
+        // timeline.delete / 선행 cleanup_old_harness_ex로 이미 사라진 바디는 solid.remove 재호출 생략
+        let live_set: Option<HashSet<String>> = run_cmd(
+            "document.inspect",
+            json!({ "bodies": "names" }),
+        )
+        .ok()
+        .and_then(|d| {
+            d.get("bodies").and_then(|v| v.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().or_else(|| x.get("name").and_then(|n| n.as_str())).map(String::from))
+                    .collect()
+            })
+        });
+        let survivors: Vec<String> = match live_set {
+            Some(ref live) => del_bodies.iter().filter(|b| live.contains(b.as_str())).cloned().collect(),
+            None if feats_deleted == 0 => del_bodies.clone(),
+            None => Vec::new(),
+        };
+        if !survivors.is_empty() && run_cmd("solid.remove", json!({ "bodies": survivors })).is_ok() {
+            removed_bodies = survivors;
         }
     }
     (feats_deleted, removed_bodies)
@@ -12163,7 +12230,7 @@ fn delete_harness_entry(p: &DeleteHarnessParams) -> Result<String, PluginError> 
             &saved_mb,
             &saved_mf,
             true,
-            doc_snap.as_ref(),
+            None,
         );
         total_feats += mk_feats;
         for b in mk_bodies {
@@ -12308,7 +12375,7 @@ fn delete_harness_entry(p: &DeleteHarnessParams) -> Result<String, PluginError> 
         &saved_mb,
         &saved_mf,
         remaining_ids.is_empty(),
-        doc_snap.as_ref(),
+        None,
     );
     feat_cnt += mk_feats;
     for b in mk_bodies {

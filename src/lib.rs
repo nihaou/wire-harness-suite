@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.3.8, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.3.9, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.3.8");
+        assert_eq!(manifest["version"], "1.3.9");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -7140,7 +7140,12 @@ mod tests {
                         let id = { let mut n = nid.borrow_mut(); *n += 1; *n };
                         Ok(json!({ "sketch": id }).to_string())
                     }
-                    "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" | "sketch.line" | "sketch.circle.center" => {
+                    "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" | "sketch.circle.center" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.line" => {
+                        assert!(v.get("start").is_none() && v.get("end").is_none(), "sketch.line must use points+closed, never start/end: {v}");
+                        assert!(v.get("points").and_then(|x| x.as_array()).is_some_and(|a| a.len() >= 2), "sketch.line requires points array: {v}");
                         Ok(json!({ "curves": ["w1"] }).to_string())
                     }
                     "sketch.inspect" => Ok(json!({
@@ -9413,7 +9418,12 @@ mod tests {
                         let id = { let mut n = nsk.borrow_mut(); *n += 1; *n };
                         Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
                     }
-                    "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" | "sketch.line" | "sketch.circle.center" => {
+                    "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" | "sketch.circle.center" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.line" => {
+                        assert!(v.get("start").is_none() && v.get("end").is_none(), "sketch.line must use points+closed, never start/end: {v}");
+                        assert!(v.get("points").and_then(|x| x.as_array()).is_some_and(|a| a.len() >= 2), "sketch.line requires points array: {v}");
                         Ok(json!({ "curves": ["w1"] }).to_string())
                     }
                     "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
@@ -9793,7 +9803,12 @@ mod tests {
                         let id = { let mut n = nsk.borrow_mut(); *n += 1; *n };
                         Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
                     }
-                    "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" | "sketch.line" | "sketch.circle.center" => {
+                    "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" | "sketch.circle.center" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.line" => {
+                        assert!(v.get("start").is_none() && v.get("end").is_none(), "sketch.line must use points+closed, never start/end: {v}");
+                        assert!(v.get("points").and_then(|x| x.as_array()).is_some_and(|a| a.len() >= 2), "sketch.line requires points array: {v}");
                         Ok(json!({ "curves": ["w1"] }).to_string())
                     }
                     "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
@@ -9931,5 +9946,131 @@ mod tests {
             },
         );
         res.expect("v1.3.8 corrugated KS specs & realistic cable tie test must pass");
+    }
+
+    #[test]
+    fn test_v139_sketch_line_schema_failed_cleanup_and_orphan_sketch_delete() {
+        // 1) When solid.extrude fails on HeadSk/TailSk, plugin MUST immediately timeline.delete the empty sketch!
+        let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "body": "Harness_R1_KIV",
+                        "bundle_od_mm": 6.0,
+                        "route_kind": "auto_spline_3d",
+                        "spline_points": [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]],
+                        "all_bodies": ["Harness_R1_KIV"],
+                        "owned_features": [101, 102],
+                        "owned_sketches": [101]
+                    }
+                },
+                "polarity_harnesses": {}
+            }
+        })));
+        let sr = saved_doc.clone();
+        let next_sk = Rc::new(RefCell::new(500u64));
+        let nsk = next_sk.clone();
+        let deleted_fids: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
+        let df = deleted_fids.clone();
+
+        let (res1, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(sr.borrow().to_string()),
+                    "storage.patch" => Ok(json!({ "ok": true }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    "sketch.create" | "sketch.create3d" => {
+                        let id = { let mut n = nsk.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.line" => {
+                        assert!(v.get("start").is_none() && v.get("end").is_none(), "must never send start/end");
+                        assert_eq!(v["closed"], json!(true));
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.circle.center" => Ok(json!({ "curves": ["c1"] }).to_string()),
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.revolve" => Ok(json!({ "feature": 900, "created_bodies": [v["body_name"]] }).to_string()),
+                    "solid.extrude" => Err(PluginError::CommandFailed(CommandFailure {
+                        command: "solid.extrude".to_string(),
+                        reason: "simulated extrude failure".to_string(),
+                    })),
+                    "timeline.delete" => {
+                        let fs: Vec<u64> = v["features"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect();
+                        df.borrow_mut().extend(fs);
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "add-sleeve-cover",
+                    &json!({
+                        "action": "add",
+                        "harness_id": "H_R1",
+                        "sleeve_kind": "ties_only",
+                        "tie_layout_mode": "count",
+                        "tie_count": 1,
+                        "add_tie_head": true
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        res1.expect("ties_only must succeed gracefully even if Head/Tail extrude fails");
+        let df_after_fail = deleted_fids.borrow().clone();
+        // StrapSk=501 (succeeded), HeadSk=502 (failed -> deleted!), TailSk=503 (failed -> deleted!)
+        assert!(df_after_fail.contains(&502) && df_after_fail.contains(&503), "failed HeadSk/TailSk must be immediately deleted! got {df_after_fail:?}");
+
+        // 2) delete_all_harnesses on empty storage MUST delete orphaned H_R1_CableTie_R2_1_HeadSk/TailSk & Harness3D_R2_LenLbl,
+        //    and NEVER touch user sketches like 스케치1 / Disc / Bore / BoltHole!
+        let empty_doc = json!({ "document": { "harnesses": {}, "polarity_harnesses": {} } });
+        deleted_fids.borrow_mut().clear();
+        let df2 = deleted_fids.clone();
+        let (res2, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(empty_doc.to_string()),
+                    "document.inspect" => Ok(json!({
+                        "bodies": ["Flange"],
+                        "timeline": [
+                            { "id": 1, "name": "스케치1", "type": "sketch" },
+                            { "id": 2, "name": "Disc", "type": "extrude" },
+                            { "id": 3, "name": "Bore", "type": "extrude" },
+                            { "id": 4, "name": "BoltHole", "type": "extrude" }
+                        ],
+                        "sketches": [
+                            { "id": 1, "name": "스케치1" },
+                            { "id": 701, "name": "H_R1_CableTie_R2_1_HeadSk" },
+                            { "id": 702, "name": "H_R1_CableTie_R2_1_TailSk" },
+                            { "id": 703, "name": "H_R1_CableTie_R2_2_HeadSk" },
+                            { "id": 704, "name": "H_R1_CableTie_R2_2_TailSk" },
+                            { "id": 705, "name": "Harness3D_R2_LenLbl" }
+                        ]
+                    }).to_string()),
+                    "timeline.delete" => {
+                        let fs: Vec<u64> = v["features"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect();
+                        df2.borrow_mut().extend(fs);
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || execute_entry("delete-harness", &json!({ "delete_all_harnesses": true }).to_string()),
+        );
+        res2.expect("delete_all_harnesses must sweep orphaned sketches");
+        let df_sweep = deleted_fids.borrow().clone();
+        for sid in [701u64, 702, 703, 704, 705] {
+            assert!(df_sweep.contains(&sid), "orphan sketch {sid} must be deleted, got {df_sweep:?}");
+        }
+        for user_id in [1u64, 2, 3, 4] {
+            assert!(!df_sweep.contains(&user_id), "user sketch/feature {user_id} MUST NEVER be deleted!");
+        }
     }
 }

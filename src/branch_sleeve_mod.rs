@@ -164,6 +164,12 @@ fn resolve_corrugated_dims(
     (label, eff_id, outer_od, valley_od, wall, pitch, warn)
 }
 
+fn discard_orphan_sketch(sk_ref: &Value) {
+    if let Some(sid) = sk_ref.as_u64() {
+        let _ = run_cmd("timeline.delete", json!({ "features": [sid] }));
+    }
+}
+
 /// Bishop 프레임 `(origin, x_dir: u, y_dir: t)`에서 `axis: "y"`(=전선 접선) 주위로 360° 회전해
 /// 데이텀 평면 없이 사다리꼴/챔퍼형 주름관 리브 링을 생성합니다. (최대 60개 자동 피치 보정)
 #[allow(clippy::too_many_arguments)]
@@ -230,52 +236,47 @@ fn build_corrugated_ribs_on_curve(
             [r_sh, hm],
             [r_base, hb],
         ];
-        let mut ok = true;
-        for k in 0..pts.len() {
-            let a = pts[k];
-            let b = pts[(k + 1) % pts.len()];
-            if run_cmd("sketch.line", json!({ "start": a, "end": b })).is_err() {
-                ok = false;
-                break;
-            }
-        }
+        let draw_res = run_cmd("sketch.line", json!({ "points": pts, "closed": true }));
         let fin_res = run_cmd("sketch.finish", json!({}));
-        if !ok {
-            continue;
-        }
-        if let Ok(fin_val) = fin_res {
+        if let Ok(ref fv) = fin_res {
             if sk_ref.is_string() {
-                if let Some(id) = extract_scalar_sketch_ref(&fin_val).filter(|v| v.is_number()) {
+                if let Some(id) = extract_scalar_sketch_ref(fv).filter(|v| v.is_number()) {
                     sk_ref = id;
                 }
             }
-            if let Ok(rev_res) = run_cmd(
-                "solid.revolve",
-                json!({
-                    "sketch": sk_ref,
-                    "profiles": [{ "point": [mid_r, 0.0] }],
-                    "exact_regions": true,
-                    "axis": "y",
-                    "angle": "360.0000 deg",
-                    "convention": "sketch_normal",
-                    "operation": "new",
-                    "name": rib_body,
-                    "body_name": rib_body
-                }),
-            ) {
-                let actual = rev_res
-                    .get("created_bodies")
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&rib_body)
-                    .to_string();
-                let _ = run_cmd("appearance.assign", json!({ "bodies": [&actual], "color": color_hex }));
-                bodies.push(actual);
-                if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut feats, sid); }
-                if let Some(fid) = rev_res.get("feature").and_then(|v| v.as_u64()) { push_unique_u64(&mut feats, fid); }
-                push_unique_val(&mut sks, &sk_ref);
-            }
+        }
+        if draw_res.is_err() || fin_res.is_err() {
+            discard_orphan_sketch(&sk_ref);
+            continue;
+        }
+        if let Ok(rev_res) = run_cmd(
+            "solid.revolve",
+            json!({
+                "sketch": sk_ref,
+                "profiles": [{ "point": [mid_r, 0.0] }],
+                "exact_regions": true,
+                "axis": "y",
+                "angle": "360.0000 deg",
+                "convention": "sketch_normal",
+                "operation": "new",
+                "name": rib_body,
+                "body_name": rib_body
+            }),
+        ) {
+            let actual = rev_res
+                .get("created_bodies")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .unwrap_or(&rib_body)
+                .to_string();
+            let _ = run_cmd("appearance.assign", json!({ "bodies": [&actual], "color": color_hex }));
+            bodies.push(actual);
+            if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut feats, sid); }
+            if let Some(fid) = rev_res.get("feature").and_then(|v| v.as_u64()) { push_unique_u64(&mut feats, fid); }
+            push_unique_val(&mut sks, &sk_ref);
+        } else {
+            discard_orphan_sketch(&sk_ref);
         }
     }
     let cnt = bodies.len();
@@ -439,50 +440,48 @@ fn attach_cable_tie_on_frame_tracked(
             [strap_outer_r - chamfer, hw],
             [inner_r, hw],
         ];
-        let mut ok = true;
-        for k in 0..prof.len() {
-            if run_cmd("sketch.line", json!({ "start": prof[k], "end": prof[(k + 1) % prof.len()] })).is_err() {
-                ok = false;
-                break;
+        let draw_res = run_cmd("sketch.line", json!({ "points": prof, "closed": true }));
+        let fin_res = run_cmd("sketch.finish", json!({}));
+        if let Ok(ref fv) = fin_res {
+            if sk_ref.is_string() {
+                if let Some(id) = extract_scalar_sketch_ref(fv).filter(|x| x.is_number()) {
+                    sk_ref = id;
+                }
             }
         }
-        let fin_res = run_cmd("sketch.finish", json!({}));
-        if ok {
-            if let Ok(fin_val) = fin_res {
-                if sk_ref.is_string() {
-                    if let Some(id) = extract_scalar_sketch_ref(&fin_val).filter(|x| x.is_number()) {
-                        sk_ref = id;
-                    }
-                }
-                if let Ok(rev_res) = run_cmd(
-                    "solid.revolve",
-                    json!({
-                        "sketch": sk_ref,
-                        "profiles": [{ "point": [0.5 * (inner_r + strap_outer_r), 0.0] }],
-                        "exact_regions": true,
-                        "axis": "y",
-                        "angle": "360.0000 deg",
-                        "convention": "sketch_normal",
-                        "operation": "new",
-                        "name": strap_body_req,
-                        "body_name": strap_body_req
-                    }),
-                ) {
-                    let sb = rev_res
-                        .get("created_bodies")
-                        .and_then(|v| v.as_array())
-                        .and_then(|a| a.first())
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&strap_body_req)
-                        .to_string();
-                    let _ = run_cmd("appearance.assign", json!({ "bodies": [&sb], "color": color_hex }));
-                    out_bodies.push(sb);
-                    if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut out_feats, sid); }
-                    if let Some(fid) = rev_res.get("feature").and_then(|x| x.as_u64()) { push_unique_u64(&mut out_feats, fid); }
-                    push_unique_val(&mut out_sks, &sk_ref);
-                    strap_built = true;
-                }
+        if draw_res.is_ok() && fin_res.is_ok() {
+            if let Ok(rev_res) = run_cmd(
+                "solid.revolve",
+                json!({
+                    "sketch": sk_ref,
+                    "profiles": [{ "point": [0.5 * (inner_r + strap_outer_r), 0.0] }],
+                    "exact_regions": true,
+                    "axis": "y",
+                    "angle": "360.0000 deg",
+                    "convention": "sketch_normal",
+                    "operation": "new",
+                    "name": strap_body_req,
+                    "body_name": strap_body_req
+                }),
+            ) {
+                let sb = rev_res
+                    .get("created_bodies")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&strap_body_req)
+                    .to_string();
+                let _ = run_cmd("appearance.assign", json!({ "bodies": [&sb], "color": color_hex }));
+                out_bodies.push(sb);
+                if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut out_feats, sid); }
+                if let Some(fid) = rev_res.get("feature").and_then(|x| x.as_u64()) { push_unique_u64(&mut out_feats, fid); }
+                push_unique_val(&mut out_sks, &sk_ref);
+                strap_built = true;
+            } else {
+                discard_orphan_sketch(&sk_ref);
             }
+        } else {
+            discard_orphan_sketch(&sk_ref);
         }
     }
     if !strap_built {
@@ -554,56 +553,52 @@ fn attach_cable_tie_on_frame_tracked(
             [slot_r1, slot_y1],
             [slot_r0, slot_y1],
         ];
-        let mut draw_ok = true;
-        for k in 0..outer.len() {
-            if run_cmd("sketch.line", json!({ "start": outer[k], "end": outer[(k + 1) % outer.len()] })).is_err() {
-                draw_ok = false;
-                break;
-            }
-        }
-        if draw_ok {
-            for k in 0..slot.len() {
-                if run_cmd("sketch.line", json!({ "start": slot[k], "end": slot[(k + 1) % slot.len()] })).is_err() {
-                    draw_ok = false;
-                    break;
-                }
-            }
-        }
+        let draw_outer = run_cmd("sketch.line", json!({ "points": outer, "closed": true }));
+        let draw_slot = if draw_outer.is_ok() {
+            run_cmd("sketch.line", json!({ "points": slot, "closed": true }))
+        } else {
+            Ok(Value::Null)
+        };
+        let draw_ok = draw_outer.is_ok() && draw_slot.is_ok();
         let fin_res = run_cmd("sketch.finish", json!({}));
-        if draw_ok {
-            if let Ok(fin_val) = fin_res {
-                if sk_ref.is_string() {
-                    if let Some(fin_id) = extract_scalar_sketch_ref(&fin_val).filter(|x| x.is_number()) {
-                        sk_ref = fin_id;
-                    }
-                }
-                if let Ok(ext_res) = run_cmd(
-                    "solid.extrude",
-                    json!({
-                        "sketch": sk_ref,
-                        "profiles": [{ "point": [head_base_r + head_h * 0.19, 0.0] }],
-                        "exact_regions": true,
-                        "distance": mm_expr(head_w),
-                        "direction": "symmetric",
-                        "operation": "new",
-                        "body_name": head_body_req,
-                        "name": head_body_req
-                    }),
-                ) {
-                    let hb = ext_res
-                        .get("created_bodies")
-                        .and_then(|v| v.as_array())
-                        .and_then(|a| a.first())
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&head_body_req)
-                        .to_string();
-                    let _ = run_cmd("appearance.assign", json!({ "bodies": [&hb], "color": color_hex }));
-                    out_bodies.push(hb);
-                    if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut out_feats, sid); }
-                    if let Some(fid) = ext_res.get("feature").and_then(|x| x.as_u64()) { push_unique_u64(&mut out_feats, fid); }
-                    push_unique_val(&mut out_sks, &sk_ref);
+        if let Ok(ref fv) = fin_res {
+            if sk_ref.is_string() {
+                if let Some(fin_id) = extract_scalar_sketch_ref(fv).filter(|x| x.is_number()) {
+                    sk_ref = fin_id;
                 }
             }
+        }
+        if draw_ok && fin_res.is_ok() {
+            if let Ok(ext_res) = run_cmd(
+                "solid.extrude",
+                json!({
+                    "sketch": sk_ref,
+                    "profiles": [{ "point": [head_base_r + head_h * 0.19, 0.0] }],
+                    "exact_regions": true,
+                    "distance": mm_expr(head_w),
+                    "direction": "symmetric",
+                    "operation": "new",
+                    "body_name": head_body_req,
+                    "name": head_body_req
+                }),
+            ) {
+                let hb = ext_res
+                    .get("created_bodies")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&head_body_req)
+                    .to_string();
+                let _ = run_cmd("appearance.assign", json!({ "bodies": [&hb], "color": color_hex }));
+                out_bodies.push(hb);
+                if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut out_feats, sid); }
+                if let Some(fid) = ext_res.get("feature").and_then(|x| x.as_u64()) { push_unique_u64(&mut out_feats, fid); }
+                push_unique_val(&mut out_sks, &sk_ref);
+            } else {
+                discard_orphan_sketch(&sk_ref);
+            }
+        } else {
+            discard_orphan_sketch(&sk_ref);
         }
     }
 
@@ -637,48 +632,46 @@ fn attach_cable_tie_on_frame_tracked(
             [tail_r0 + tail_tip_t, y_end],
             [tail_r0, y_end],
         ];
-        let mut draw_ok = true;
-        for k in 0..q.len() {
-            if run_cmd("sketch.line", json!({ "start": q[k], "end": q[(k + 1) % q.len()] })).is_err() {
-                draw_ok = false;
-                break;
+        let draw_res = run_cmd("sketch.line", json!({ "points": q, "closed": true }));
+        let fin_res = run_cmd("sketch.finish", json!({}));
+        if let Ok(ref fv) = fin_res {
+            if sk_ref.is_string() {
+                if let Some(fin_id) = extract_scalar_sketch_ref(fv).filter(|x| x.is_number()) {
+                    sk_ref = fin_id;
+                }
             }
         }
-        let fin_res = run_cmd("sketch.finish", json!({}));
-        if draw_ok {
-            if let Ok(fin_val) = fin_res {
-                if sk_ref.is_string() {
-                    if let Some(fin_id) = extract_scalar_sketch_ref(&fin_val).filter(|x| x.is_number()) {
-                        sk_ref = fin_id;
-                    }
-                }
-                if let Ok(ext_res) = run_cmd(
-                    "solid.extrude",
-                    json!({
-                        "sketch": sk_ref,
-                        "profiles": [{ "point": [tail_r0 + tail_t * 0.45, hl_half + tail_len * 0.35] }],
-                        "exact_regions": true,
-                        "distance": mm_expr(tail_w),
-                        "direction": "symmetric",
-                        "operation": "new",
-                        "body_name": tail_body_req,
-                        "name": tail_body_req
-                    }),
-                ) {
-                    let tb = ext_res
-                        .get("created_bodies")
-                        .and_then(|v| v.as_array())
-                        .and_then(|a| a.first())
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&tail_body_req)
-                        .to_string();
-                    let _ = run_cmd("appearance.assign", json!({ "bodies": [&tb], "color": color_hex }));
-                    out_bodies.push(tb);
-                    if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut out_feats, sid); }
-                    if let Some(fid) = ext_res.get("feature").and_then(|x| x.as_u64()) { push_unique_u64(&mut out_feats, fid); }
-                    push_unique_val(&mut out_sks, &sk_ref);
-                }
+        if draw_res.is_ok() && fin_res.is_ok() {
+            if let Ok(ext_res) = run_cmd(
+                "solid.extrude",
+                json!({
+                    "sketch": sk_ref,
+                    "profiles": [{ "point": [tail_r0 + tail_t * 0.45, hl_half + tail_len * 0.35] }],
+                    "exact_regions": true,
+                    "distance": mm_expr(tail_w),
+                    "direction": "symmetric",
+                    "operation": "new",
+                    "body_name": tail_body_req,
+                    "name": tail_body_req
+                }),
+            ) {
+                let tb = ext_res
+                    .get("created_bodies")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&tail_body_req)
+                    .to_string();
+                let _ = run_cmd("appearance.assign", json!({ "bodies": [&tb], "color": color_hex }));
+                out_bodies.push(tb);
+                if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut out_feats, sid); }
+                if let Some(fid) = ext_res.get("feature").and_then(|x| x.as_u64()) { push_unique_u64(&mut out_feats, fid); }
+                push_unique_val(&mut out_sks, &sk_ref);
+            } else {
+                discard_orphan_sketch(&sk_ref);
             }
+        } else {
+            discard_orphan_sketch(&sk_ref);
         }
     }
 
