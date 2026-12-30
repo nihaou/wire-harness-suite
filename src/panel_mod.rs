@@ -884,8 +884,8 @@ fn push_panel_data(rows: &[PanelRow], selected_hids: &[String]) -> Result<(), Pl
             } else {
                 format!("{} ({})", sel.id, sel.spec_label)
             };
-            let drag_note = if pending_drag_cnt > 0 {
-                format!(" · [드래그 대기 {pending_drag_cnt}개 → 드래그 반영 클릭]")
+            let drag_prefix = if pending_drag_cnt > 0 {
+                format!("[수정 대기 {pending_drag_cnt}개 → '반영/완료' 클릭!] ")
             } else {
                 String::new()
             };
@@ -900,7 +900,7 @@ fn push_panel_data(rows: &[PanelRow], selected_hids: &[String]) -> Result<(), Pl
             updates.push(UiDatum {
                 path: "/sel/summary".to_string(),
                 value: UiValue::Text(format!(
-                    "총 {}개 · 절단 {:.1}mm · 시작:{} / 끝:{}{drag_note}",
+                    "{drag_prefix}총 {}개 · 절단 {:.1}mm · 시작:{} / 끝:{}",
                     rows.len(),
                     sel.cut_length_mm,
                     finish_short_kr(&sel.start_finish),

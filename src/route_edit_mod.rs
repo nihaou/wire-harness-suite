@@ -1668,11 +1668,11 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
 
     if action == "sync_all_sketches" {
         let msg = if pending_drag.is_empty() {
-            "열려 있는 3D 드래그 선이 없습니다. 먼저 '② 마우스 3D 드래그 시작(1단계)'을 실행하세요."
+            "편집 대기 선 없음 → '① 경로 편집(M 이동)'으로 먼저 여세요."
                 .to_string()
         } else {
             format!(
-                "[2단계 준비됨] 드래그 완료 대상 {}개({}) → 그대로 [확인]을 누르면 케이블에 바로 반영됩니다!",
+                "[반영 대기 {}개: {}] 아래 [실행 / 반영] 누르면 케이블 재생성!",
                 pending_drag.len(),
                 pending_drag.join(", ")
             )
@@ -1725,7 +1725,7 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
     }
 
     if let Some((hid, rec)) = resolve_harness_selection(&target_harness, manual_id, &map) {
-        let pts = extract_record_waypoints(&rec);
+        let pts = extract_sparse_guide_waypoints(&rec);
         let n = pts.len();
         let cur_len = rec.get("measured_length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let child_cnt = map
@@ -1753,7 +1753,7 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
                 }
             }
             "show_edit_sketch" => format!(
-                "{hid}({n}점) | [확인] → 'Harness3D_{hid}_EditCtrl' 우클릭 [스케치 편집]으로 점 마우스 드래그 → 다시 경로편집 열어 [확인]!"
+                "{hid}({n}점) | [실행/반영] → 점 M이동 → 스케치완료 → 패널 [반영/완료]!"
             ),
             "move_point" if n >= 2 => {
                 if pt_num == 0 {
@@ -2908,6 +2908,18 @@ fn handle_show_edit_sketch(
         };
 
         let final_sk = if let Some(s) = sk_ref {
+            // v1.3.1: 이전 버전에서 잠겨 버린 중간 제어점(w1.1..w1.(n-2))이 있다면 자동 잠금 해제
+            if let Ok((existing_pts, _)) = extract_sketch_3d_points_and_kind(&s) {
+                if existing_pts.len() >= 3 {
+                    let unfix_refs: Vec<String> = (1..(existing_pts.len() - 1))
+                        .map(|idx| format!("w1.{idx}"))
+                        .collect();
+                    let _ = run_cmd(
+                        "sketch.constraint.fix",
+                        json!({ "entities": unfix_refs, "fixed": false }),
+                    );
+                }
+            }
             s
         } else {
             let sk_name = format!("Harness3D_{hid}_EditCtrl");
@@ -2941,21 +2953,14 @@ fn handle_show_edit_sketch(
                     let e_fin = if e_fin_raw == "same" { s_fin } else { e_fin_raw };
                     let lock_s = has_locked_start_anchor(&old_rec) || s_fin != "none";
                     let lock_e = has_locked_end_anchor(&old_rec) || e_fin != "none";
+                    // v1.3.1: 핵심 간결 경유점(3~7개) 스케치에서는 양 끝 접속점(w1.0, w1.(n-1))만 잠그고
+                    // 모든 중간 경유점(w1.1..w1.(n-2))은 100% 자유롭게 드래그/M이동 가능하도록 해제!
                     let mut fix_refs: Vec<String> = Vec::new();
-                    if lock_s {
+                    if lock_s && n_cp >= 2 {
                         fix_refs.push(format!("{wire_id}.0"));
-                        if n_cp >= 4 && dist3(ctrl_pts[0], ctrl_pts[1]) <= 40.0 {
-                            fix_refs.push(format!("{wire_id}.1"));
-                        }
                     }
                     if lock_e && n_cp >= 2 {
                         let last = n_cp - 1;
-                        if n_cp >= 4 && dist3(ctrl_pts[last - 1], ctrl_pts[last]) <= 40.0 {
-                            let r_pre = format!("{wire_id}.{}", last - 1);
-                            if !fix_refs.contains(&r_pre) {
-                                fix_refs.push(r_pre);
-                            }
-                        }
                         let r_last = format!("{wire_id}.{last}");
                         if !fix_refs.contains(&r_last) {
                             fix_refs.push(r_last);
@@ -3028,7 +3033,6 @@ fn handle_show_edit_sketch(
             json!({ "items": [final_sk] }),
         );
         if opened_ids.is_empty() && !in_preview {
-            // 첫 대상 편집 스케치를 SolidCraft 네이티브 3D 스케치 편집 모드로 즉시 진입(M키/드래그 바로 사용 가능)
             let _ = run_cmd("sketch.edit", json!({ "sketch": final_sk }));
         }
 
@@ -3042,12 +3046,10 @@ fn handle_show_edit_sketch(
     log_msg(
         Level::Info,
         &format!(
-            "[Harness-RouteEdit] 경로 편집(M이동) 핵심 경유점 스케치 {}개 열기 완료({}) | 점 {}개 | 직진리드 고정={}점 | 케이블 임시숨김={} | M키 또는 드래그로 점을 옮긴 뒤 [반영/완료]를 누르세요.",
-            opened_ids.len(),
+            "[Harness-RouteEdit] 1단계 완료({}): 핵심 점 {}개(중간점 전부 이동 가능, 끝점 고정={}) | M키·드래그 후 스케치 완료 → 패널 [반영/완료] 또는 [경로 편집] 다시 열어 [실행/반영]!",
             opened_ids.join(", "),
             last_pts.len(),
             locked_lead_points_all.len(),
-            p.hide_while_editing
         ),
     );
     Ok(json!({
@@ -3230,6 +3232,13 @@ fn handle_batch_sync_sketches(
             doc_snap.as_ref(),
             in_preview,
         )?;
+        // v1.3.1: 편집 중 숨겨두었던 케이블/부속 바디 가시성을 안전하게 복원
+        if !res.all_bodies.is_empty() {
+            let _ = run_cmd(
+                "browser.visibility",
+                json!({ "items": res.all_bodies, "visible": true }),
+            );
+        }
         est_calls_used += res.est_calls_spent;
         map.insert(hid.clone(), res.new_rec.clone());
         sync_parent_branch_summary(hid, &res.new_rec, map, in_preview);

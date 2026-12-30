@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.3.0, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.3.1, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.3.0");
+        assert_eq!(manifest["version"], "1.3.1");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -6556,7 +6556,7 @@ mod tests {
                     &json!({ "action": "sync_all_sketches" }).to_string(),
                 )?).unwrap();
                 assert_eq!(dlg["action"]["default"], json!("sync_all_sketches"));
-                assert!(dlg["selected_info"]["value"].as_str().unwrap().contains("[2단계 준비됨]"));
+                assert!(dlg["selected_info"]["value"].as_str().unwrap().contains("[반영 대기"));
 
                 // 2) Live preview of delete_point emits red (#d93025) marker at deleted P2!
                 let prev: Value = serde_json::from_str(&execute_entry(
@@ -8786,6 +8786,11 @@ mod tests {
                 assert_eq!(r_ed_sk["waypoint_count"], json!(3));
                 assert!(*sketch_edit_called.borrow(), "show_edit_sketch must immediately enter native sketch.edit for M-key move");
                 assert_eq!(edit_ctrl_pts.borrow().len(), 3);
+                let locked = r_ed_sk["locked_lead_points"].as_array().unwrap();
+                assert!(
+                    !locked.iter().any(|x| x.as_str() == Some("w1.1")),
+                    "v1.3.1 MUST leave interior control point w1.1 unlocked for free M-move: {locked:?}"
+                );
 
                 // 3) Switch edit-harness from gravity_flush -> avoid_only (with clearance=0.0 left over)
                 //    Must restore original mid-air height (z ≈ 26mm) instead of remaining stuck on floor z=11.55!

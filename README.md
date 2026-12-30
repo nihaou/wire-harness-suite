@@ -1,10 +1,10 @@
-# SolidCraft 와이어 하네스 통합 스위트 (v1.3.0 · SolidCraft 0.77.0+)
+# SolidCraft 와이어 하네스 통합 스위트 (v1.3.1 · SolidCraft 0.77.0+)
 
 상용 와이어 하네스 전문 CAD(SOLIDWORKS Electrical 3D · Siemens Capital/NX · Creo Cabling · Zuken E3 · EPLAN Harness proD) 수준의 핵심 워크플로우를 **단일 SolidCraft 플러그인(`wire-harness-suite`)**으로 통합했습니다. **Model 리본의 1-클릭 원스톱 도킹 패널 버튼 + 4개 한글 드롭다운 그룹(`ribbon_groups`)**에서 총 32개 엔트리를 실행할 수 있습니다. *(최소 지원 호스트: **SolidCraft 0.77.0+**, 앱 ID `io.tangencylabs.solidcraft`)*
 
 ## 설치 방법
 - **GitHub URL 설치 (권장 · 자동 업데이트 지원):** SolidCraft `Preferences > Plugins > Install from URL…` → `nihaou/wire-harness-suite`
-- **ZIP 수동 설치:** [Releases](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 `wire-harness-suite-1.3.0.zip` 다운로드 후 `Preferences > Plugins > Install plugin…`
+- **ZIP 수동 설치:** [Releases](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 `wire-harness-suite-1.3.1.zip` 다운로드 후 `Preferences > Plugins > Install plugin…`
 
 ## 포함된 엔트리 (원스톱 도킹 패널 + 4개 리본 그룹)
 - **하네스 관리 패널 (`open-harness-panel`)**: 팝업 없이 리본 1-클릭 즉시 열기 (`x-solidcraft-dialog: false`, `ui-v2` + `forms@0.1` + `design@0.1`)
@@ -13,7 +13,7 @@
 3. **3. BOM·전개도** (5): `create-formboard`, `export-harness-bom`, `inspect-harness`, `import-wire-netlist`, `manage-wire-specs`
 4. **4. 커넥터·클립** (5): `create-vg95234`, `register-port`, `mate-connectors`, `unmate-connectors`, `list-ports`
 
-## v1.3.0 SolidCraft 0.77.0 전용 최적화 · 네이티브 `M` 이동 경로 편집 재설계 · `단순 우회` ↔ `중력 자연 안착` 완전 분리
+## v1.3.1 SolidCraft 0.77.0 전용 최적화 · 네이티브 `M` 이동 경로 편집 재설계 · `단순 우회` ↔ `중력 자연 안착` 완전 분리
 - **네이티브 3D 스케치 `M` 이동 + 간소화된 경로 편집 흐름 (`src/route_edit_mod.rs`, `src/panel_mod.rs`)**:
   - 기존 18~22개 중력 조밀 제어점 대신 **핵심 간결 경유점(`raw_guide_waypoints`, 3~7개)**만 편집 스케치로 열고 즉시 `sketch.edit` 모드로 진입해, SolidCraft 기본 **마우스 드래그 및 `M` 키 기즈모 이동**으로 손쉽게 경로를 수정할 수 있습니다.
   - 도킹 패널 상단과 `edit-route-points` 다이얼로그 맨 앞을 **`경로 편집(M이동)` · `점 추가·삭제` · `반영/완료`** 중심으로 재편하고, 반영 시 중력 안착/우회·단자·부트·슬리브·하위 분기를 자동 재계산합니다.
