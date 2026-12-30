@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.4.8, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.4.9, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.4.8");
+        assert_eq!(manifest["version"], "1.4.9");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -11481,5 +11481,293 @@ mod tests {
         assert_eq!(out["sc_output_dir"], json!("D:\\projects\\unfolded"));
         assert_eq!(out["kept_in_source_doc"], json!(false));
         assert_eq!(extract_paths.borrow().as_slice(), &["D:\\projects\\unfolded\\harness_unfolded_H_R1.sc"]);
+    }
+
+    #[test]
+    fn test_v149_formboard_full_cleanup_orphan_sketches_and_checked_sleeve_delete() {
+        // 1) create-formboard action="delete" must clean all unfolded artifacts while protecting user & live harness items
+        let deleted_tl: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
+        let dt1 = deleted_tl.clone();
+        let deleted_comps: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
+        let dc1 = deleted_comps.clone();
+        let deleted_bodies: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let db1 = deleted_bodies.clone();
+        let ungrouped: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
+        let ug1 = ungrouped.clone();
+
+        let (r1, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(json!({
+                        "document": {
+                            "formboard": {
+                                "run_id": 10,
+                                "sketch": 101,
+                                "extra_sketches": [102],
+                                "flat_3d_group": 50,
+                                "flat_3d_groups": [50, 51],
+                                "flat_3d_features": [201],
+                                "flat_3d_sketches": [202],
+                                "flat_3d_bodies": ["Flat3D_R10_H_R1"]
+                            }
+                        }
+                    })
+                    .to_string()),
+                    "document.inspect" => Ok(json!({
+                        "bodies": [
+                            "Flange",
+                            "Flat_Plate",
+                            "Harness_R1_KIV",
+                            "VG95234_P1_Body",
+                            "Flat3D_R10_H_R1",
+                            "Harness_R12_Flat_H_R1_Jacket",
+                            "VG95234_Flat_12_H_R1_S_Body",
+                            "Flat_12_H_R1_S_Pin1",
+                            "Orphaned_Custom_Unfold"
+                        ],
+                        "timeline": [
+                            { "id": 1, "name": "Flange Extrude", "created_bodies": ["Flange"] },
+                            { "id": 2, "name": "Flat_Plate Extrude", "created_bodies": ["Flat_Plate"] },
+                            { "id": 3, "name": "Harness_R1_KIV Pipe", "created_bodies": ["Harness_R1_KIV"] },
+                            { "id": 4, "name": "VG95234_P1_Body", "created_bodies": ["VG95234_P1_Body"] },
+                            { "id": 301, "name": "Harness3D_R12_Flat_H_R1_CableSk" },
+                            { "id": 302, "name": "Harness_R12_Flat_H_R1_Jacket Pipe", "created_bodies": ["Harness_R12_Flat_H_R1_Jacket"] },
+                            { "id": 303, "name": "VG_Flat_12_H_R1_S_DetailsSk" },
+                            { "id": 304, "name": "Unnamed Pipe", "created_bodies": ["VG95234_Flat_12_H_R1_S_Body"] },
+                            { "id": 305, "name": "Unfolded_H_R1_R12", "created_bodies": ["Orphaned_Custom_Unfold"] }
+                        ],
+                        "sketches": [
+                            { "id": 401, "name": "Formboard_2D_R12" },
+                            { "id": 402, "name": "User_Sketch_1" }
+                        ],
+                        "components": [
+                            { "id": 880, "name": "Unfolded_H_R1_R13", "feature": 501 },
+                            { "id": 881, "name": "Unfolded_All_R14" },
+                            { "id": 882, "name": "User_Assembly" }
+                        ]
+                    })
+                    .to_string()),
+                    "browser.ungroup" => {
+                        if let Some(g) = v["group"].as_u64() {
+                            ug1.borrow_mut().push(g);
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "component.delete" => {
+                        dc1.borrow_mut().push(v["component"].clone());
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "timeline.delete" => {
+                        if let Some(arr) = v["features"].as_array() {
+                            for f in arr.iter().filter_map(|x| x.as_u64()) {
+                                dt1.borrow_mut().push(f);
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "solid.remove" => {
+                        if let Some(arr) = v["bodies"].as_array() {
+                            for b in arr.iter().filter_map(|x| x.as_str()) {
+                                db1.borrow_mut().push(b.to_string());
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || execute_entry("create-formboard", &json!({ "action": "delete" }).to_string()),
+        );
+        let out1: Value = serde_json::from_str(&r1.expect("delete formboard must succeed")).unwrap();
+        assert_eq!(out1["mode"], json!("delete_formboard"));
+        assert!(out1["note"].as_str().unwrap_or("").contains("harness_unfolded"));
+        assert_eq!(ungrouped.borrow().as_slice(), &[50, 51]);
+        assert_eq!(deleted_comps.borrow().as_slice(), &[json!(881)]);
+        let dtl = deleted_tl.borrow();
+        for expected in [101u64, 102, 201, 202, 301, 302, 303, 304, 305, 401, 501] {
+            assert!(dtl.contains(&expected), "expected feature {expected} deleted, got {dtl:?}");
+        }
+        for protected in [1u64, 2, 3, 4, 402] {
+            assert!(!dtl.contains(&protected), "protected feature {protected} must NOT be deleted!");
+        }
+        let dbs = deleted_bodies.borrow();
+        for expected_b in ["Flat3D_R10_H_R1", "Harness_R12_Flat_H_R1_Jacket", "VG95234_Flat_12_H_R1_S_Body", "Flat_12_H_R1_S_Pin1", "Orphaned_Custom_Unfold"] {
+            assert!(dbs.iter().any(|b| b == expected_b), "expected body {expected_b} removed, got {dbs:?}");
+        }
+        for protected_b in ["Flange", "Flat_Plate", "Harness_R1_KIV", "VG95234_P1_Body"] {
+            assert!(!dbs.iter().any(|b| b == protected_b), "protected body {protected_b} must NOT be removed!");
+        }
+
+        // 2) replace_existing=false must merge previous formboard record & failed sleeve pipe must discard orphan sketch
+        let saved_patches: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
+        let sp2 = saved_patches.clone();
+        let orphan_deletes: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
+        let od2 = orphan_deletes.clone();
+        let fail_sk_id: Rc<RefCell<Option<u64>>> = Rc::new(RefCell::new(None));
+        let fs2 = fail_sk_id.clone();
+        let next_id2 = Rc::new(RefCell::new(7000u64));
+        let nid2 = next_id2.clone();
+        let doc2 = json!({
+            "document": {
+                "formboard": {
+                    "run_id": 1,
+                    "sketch": 111,
+                    "flat_3d_bodies": ["Flat3D_R1_PREV"],
+                    "flat_3d_sketches": [112],
+                    "flat_3d_features": [113],
+                    "flat_3d_group": 114
+                },
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "run_id": 1,
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "bundle_od_mm": 3.0,
+                        "measured_len_mm": 120.0,
+                        "route_kind": "auto_spline_3d",
+                        "points": [[0.0, 0.0, 0.0], [120.0, 0.0, 0.0]],
+                        "sleeves": [
+                            { "kind": "heat_shrink", "start_pct": 20.0, "end_pct": 80.0, "wall_thickness_mm": 0.5, "color": "black" }
+                        ]
+                    }
+                }
+            }
+        });
+        let (r2, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(doc2.to_string()),
+                    "storage.patch" => {
+                        sp2.borrow_mut().push(v["patch"].clone());
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    "component.create" => Ok(json!({ "ok": true, "component": 997, "feature": 998 }).to_string()),
+                    "component.activate" => Ok(json!({ "ok": true }).to_string()),
+                    "sketch.create" | "sketch.create3d" => {
+                        let id = { let mut n = nid2.borrow_mut(); *n += 1; *n };
+                        if v["name"].as_str().unwrap_or("").contains("_Shrink_S1_Sk") {
+                            *fs2.borrow_mut() = Some(id);
+                        }
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.line" | "sketch.line3d" | "sketch.spline3d" | "sketch.circle.center" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" => {
+                        let bn = v["body_name"].as_str().unwrap_or("");
+                        if bn.contains("_Shrink_S1") {
+                            return Err(PluginError::CommandFailed(CommandFailure {
+                                command: "solid.pipe".to_string(),
+                                reason: "simulated SMLib sweep failure".to_string(),
+                            }));
+                        }
+                        let fid = { let mut n = nid2.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
+                    }
+                    "timeline.delete" => {
+                        if let Some(arr) = v["features"].as_array() {
+                            for f in arr.iter().filter_map(|x| x.as_u64()) {
+                                od2.borrow_mut().push(f);
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "create-formboard",
+                    &json!({
+                        "harness_id": "H_R1",
+                        "include_all": false,
+                        "replace_existing": false,
+                        "unfold_mode": "both",
+                        "detail_3d_mode": "light",
+                        "export_sc_file": false,
+                        "keep_in_source_doc": true,
+                        "output_mode": "sketch_and_blob"
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        assert!(r2.is_ok(), "create-formboard with merge + sleeve fallback failed: {r2:?}");
+        let bad_sk = fail_sk_id.borrow().expect("heat_shrink sketch must have been attempted");
+        assert!(
+            orphan_deletes.borrow().contains(&bad_sk),
+            "failed sleeve solid.pipe MUST discard orphan sketch {bad_sk}, got {:?}",
+            orphan_deletes.borrow()
+        );
+        let merged_fb = saved_patches
+            .borrow()
+            .iter()
+            .find_map(|p| p.get("formboard").cloned())
+            .expect("formboard patch must be saved");
+        assert!(merged_fb["extra_sketches"].as_array().unwrap().contains(&json!(111)));
+        assert!(merged_fb["flat_3d_bodies"].as_array().unwrap().contains(&json!("Flat3D_R1_PREV")));
+        assert!(merged_fb["flat_3d_features"].as_array().unwrap().contains(&json!(113)));
+        assert!(
+            merged_fb["flat_3d_features"].as_array().unwrap().contains(&json!(998)),
+            "ComponentScope.feature_id (998) MUST be recorded in flat_3d_features: {merged_fb}"
+        );
+        assert!(merged_fb["flat_3d_groups"].as_array().unwrap().contains(&json!(114)));
+
+        // 3) add-sleeve-cover action="delete" must fail loudly when storage.patch fails
+        let doc3 = json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "run_id": 1,
+                        "all_bodies": ["Harness_R1_KIV", "H_R1_Tie_1"],
+                        "owned_features": [10, 20],
+                        "sleeves": [
+                            {
+                                "kind": "ties_only",
+                                "label": "케이블타이",
+                                "bodies": ["H_R1_Tie_1"],
+                                "features": [20],
+                                "sketches": []
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let (r3, _) = host::with_mock_host(
+            move |cmd, _| match cmd {
+                "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                "storage.get" => Ok(doc3.to_string()),
+                "document.inspect" => Ok(json!({ "bodies": ["Harness_R1_KIV"], "timeline": [], "sketches": [] }).to_string()),
+                "storage.patch" => Err(PluginError::CommandFailed(CommandFailure {
+                    command: "storage.patch".to_string(),
+                    reason: "simulated storage write failure".to_string(),
+                })),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || {
+                execute_entry(
+                    "add-sleeve-cover",
+                    &json!({
+                        "action": "delete",
+                        "harness_id": "H_R1",
+                        "sleeve_index": 1
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        assert!(
+            r3.is_err(),
+            "add-sleeve-cover delete MUST propagate storage.patch error instead of silently succeeding!"
+        );
     }
 }

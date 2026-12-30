@@ -12,7 +12,8 @@ use crate::harness_mod::{
     hide_sketches_in_browser, invalid_input, is_preview_mode, load_harness_records, log_msg,
     mm_expr, next_harness_run_id, parse_vec3, push_unique_u64, push_unique_val,
     resolve_eff_strip_lens, resolve_end_termination_mount, resolve_harness_selection,
-    resolve_waypoint, run_cmd, sanitize_dialog_text, save_harness_record_inner, value_to_label,
+    resolve_waypoint, run_cmd, sanitize_dialog_text, save_harness_record_checked,
+    save_harness_record_inner, value_to_label,
     vec_add, vec_dot, vec_len, vec_norm, vec_scale, vec_sub, ResolveContext, ResolvedWaypoint,
 };
 use crate::host::{Level, PluginError};
@@ -168,9 +169,14 @@ pub(crate) fn resolve_corrugated_dims(
     (label, eff_id, outer_od, valley_od, wall, pitch, warn)
 }
 
-fn discard_orphan_sketch(sk_ref: &Value) {
+pub(crate) fn discard_orphan_sketch(sk_ref: &Value) {
     if let Some(sid) = sk_ref.as_u64() {
-        let _ = run_cmd("timeline.delete", json!({ "features": [sid] }));
+        if let Err(e) = run_cmd("timeline.delete", json!({ "features": [sid] })) {
+            log_msg(
+                Level::Warn,
+                &format!("[Harness-Cleanup] 실패 임시 스케치 삭제 경고({sid}): {e:?}"),
+            );
+        }
     }
 }
 
@@ -1321,7 +1327,7 @@ fn remove_sleeve_entries(
     rec: &mut Value,
     remove_indices: &[usize],
     in_preview: bool,
-) -> (usize, usize, Vec<String>) {
+) -> Result<(usize, usize, Vec<String>), PluginError> {
     use std::collections::HashSet;
 
     let sleeves = rec
@@ -1330,7 +1336,7 @@ fn remove_sleeve_entries(
         .cloned()
         .unwrap_or_default();
     if sleeves.is_empty() || remove_indices.is_empty() {
-        return (0, 0, Vec::new());
+        return Ok((0, 0, Vec::new()));
     }
     let rm_set: HashSet<usize> = remove_indices
         .iter()
@@ -1338,7 +1344,7 @@ fn remove_sleeve_entries(
         .filter(|&i| i < sleeves.len())
         .collect();
     if rm_set.is_empty() {
-        return (0, 0, Vec::new());
+        return Ok((0, 0, Vec::new()));
     }
 
     let all_bodies: Vec<String> = rec
@@ -1556,10 +1562,10 @@ fn remove_sleeve_entries(
     rec["owned_features"] = json!(remaining_feats);
     rec["owned_sketches"] = json!(remaining_sks);
     if !in_preview {
-        save_harness_record_inner(hid, rec.clone(), in_preview);
+        save_harness_record_checked(hid, rec.clone(), in_preview)?;
     }
 
-    (rm_set.len(), feats_deleted, if removed_bodies.is_empty() { del_bodies } else { removed_bodies })
+    Ok((rm_set.len(), feats_deleted, if removed_bodies.is_empty() { del_bodies } else { removed_bodies }))
 }
 
 pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, PluginError> {
@@ -1986,7 +1992,7 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             return Err(invalid_input("target_harness", format!("{hid}에 삭제할 보호 피복이 없습니다.")));
         }
         let all_idx: Vec<usize> = (0..sleeves_len).collect();
-        let (del_cnt, feats_del, bodies_del) = remove_sleeve_entries(&hid, &mut rec, &all_idx, in_preview);
+        let (del_cnt, feats_del, bodies_del) = remove_sleeve_entries(&hid, &mut rec, &all_idx, in_preview)?;
         log_msg(
             Level::Info,
             &format!("[Harness-Sleeve] {hid} 보호 피복 전체 삭제 완료: {del_cnt}개 ({feats_del}피처 / {}바디, 부모 전선 유지)", bodies_del.len()),
@@ -2013,7 +2019,7 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             &rec,
             sleeves_len,
         );
-        let (del_cnt, feats_del, bodies_del) = remove_sleeve_entries(&hid, &mut rec, &[target_idx], in_preview);
+        let (del_cnt, feats_del, bodies_del) = remove_sleeve_entries(&hid, &mut rec, &[target_idx], in_preview)?;
         let rem = rec.get("sleeves").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
         log_msg(
             Level::Info,
@@ -2146,7 +2152,7 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
                 .to_string());
             }
         }
-        let (_, fdel, _) = remove_sleeve_entries(&hid, &mut rec, &[target_idx], in_preview);
+        let (_, fdel, _) = remove_sleeve_entries(&hid, &mut rec, &[target_idx], in_preview)?;
         replaced_idx_1based = Some(target_idx + 1);
         replaced_feats_deleted = fdel;
     }

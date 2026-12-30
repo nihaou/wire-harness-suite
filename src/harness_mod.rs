@@ -5805,6 +5805,7 @@ pub(crate) fn resolve_end_termination_mount(
 /// 정상 완료 또는 에러 조기 반환 시 `Drop`에서 반드시 루트 컴포넌트(`0`)를 복원합니다.
 pub(crate) struct ComponentScope {
     pub component_id: Option<Value>,
+    pub feature_id: Option<u64>,
     active: bool,
 }
 
@@ -5813,6 +5814,7 @@ impl ComponentScope {
         if !enabled || in_preview {
             return Self {
                 component_id: None,
+                feature_id: None,
                 active: false,
             };
         }
@@ -5825,12 +5827,14 @@ impl ComponentScope {
                     .get("component")
                     .or_else(|| res.get("id"))
                     .cloned();
+                let fid = res.get("feature").and_then(|v| v.as_u64());
                 log_msg(
                     Level::Info,
                     &format!("[Harness-Component] 독립 컴포넌트 생성·활성화: {name}"),
                 );
                 Self {
                     component_id: cid,
+                    feature_id: fid,
                     active: true,
                 }
             }
@@ -5841,6 +5845,7 @@ impl ComponentScope {
                 );
                 Self {
                     component_id: None,
+                    feature_id: None,
                     active: false,
                 }
             }
@@ -11085,16 +11090,24 @@ pub(crate) fn load_polarity_records() -> serde_json::Map<String, Value> {
 }
 
 pub(crate) fn save_harness_record_inner(harness_id: &str, record: Value, in_preview: bool) {
-    if in_preview {
-        return;
-    }
-    let patch = json!({ "harnesses": { (harness_id): record } });
-    if let Err(e) = run_cmd("storage.patch", json!({ "patch": patch })) {
+    if let Err(e) = save_harness_record_checked(harness_id, record, in_preview) {
         log_msg(
             Level::Warn,
             &format!("[Harness-Storage] storage.patch 경고({harness_id}): {e:?}"),
         );
     }
+}
+
+pub(crate) fn save_harness_record_checked(
+    harness_id: &str,
+    record: Value,
+    in_preview: bool,
+) -> Result<(), PluginError> {
+    if in_preview {
+        return Ok(());
+    }
+    let patch = json!({ "harnesses": { (harness_id): record } });
+    run_cmd("storage.patch", json!({ "patch": patch })).map(|_| ())
 }
 
 fn extract_harness_run_id_from_body_name(body_name: &str) -> Option<String> {

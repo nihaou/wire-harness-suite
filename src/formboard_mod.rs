@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::branch_sleeve_mod::{
     attach_cable_tie_on_frame_tracked, build_panel_grommet_group, build_sleeve_signature_details,
-    build_spiral_end_rings, build_spot_tape_band_group, is_pipe_sleeve_kind,
+    build_spiral_end_rings, build_spot_tape_band_group, discard_orphan_sketch, is_pipe_sleeve_kind,
     load_connector_ports, recommended_sleeve_wall_mm, resolve_corrugated_dims,
     resolve_effective_od_at_pct, resolve_tie_dims, resolve_tie_fracs, route_between_ports_core,
     sleeve_style,
@@ -969,18 +969,57 @@ fn save_stored_formboard(rec: Value, in_preview: bool) {
     let _ = run_cmd("storage.patch", json!({ "patch": { "formboard": rec } }));
 }
 
-/// 기존에 생성된 2D 펼침 스케치(`Formboard_2D_R*`) 및 3D 평면 펼침 솔리드(`Flat3D_R*`)를
-/// 타임라인·바디·그룹에서 깔끔하게 삭제합니다 (2D 스케치 영역 직접 삭제 시 발생하는 `selection.delete` 오류 회피).
+/// 전개도(2D 스케치 / 3D 평면 펼침 / 독립 컴포넌트 / 전개 VG95234)에서 생성된 이름인지 판별합니다.
+/// 사용자 일반 모델(`Flange`, `Flat_Plate`)이나 원본 라이브 하네스(`Harness_R1_KIV`, `VG95234_P1_Body`)는 절대 매칭하지 않습니다.
+fn is_unfolded_artifact_name(nm: &str) -> bool {
+    if nm.starts_with("Formboard_2D_R")
+        || nm.starts_with("Formboard_3D_Flat_R")
+        || nm.starts_with("Flat3D_R")
+        || nm.starts_with("Unfolded_")
+        || nm.starts_with("VG95234_Flat_")
+        || nm.starts_with("VG_Flat_")
+        || nm.starts_with("Flat_H_R")
+        || nm.contains("_Flat_H_R")
+    {
+        return true;
+    }
+    if (nm.starts_with("Harness_R") || nm.starts_with("Harness3D_R")) && nm.contains("_Flat_") {
+        return true;
+    }
+    if let Some(rest) = nm.strip_prefix("Flat_") {
+        let first_is_digit = rest.as_bytes().first().is_some_and(|b| b.is_ascii_digit());
+        if first_is_digit && rest.contains('_') {
+            return true;
+        }
+    }
+    false
+}
+
+/// 기존에 생성된 2D 펼침 스케치(`Formboard_2D_R*`) 및 3D 평면 펼침 솔리드·전개 컴포넌트·VG95234를
+/// 타임라인·스케치·컴포넌트·바디·그룹에서 깔끔하게 삭제합니다 (2D 스케치 영역 직접 삭제 시 발생하는 `selection.delete` 오류 회피).
 fn cleanup_existing_formboard(in_preview: bool) -> (usize, Vec<String>, bool) {
     let stored = load_stored_formboard();
     let mut del_feats: Vec<u64> = Vec::new();
     let mut del_bodies: Vec<String> = Vec::new();
-    let mut group_id: Option<u64> = None;
+    let mut del_comps: Vec<Value> = Vec::new();
+    let mut group_ids: Vec<u64> = Vec::new();
 
     if let Some(ref fb) = stored {
-        group_id = fb.get("flat_3d_group").and_then(|v| v.as_u64());
+        if let Some(gid) = fb.get("flat_3d_group").and_then(|v| v.as_u64()) {
+            push_unique_u64(&mut group_ids, gid);
+        }
+        if let Some(arr) = fb.get("flat_3d_groups").and_then(|v| v.as_array()) {
+            for g in arr.iter().filter_map(|x| x.as_u64()) {
+                push_unique_u64(&mut group_ids, g);
+            }
+        }
         if let Some(sid) = fb.get("sketch").and_then(|v| v.as_u64()) {
             push_unique_u64(&mut del_feats, sid);
+        }
+        if let Some(arr) = fb.get("extra_sketches").and_then(|v| v.as_array()) {
+            for s in arr.iter().filter_map(|x| x.as_u64()) {
+                push_unique_u64(&mut del_feats, s);
+            }
         }
         if let Some(arr) = fb.get("flat_3d_features").and_then(|v| v.as_array()) {
             for f in arr.iter().filter_map(|x| x.as_u64()) {
@@ -1001,13 +1040,41 @@ fn cleanup_existing_formboard(in_preview: bool) -> (usize, Vec<String>, bool) {
         }
     }
 
-    // 레거시(v1.0.7 이하) 전개도까지 함께 정리할 수 있도록 document.inspect 스캔
+    // 레거시 및 v1.4.3+ 전개도(컴포넌트·VG95234_Flat_·*_Flat_H_R*·Flat_<n>_*)까지 함께 정리
     let doc_opt = run_cmd("document.inspect", json!({ "timeline": "summary", "bodies": "names" })).ok();
     if let Some(ref doc) = doc_opt {
+        if let Some(bs) = doc.get("bodies").and_then(|v| v.as_array()) {
+            for b in bs {
+                if let Some(bn) = b.as_str().or_else(|| b.get("name").and_then(|n| n.as_str())) {
+                    if is_unfolded_artifact_name(bn) && !del_bodies.iter().any(|x| x == bn) {
+                        del_bodies.push(bn.to_string());
+                    }
+                }
+            }
+        }
+        let known_bodies: HashSet<String> = del_bodies.iter().cloned().collect();
         if let Some(tl) = doc.get("timeline").and_then(|v| v.as_array()) {
             for item in tl {
                 let nm = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                if nm.starts_with("Formboard_2D_R") || nm.starts_with("Flat3D_R") {
+                let mut hit = is_unfolded_artifact_name(nm);
+                let cb_list: Vec<&str> = item
+                    .get("created_bodies")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+                    .unwrap_or_default();
+                if !hit
+                    && cb_list
+                        .iter()
+                        .any(|b| is_unfolded_artifact_name(b) || known_bodies.contains(*b))
+                {
+                    hit = true;
+                }
+                if hit {
+                    for b in cb_list {
+                        if !del_bodies.iter().any(|x| x == b) {
+                            del_bodies.push(b.to_string());
+                        }
+                    }
                     if let Some(fid) = item.get("id").or_else(|| item.get("feature")).and_then(|v| v.as_u64()) {
                         push_unique_u64(&mut del_feats, fid);
                     }
@@ -1017,39 +1084,58 @@ fn cleanup_existing_formboard(in_preview: bool) -> (usize, Vec<String>, bool) {
         if let Some(sks) = doc.get("sketches").and_then(|v| v.as_array()) {
             for sk in sks {
                 let nm = sk.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                if nm.starts_with("Formboard_2D_R") || nm.starts_with("Flat3D_R") {
+                if is_unfolded_artifact_name(nm) {
                     if let Some(sid) = sk.get("id").or_else(|| sk.get("sketch")).and_then(|v| v.as_u64()) {
                         push_unique_u64(&mut del_feats, sid);
                     }
                 }
             }
         }
-        if let Some(bs) = doc.get("bodies").and_then(|v| v.as_array()) {
-            for b in bs {
-                if let Some(bn) = b.as_str().or_else(|| b.get("name").and_then(|n| n.as_str())) {
-                    if bn.starts_with("Flat3D_R") && !del_bodies.iter().any(|x| x == bn) {
-                        del_bodies.push(bn.to_string());
+        if let Some(comps) = doc.get("components").and_then(|v| v.as_array()) {
+            for comp in comps {
+                let nm = comp.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if is_unfolded_artifact_name(nm) {
+                    if let Some(fid) = comp.get("feature").and_then(|v| v.as_u64()) {
+                        push_unique_u64(&mut del_feats, fid);
+                    } else if let Some(cid) = comp.get("component").or_else(|| comp.get("id")) {
+                        push_unique_val(&mut del_comps, cid);
                     }
                 }
             }
         }
     }
 
-    let had_any = stored.is_some() || !del_feats.is_empty() || !del_bodies.is_empty();
+    let had_any = stored.is_some()
+        || !del_feats.is_empty()
+        || !del_bodies.is_empty()
+        || !del_comps.is_empty();
     if !had_any {
         return (0, Vec::new(), false);
     }
 
-    if let Some(gid) = group_id {
+    for gid in group_ids {
         let _ = run_cmd("browser.ungroup", json!({ "group": gid }));
     }
 
     let mut feats_deleted = 0usize;
+    for cid in &del_comps {
+        match run_cmd("component.delete", json!({ "component": cid })) {
+            Ok(_) => feats_deleted += 1,
+            Err(e) => log_msg(
+                Level::Warn,
+                &format!("[Harness-Formboard] 전개 컴포넌트 삭제 경고({cid}): {e:?}"),
+            ),
+        }
+    }
     if !del_feats.is_empty() {
         del_feats.sort_unstable();
         del_feats.reverse();
-        if run_cmd("timeline.delete", json!({ "features": del_feats })).is_ok() {
-            feats_deleted = del_feats.len();
+        match run_cmd("timeline.delete", json!({ "features": del_feats })) {
+            Ok(_) => feats_deleted += del_feats.len(),
+            Err(e) => log_msg(
+                Level::Warn,
+                &format!("[Harness-Formboard] 전개 타임라인 삭제 경고({}개): {e:?}", del_feats.len()),
+            ),
         }
     }
 
@@ -1073,8 +1159,14 @@ fn cleanup_existing_formboard(in_preview: bool) -> (usize, Vec<String>, bool) {
             None if feats_deleted == 0 => del_bodies.clone(),
             None => Vec::new(),
         };
-        if !survivors.is_empty() && run_cmd("solid.remove", json!({ "bodies": survivors })).is_ok() {
-            removed_bodies = survivors;
+        if !survivors.is_empty() {
+            match run_cmd("solid.remove", json!({ "bodies": survivors })) {
+                Ok(_) => removed_bodies = survivors,
+                Err(e) => log_msg(
+                    Level::Warn,
+                    &format!("[Harness-Formboard] 전개 잔여 바디 삭제 경고({}개): {e:?}", survivors.len()),
+                ),
+            }
         }
     }
 
@@ -2371,14 +2463,20 @@ fn build_unfolded_sleeves_on_curve(
         *calls_used += 1;
         let fin_r = run_cmd("sketch.finish", json!({}));
         *calls_used += 1;
-        let (Ok(crv), Ok(fin)) = (draw_r, fin_r) else { continue };
         if sk_ref.is_string() {
-            if let Some(id) = extract_scalar_sketch_ref(&fin).filter(|v| v.is_number()) {
-                sk_ref = id;
+            if let Ok(ref fin) = fin_r {
+                if let Some(id) = extract_scalar_sketch_ref(fin).filter(|v| v.is_number()) {
+                    sk_ref = id;
+                }
             }
         }
+        let (Ok(crv), Ok(_fin)) = (draw_r, fin_r) else {
+            discard_orphan_sketch(&sk_ref);
+            continue;
+        };
         let curves = extract_created_curves_3d(&crv);
         if curves.is_empty() {
+            discard_orphan_sketch(&sk_ref);
             continue;
         }
         let Ok(pr) = run_cmd(
@@ -2406,6 +2504,7 @@ fn build_unfolded_sleeves_on_curve(
                 }),
             )
         }) else {
+            discard_orphan_sketch(&sk_ref);
             continue;
         };
         *calls_used += 1;
@@ -2747,18 +2846,20 @@ fn build_3d_flat_unfolded_solids(
             calls_used += 1;
             let fin_res = run_cmd("sketch.finish", json!({}));
             calls_used += 1;
-            let (Ok(crv), Ok(fin)) = (draw_res, fin_res) else { continue };
             if sk_ref.is_string() {
-                if let Some(id) = extract_scalar_sketch_ref(&fin).filter(|v| v.is_number()) {
-                    sk_ref = id;
+                if let Ok(ref fin) = fin_res {
+                    if let Some(id) = extract_scalar_sketch_ref(fin).filter(|v| v.is_number()) {
+                        sk_ref = id;
+                    }
                 }
             }
-            if let Some(sid) = sk_ref.as_u64() {
-                push_unique_u64(&mut created_features, sid);
-            }
-            push_unique_val(&mut created_sketches, &sk_ref);
+            let (Ok(crv), Ok(_fin)) = (draw_res, fin_res) else {
+                discard_orphan_sketch(&sk_ref);
+                continue;
+            };
             let curves = extract_created_curves_3d(&crv);
             if curves.is_empty() {
+                discard_orphan_sketch(&sk_ref);
                 continue;
             }
             let req_body = format!("Flat3D_R{run_id}_{}", it.harness_id);
@@ -2774,6 +2875,10 @@ fn build_3d_flat_unfolded_solids(
                 }),
             ) {
                 calls_used += 1;
+                if let Some(sid) = sk_ref.as_u64() {
+                    push_unique_u64(&mut created_features, sid);
+                }
+                push_unique_val(&mut created_sketches, &sk_ref);
                 if let Some(fid) = pr.get("feature").and_then(|v| v.as_u64()) {
                     push_unique_u64(&mut created_features, fid);
                 }
@@ -2792,6 +2897,8 @@ fn build_3d_flat_unfolded_solids(
                 let _ = run_cmd("appearance.assign", json!({ "bodies": [&actual], "color": col }));
                 calls_used += 1;
                 created_bodies.push(actual);
+            } else {
+                discard_orphan_sketch(&sk_ref);
             }
         }
 
@@ -2834,7 +2941,12 @@ fn delete_temp_unfolded_items(del_feats: &[u64], del_bodies: &[String]) {
         let mut sorted = del_feats.to_vec();
         sorted.sort_unstable();
         sorted.reverse();
-        let _ = run_cmd("timeline.delete", json!({ "features": sorted }));
+        if let Err(e) = run_cmd("timeline.delete", json!({ "features": sorted })) {
+            log_msg(
+                Level::Warn,
+                &format!("[Harness-Formboard] 임시 전개 피처 삭제 경고({}개): {e:?}", sorted.len()),
+            );
+        }
     }
     if !del_bodies.is_empty() {
         let live_set: Option<HashSet<String>> =
@@ -2861,7 +2973,12 @@ fn delete_temp_unfolded_items(del_feats: &[u64], del_bodies: &[String]) {
             None => Vec::new(),
         };
         if !survivors.is_empty() {
-            let _ = run_cmd("solid.remove", json!({ "bodies": survivors }));
+            if let Err(e) = run_cmd("solid.remove", json!({ "bodies": survivors })) {
+                log_msg(
+                    Level::Warn,
+                    &format!("[Harness-Formboard] 임시 전개 바디 삭제 경고({}개): {e:?}", survivors.len()),
+                );
+            }
         }
     }
 }
@@ -2876,15 +2993,17 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
         if !had {
             return Err(invalid_input("action", "삭제할 전개도 스케치나 3D 펼침 바디가 없습니다."));
         }
+        let ext_note = "이전에 저장된 외부 2D 파일(harness_unfolded.svg/html/dxf)은 전개도를 다시 생성하면 최신 피복·타이 상태로 갱신됩니다.";
         log_msg(
             Level::Info,
-            &format!("[Harness-Formboard] 전개도 완전 삭제 완료 ({fdel}피처/스케치, {}바디 정리)", bdel.len()),
+            &format!("[Harness-Formboard] 전개도 완전 삭제 완료 ({fdel}피처/스케치, {}바디 정리) | {ext_note}", bdel.len()),
         );
         return Ok(json!({
             "status": "ok",
             "mode": "delete_formboard",
             "deleted_features_count": fdel,
-            "removed_bodies": bdel
+            "removed_bodies": bdel,
+            "note": ext_note
         })
         .to_string());
     }
@@ -3088,7 +3207,7 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
             format!("Unfolded_All_R{run_id}")
         };
 
-        let (comp_id_opt, fb, fsk, ff, fg, skipped) = {
+        let (comp_id_opt, comp_feat_opt, fb, fsk, ff, fg, skipped) = {
             let scope = ComponentScope::enter(true, &comp_name, in_preview);
             let res = build_3d_flat_unfolded_solids(
                 &segs,
@@ -3102,12 +3221,16 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
                 p.keep_in_source_doc,
             );
             let cid = scope.component_id.clone();
+            let cfid = scope.feature_id;
             drop(scope);
-            (cid, res.0, res.1, res.2, res.3, res.4)
+            (cid, cfid, res.0, res.1, res.2, res.3, res.4)
         };
         flat_3d_bodies = fb;
         flat_3d_sketches = fsk;
         flat_3d_features = ff;
+        if let Some(cfid) = comp_feat_opt {
+            push_unique_u64(&mut flat_3d_features, cfid);
+        }
         flat_3d_group = fg;
         flat_3d_skipped = skipped;
 
@@ -3185,16 +3308,67 @@ pub(crate) fn execute_formboard(params: &str) -> Result<String, PluginError> {
         }
     }
 
-    // 생성된 전개도 메타데이터 저장 (원본 문서에 2D 스케치나 3D 전개 바디가 실제로 남아 있는 경우만)
+    // 생성된 전개도 메타데이터 저장 (replace_existing=false 시 이전 기록을 병합해 누락·고아 ID 방지)
     if !in_preview && (sketch_ref.is_some() || (kept_in_source_doc && !flat_3d_bodies.is_empty())) {
+        let mut eff_sketch = sketch_ref.clone();
+        let mut extra_sketches: Vec<Value> = Vec::new();
+        let mut merged_bodies = if kept_in_source_doc { flat_3d_bodies.clone() } else { Vec::new() };
+        let mut merged_sketches = if kept_in_source_doc { flat_3d_sketches.clone() } else { Vec::new() };
+        let mut merged_features = if kept_in_source_doc { flat_3d_features.clone() } else { Vec::new() };
+        let mut merged_groups: Vec<u64> = flat_3d_group.into_iter().collect();
+
+        if !p.replace_existing {
+            if let Some(prev) = load_stored_formboard() {
+                if let Some(prev_sk) = prev.get("sketch").filter(|v| !v.is_null()) {
+                    if eff_sketch.is_none() {
+                        eff_sketch = Some(prev_sk.clone());
+                    } else if eff_sketch.as_ref() != Some(prev_sk) {
+                        push_unique_val(&mut extra_sketches, prev_sk);
+                    }
+                }
+                if let Some(arr) = prev.get("extra_sketches").and_then(|v| v.as_array()) {
+                    for s in arr {
+                        push_unique_val(&mut extra_sketches, s);
+                    }
+                }
+                if let Some(arr) = prev.get("flat_3d_bodies").and_then(|v| v.as_array()) {
+                    for b in arr.iter().filter_map(|x| x.as_str()) {
+                        if !merged_bodies.iter().any(|x| x == b) {
+                            merged_bodies.push(b.to_string());
+                        }
+                    }
+                }
+                if let Some(arr) = prev.get("flat_3d_sketches").and_then(|v| v.as_array()) {
+                    for s in arr {
+                        push_unique_val(&mut merged_sketches, s);
+                    }
+                }
+                if let Some(arr) = prev.get("flat_3d_features").and_then(|v| v.as_array()) {
+                    for f in arr.iter().filter_map(|x| x.as_u64()) {
+                        push_unique_u64(&mut merged_features, f);
+                    }
+                }
+                if let Some(pg) = prev.get("flat_3d_group").and_then(|v| v.as_u64()) {
+                    push_unique_u64(&mut merged_groups, pg);
+                }
+                if let Some(arr) = prev.get("flat_3d_groups").and_then(|v| v.as_array()) {
+                    for g in arr.iter().filter_map(|x| x.as_u64()) {
+                        push_unique_u64(&mut merged_groups, g);
+                    }
+                }
+            }
+        }
+
         save_stored_formboard(
             json!({
                 "run_id": run_id,
-                "sketch": sketch_ref,
-                "flat_3d_bodies": if kept_in_source_doc { flat_3d_bodies.clone() } else { Vec::new() },
-                "flat_3d_sketches": if kept_in_source_doc { flat_3d_sketches.clone() } else { Vec::new() },
-                "flat_3d_features": if kept_in_source_doc { flat_3d_features.clone() } else { Vec::new() },
-                "flat_3d_group": flat_3d_group,
+                "sketch": eff_sketch,
+                "extra_sketches": extra_sketches,
+                "flat_3d_bodies": merged_bodies,
+                "flat_3d_sketches": merged_sketches,
+                "flat_3d_features": merged_features,
+                "flat_3d_group": merged_groups.first().copied(),
+                "flat_3d_groups": merged_groups,
                 "segment_count": segs.len()
             }),
             in_preview,
