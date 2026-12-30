@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.4.1, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.4.2, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.4.1");
+        assert_eq!(manifest["version"], "1.4.2");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -2542,6 +2542,7 @@ mod tests {
                     "start_pct": 15.0,
                     "end_pct": 85.0,
                     "wall_thickness_mm": 1.5,
+                    "include_ties_on_sleeve": true,
                     "add_ties_pitch_mm": 50.0,
                     "hide_helper_sketches": true
                 });
@@ -9881,6 +9882,7 @@ mod tests {
                         "sleeve_color": "orange",
                         "start_pct": 10.0,
                         "end_pct": 90.0,
+                        "include_ties_on_sleeve": true,
                         "tie_layout_mode": "count",
                         "tie_count": 2,
                         "add_tie_head": true
@@ -10315,5 +10317,253 @@ mod tests {
             },
         );
         res.expect("v1.4.1 run_id collision fix, spiral end rings & marker merge test must pass");
+    }
+
+    #[test]
+    fn test_v142_include_ties_toggle_auto_od_over_sleeve_and_sleek_tie_profile() {
+        use std::collections::BTreeMap;
+
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let slv = manifest["runtime"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "add-sleeve-cover")
+            .unwrap();
+        let props = slv["input_schema"]["properties"].as_object().unwrap();
+        assert_eq!(props["include_ties_on_sleeve"]["default"], json!(false));
+
+        let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "body": "Harness_R1_KIV",
+                        "bundle_od_mm": 8.0,
+                        "route_kind": "auto_spline_3d",
+                        "spline_points": [[0.0, 0.0, 0.0], [200.0, 0.0, 0.0]],
+                        "all_bodies": ["Harness_R1_KIV"],
+                        "owned_features": [101, 102],
+                        "owned_sketches": [101],
+                        "sleeves": []
+                    }
+                },
+                "polarity_harnesses": {}
+            }
+        })));
+
+        // 1) braided_mesh with lingering tie_layout_mode="count", tie_count=4, include_ties_on_sleeve=false => 0 ties
+        let sr1 = saved_doc.clone();
+        let next_sk = Rc::new(RefCell::new(1100u64));
+        let nsk1 = next_sk.clone();
+        let created1: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let cr1 = created1.clone();
+        let (r1, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": true }).to_string()),
+                    "storage.get" => Ok(sr1.borrow().to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    "sketch.create" | "sketch.create3d" => {
+                        let id = { let mut n = nsk1.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.line" | "sketch.line3d" | "sketch.spline3d" | "sketch.spline3d.control_point" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" | "solid.revolve" => {
+                        let bn = v["body_name"].as_str().unwrap_or("").to_string();
+                        cr1.borrow_mut().push(bn.clone());
+                        Ok(json!({ "feature": 1200, "created_bodies": [bn] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "add-sleeve-cover",
+                    &json!({
+                        "action": "add",
+                        "harness_id": "H_R1",
+                        "sleeve_kind": "braided_mesh",
+                        "start_pct": 10.0,
+                        "end_pct": 90.0,
+                        "tie_layout_mode": "count",
+                        "tie_count": 4,
+                        "include_ties_on_sleeve": false
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        let out1: Value = serde_json::from_str(&r1.expect("braided_mesh must succeed")).unwrap();
+        assert_eq!(out1["tie_bodies"].as_array().unwrap().len(), 0);
+        assert!(
+            created1.borrow().iter().all(|b| !b.contains("_Tie")),
+            "include_ties_on_sleeve=false must emit ZERO cable ties, got {:?}",
+            created1.borrow()
+        );
+
+        // 2) Pre-seed braided_mesh (10..90%, OD=10.4mm), then add ties_only across 0..100% (3 ties: 6%, 50%, 94%)
+        saved_doc.borrow_mut()["document"]["harnesses"]["H_R1"]["sleeves"] = json!([
+            {
+                "kind": "braided_mesh",
+                "label": "편조 슬리브",
+                "color": "black",
+                "start_pct": 10.0,
+                "end_pct": 90.0,
+                "od_mm": 10.4,
+                "wall_thickness_mm": 1.2,
+                "include_ties_on_sleeve": false,
+                "tie_layout_mode": "count",
+                "tie_count": 0,
+                "body": "H_R1_Braid_R1",
+                "bodies": ["H_R1_Braid_R1"]
+            }
+        ]);
+        let sr2 = saved_doc.clone();
+        let nsk2 = next_sk.clone();
+        let cur_sk: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+        let csk = cur_sk.clone();
+        let sk_lines: Rc<RefCell<BTreeMap<String, Vec<Value>>>> = Rc::new(RefCell::new(BTreeMap::new()));
+        let skl = sk_lines.clone();
+        let (r2, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": true }).to_string()),
+                    "storage.get" => Ok(sr2.borrow().to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    "sketch.create" | "sketch.create3d" => {
+                        let nm = v["name"].as_str().unwrap_or("").to_string();
+                        *csk.borrow_mut() = nm.clone();
+                        let id = { let mut n = nsk2.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": nm }).to_string())
+                    }
+                    "sketch.line" => {
+                        let nm = csk.borrow().clone();
+                        skl.borrow_mut().entry(nm).or_default().push(v["points"].clone());
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.revolve" | "solid.extrude" => {
+                        Ok(json!({ "feature": 1300, "created_bodies": [v["body_name"]] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "add-sleeve-cover",
+                    &json!({
+                        "action": "add",
+                        "harness_id": "H_R1",
+                        "sleeve_kind": "ties_only",
+                        "start_pct": 0.0,
+                        "end_pct": 100.0,
+                        "tie_layout_mode": "count",
+                        "tie_count": 3,
+                        "tie_width_mm": 4.5,
+                        "tie_thickness_mm": 1.6,
+                        "add_tie_head": true
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        r2.expect("ties_only over braided_mesh must succeed");
+        let lines = sk_lines.borrow();
+        let find_sk = |suffix: &str| {
+            lines
+                .iter()
+                .find(|(k, _)| k.ends_with(suffix))
+                .unwrap_or_else(|| panic!("missing sketch ending with {suffix}; got {:?}", lines.keys().collect::<Vec<_>>()))
+                .1
+                .clone()
+        };
+        let strap1_v = find_sk("_1_StrapSk");
+        let strap2_v = find_sk("_2_StrapSk");
+        let strap3_v = find_sk("_3_StrapSk");
+        let strap1 = strap1_v[0].as_array().unwrap();
+        let strap2 = strap2_v[0].as_array().unwrap();
+        let strap3 = strap3_v[0].as_array().unwrap();
+        // Bare cable (8.0mm) => inner_r = 4.08; braided_mesh (10.4mm) => inner_r = 5.28
+        assert!((strap1[0][0].as_f64().unwrap() - 4.08).abs() < 1e-3, "tie 1 must hug bare cable");
+        assert!((strap2[0][0].as_f64().unwrap() - 5.28).abs() < 1e-3, "tie 2 must hug braided_mesh OD=10.4mm");
+        assert!((strap3[0][0].as_f64().unwrap() - 4.08).abs() < 1e-3, "tie 3 must hug bare cable");
+
+        // Flush-cut latch head embedded firmly inside strap + short tail
+        let head2_v = find_sk("_2_HeadSk");
+        let tail2_v = find_sk("_2_TailSk");
+        let head2_outer = head2_v[0].as_array().unwrap();
+        let tail2 = tail2_v[0].as_array().unwrap();
+        let head_base_r = head2_outer[0][0].as_f64().unwrap();
+        assert!(
+            head_base_r <= 5.28 + 1.6 * 0.35 + 1e-3,
+            "latch head must be embedded into strap (<=5.84), got {head_base_r}"
+        );
+        let head_max_y = head2_outer
+            .iter()
+            .map(|p| p[1].as_f64().unwrap())
+            .fold(f64::NEG_INFINITY, f64::max);
+        let tail_max_y = tail2
+            .iter()
+            .map(|p| p[1].as_f64().unwrap())
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            tail_max_y - head_max_y <= 4.5 * 0.55 + 0.1,
+            "cropped tail must be flush-cut short, protrude={}",
+            tail_max_y - head_max_y
+        );
+
+        // 3) Dialog hook returns only declared schema keys, restores include_ties_on_sleeve=false, and hints auto-OD on ties_only
+        let sr3 = saved_doc.clone();
+        let (dh_res, _) = host::with_mock_host(
+            move |cmd, _| match cmd {
+                "storage.get" => Ok(sr3.borrow().to_string()),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || {
+                let p_rep: Value = serde_json::from_str(&update_dialog_fields(
+                    "add-sleeve-cover",
+                    &json!({
+                        "action": "replace",
+                        "harness_id": "H_R1",
+                        "sleeve_target": "1"
+                    })
+                    .to_string(),
+                )?)
+                .unwrap();
+                for k in p_rep.as_object().unwrap().keys() {
+                    assert!(props.contains_key(k), "dialog_hook key '{k}' not declared in schema");
+                }
+                assert_eq!(p_rep["include_ties_on_sleeve"]["value"], json!(false));
+
+                let p_hint: Value = serde_json::from_str(&update_dialog_fields(
+                    "add-sleeve-cover",
+                    &json!({
+                        "action": "add",
+                        "harness_id": "H_R1",
+                        "sleeve_kind": "ties_only",
+                        "start_pct": 0.0,
+                        "end_pct": 100.0
+                    })
+                    .to_string(),
+                )?)
+                .unwrap();
+                assert!(
+                    p_hint["selected_info"]["value"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("자동 외경 밀착"),
+                    "expected auto-OD hint in {:?}",
+                    p_hint["selected_info"]
+                );
+                Ok::<(), PluginError>(())
+            },
+        );
+        dh_res.expect("v1.4.2 dialog hook checks must pass");
     }
 }

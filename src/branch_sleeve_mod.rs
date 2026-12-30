@@ -50,6 +50,9 @@ struct AddSleeveParams {
     end_pct: f64,
     #[serde(default = "default_sleeve_wall")]
     wall_thickness_mm: f64,
+    /// 파이프형 피복(열수축/편조/주름관/테이프/마커) 적용 시 케이블타이 동시 생성 여부 (기본 false)
+    #[serde(default)]
+    include_ties_on_sleeve: bool,
     /// 타이/스팟테이프 배치 방식: "pitch"(간격 자동) | "count"(개수 직접 지정)
     #[serde(default = "default_tie_layout")]
     tie_layout_mode: String,
@@ -749,6 +752,72 @@ fn resolve_tie_dims(kind: &str, width_mm: f64, thickness_mm: f64) -> (f64, f64) 
     (w, th)
 }
 
+/// 파이프형 피복(케이블타이 동시 생성 토글 대상) 여부
+fn is_pipe_sleeve_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "heat_shrink"
+            | "braided_mesh"
+            | "corrugated_loom"
+            | "tape_wrap"
+            | "marker_white"
+            | "marker_yellow"
+    )
+}
+
+/// 지정 위치(`pct`: 0~100%)에 기존 보호 피복(단독 타이·스팟테이프·패널 그로밋·공통구간 제외)이 덮여 있으면
+/// 가장 큰 외경(mm)을 반환하고, 미피복 구간이면 `base_od`를 반환합니다.
+fn resolve_effective_od_at_pct(
+    sleeves: &[Value],
+    base_od: f64,
+    pct: f64,
+    exclude_idx: Option<usize>,
+) -> f64 {
+    let mut max_od = base_od;
+    for (i, sl) in sleeves.iter().enumerate() {
+        if exclude_idx == Some(i) {
+            continue;
+        }
+        let kind = sl.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        if kind.starts_with("shared_")
+            || matches!(kind, "ties_only" | "spot_tape_pitch" | "panel_grommet")
+        {
+            continue;
+        }
+        let s0 = sl.get("start_pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let s1 = sl.get("end_pct").and_then(|v| v.as_f64()).unwrap_or(100.0);
+        if pct + 1e-4 < s0 || pct - 1e-4 > s1 {
+            continue;
+        }
+        let sl_od = if kind == "spiral_wrap" {
+            let strand_od = (base_od * 0.16).clamp(1.2, 2.6);
+            let r_helix = base_od * 0.5 + (base_od * 0.12).clamp(0.8, 2.0);
+            let geom_od = 2.0 * (r_helix + strand_od * 0.5);
+            sl.get("od_mm")
+                .or_else(|| sl.get("sleeve_od_mm"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(geom_od)
+                .max(geom_od)
+        } else {
+            sl.get("od_mm")
+                .or_else(|| sl.get("sleeve_od_mm"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or_else(|| {
+                    let w = sl
+                        .get("wall_thickness_mm")
+                        .or_else(|| sl.get("wall_mm"))
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(1.2);
+                    base_od + 2.0 * w
+                })
+        };
+        if sl_od.is_finite() && sl_od > max_od {
+            max_od = sl_od;
+        }
+    }
+    max_od
+}
+
 /// 타이/스팟테이프의 구간 내 정규화 위치(0.0~1.0) 목록을 계산합니다.
 fn resolve_tie_fracs(
     span_len: f64,
@@ -902,13 +971,12 @@ fn attach_cable_tie_on_frame_tracked(
     let (ca, sa) = (ang.cos(), ang.sin());
     let r_hat = vec_norm(vec_add(vec_scale(u, ca), vec_scale(v, sa))).unwrap_or(u);
     let t_hat = vec_norm(vec_add(vec_scale(u, -sa), vec_scale(v, ca))).unwrap_or(v);
-    let head_l = (band_w * 1.55).clamp(5.2, 17.0);
-    let head_h = (band_th * 2.25).clamp(2.8, 9.2);
-    let head_w = (band_w * 1.38).clamp(4.2, 19.0);
+    let head_l = (band_w * 1.15).clamp(4.0, 12.0);
+    let head_h = (band_th * 1.65).clamp(2.2, 6.8);
+    let head_w = (band_w * 1.25).clamp(3.8, 16.0);
     let hl_half = head_l * 0.5;
-    let saddle_drop = (inner_r - (inner_r * inner_r - (hl_half * 0.72).powi(2)).max(0.0).sqrt()).min(band_th * 0.45);
-    let head_base_r = (strap_outer_r - band_th * 0.40 - saddle_drop).max(inner_r + 0.02);
-    let ch = (head_h * 0.24).clamp(0.45, 1.5);
+    let head_base_r = (inner_r + band_th * 0.30).max(inner_r + 0.05);
+    let ch = (head_h * 0.24).clamp(0.35, 1.2);
     let top_r = head_base_r + head_h;
 
     let head_sk_name = format!("{label}_HeadSk");
@@ -937,7 +1005,7 @@ fn attach_cable_tie_on_frame_tracked(
             [head_base_r, hl_half * 1.04],
         ];
         let slot_r0 = head_base_r + head_h * 0.38;
-        let slot_r1 = (head_base_r + head_h * 0.72).max(slot_r0 + 0.55);
+        let slot_r1 = (head_base_r + head_h * 0.72).max(slot_r0 + 0.42);
         let slot_y0 = -hl_half * 0.42;
         let slot_y1 = hl_half * 0.42;
         let slot = [
@@ -994,12 +1062,12 @@ fn attach_cable_tie_on_frame_tracked(
         }
     }
 
-    // 3) 헤드 슬롯에서 나오는 쐐기형 테이퍼 마감 꼬리 팁(Tail)
-    let tail_len = (band_w * 1.45).clamp(4.0, 11.0);
-    let tail_t = (band_th * 0.88).clamp(0.85, 3.2);
-    let tail_tip_t = (tail_t * 0.42).max(0.35);
-    let tail_w = (band_w * 0.82).clamp(2.4, 14.0);
-    let tail_r0 = (head_base_r + head_h * 0.38).max(strap_outer_r - 0.15);
+    // 3) 헤드 슬롯에서 나오는 짧은 플러시 컷 마감 꼬리 팁(Tail)
+    let tail_len = (band_w * 0.50).clamp(1.6, 4.5);
+    let tail_t = (band_th * 0.58).clamp(0.55, 2.0);
+    let tail_tip_t = (tail_t * 0.48).max(0.28);
+    let tail_w = (band_w * 0.78).clamp(2.2, 13.0);
+    let tail_r0 = head_base_r + head_h * 0.38;
     let tail_sk_name = format!("{label}_TailSk");
     let tail_body_req = format!("{label}_Tail");
     if let Ok(sk_res) = run_cmd(
@@ -1472,6 +1540,7 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
             "start_pct",
             "end_pct",
             "wall_thickness_mm",
+            "include_ties_on_sleeve",
             "tie_layout_mode",
             "add_ties_pitch_mm",
             "tie_count",
@@ -1563,6 +1632,15 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
                         if tc > 0 {
                             set_both(&mut patch, "tie_count", json!(tc.clamp(1, 50)));
                         }
+                        let k_str = sl.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                        let inc_ties = sl
+                            .get("include_ties_on_sleeve")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or_else(|| {
+                                is_pipe_sleeve_kind(k_str)
+                                    && (pitch >= 5.0 || (lm == "count" && tc > 0))
+                            });
+                        set_both(&mut patch, "include_ties_on_sleeve", json!(inc_ties));
                         let tw = sl.get("tie_width_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
                         set_both(&mut patch, "tie_width_mm", json!(tw.clamp(0.0, 50.0)));
                         let tt = sl.get("tie_thickness_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -1595,6 +1673,23 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
                 format!(" | 주름관: {clbl}(외경 Ø{cod_eff:.1}, P{cp_eff:.1}mm · ⚠ {w})")
             } else {
                 format!(" | 주름관: {clbl}(외경 Ø{cod_eff:.1}, P{cp_eff:.1}mm)")
+            }
+        } else if matches!(cur_kind, "ties_only" | "spot_tape_pitch") && !matches!(action, "delete" | "delete_all") {
+            let s0_ui = vals.get("start_pct").and_then(|v| v.as_f64()).unwrap_or(10.0).clamp(0.0, 99.0);
+            let s1_ui = vals.get("end_pct").and_then(|v| v.as_f64()).unwrap_or(90.0).clamp(s0_ui + 1.0, 100.0);
+            let excl = if action == "replace" { eff_idx_opt } else { None };
+            let mut max_eff = od;
+            for k in 0..=4 {
+                let pct = s0_ui + (s1_ui - s0_ui) * (k as f64 / 4.0);
+                let eff = resolve_effective_od_at_pct(&sleeves, od, pct, excl);
+                if eff > max_eff {
+                    max_eff = eff;
+                }
+            }
+            if max_eff > od + 0.05 {
+                format!(" | 기존 피복 위 자동 외경 밀착(최대 Ø{max_eff:.1}mm)")
+            } else {
+                String::new()
             }
         } else {
             String::new()
@@ -1882,19 +1977,39 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
                 || (old_cs == p.corrugated_spec
                     && (old_cod - p.corrugated_od_mm).abs() < 0.05
                     && (old_cp - p.corrugated_pitch_mm).abs() < 0.05);
+            let old_inc_ties = old_sl
+                .get("include_ties_on_sleeve")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| {
+                    is_pipe_sleeve_kind(old_kind)
+                        && (old_pitch >= 5.0 || (old_lm == "count" && old_tc > 0))
+                });
+            let tie_same = if is_pipe_sleeve_kind(&p.sleeve_kind) {
+                old_inc_ties == p.include_ties_on_sleeve
+                    && (!p.include_ties_on_sleeve
+                        || (old_lm == p.tie_layout_mode
+                            && (old_pitch - p.add_ties_pitch_mm).abs() < 0.05
+                            && (old_lm != "count" || old_tc == p.tie_count)
+                            && (old_tw - p.tie_width_mm).abs() < 0.02
+                            && (old_tt - p.tie_thickness_mm).abs() < 0.02
+                            && old_ah == p.add_tie_head
+                            && (old_ha - p.tie_head_angle_deg).abs() < 0.1))
+            } else {
+                old_lm == p.tie_layout_mode
+                    && (old_pitch - p.add_ties_pitch_mm).abs() < 0.05
+                    && (old_lm != "count" || old_tc == p.tie_count)
+                    && (old_tw - p.tie_width_mm).abs() < 0.02
+                    && (old_tt - p.tie_thickness_mm).abs() < 0.02
+                    && old_ah == p.add_tie_head
+                    && (old_ha - p.tie_head_angle_deg).abs() < 0.1
+            };
             let geom_same = is_shared
                 || (old_kind == p.sleeve_kind
                     && corr_same
                     && (old_s0 - new_lo).abs() < 0.05
                     && (old_s1 - new_hi).abs() < 0.05
                     && (old_wall - new_wall).abs() < 0.02
-                    && old_lm == p.tie_layout_mode
-                    && (old_pitch - p.add_ties_pitch_mm).abs() < 0.05
-                    && (old_lm != "count" || old_tc == p.tie_count)
-                    && (old_tw - p.tie_width_mm).abs() < 0.02
-                    && (old_tt - p.tie_thickness_mm).abs() < 0.02
-                    && old_ah == p.add_tie_head
-                    && (old_ha - p.tie_head_angle_deg).abs() < 0.1);
+                    && tie_same);
             if geom_same {
                 let all_bodies: Vec<String> = rec
                     .get("all_bodies")
@@ -2122,6 +2237,12 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
     let sleeve_body: String;
 
     let mut tie_band_count = 0usize;
+    let mut over_sleeve_count = 0usize;
+    let existing_sleeves: Vec<Value> = rec
+        .get("sleeves")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
     if p.sleeve_kind == "panel_grommet" {
         // 패널 관통 고무 그로밋: 선택 구간 중앙에 이중 플랜지 + 오목 패널홈 넥 + 양단 테이퍼 립
         let (g_bs, g_fs, g_sks) = build_panel_grommet_group(
@@ -2159,10 +2280,15 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             }
             let (origin, _t, u, v) =
                 eval_curve_frame(&span_samples, &span_cum_s, &span_frames, span_total * frac);
+            let global_pct = lo_pct + (hi_pct - lo_pct) * frac;
+            let eff_od = resolve_effective_od_at_pct(&existing_sleeves, base_od, global_pct, None);
+            if eff_od > base_od + 0.05 {
+                over_sleeve_count += 1;
+            }
             let b_nm = format!("{hid}_{tag}_R{run_id}_{}", i + 1);
             if is_tape {
                 let (tbs, tfeats, tsks) = build_spot_tape_band_group(
-                    origin, u, v, base_od, band_w, band_th, color_hex, &b_nm,
+                    origin, u, v, eff_od, band_w, band_th, color_hex, &b_nm,
                 );
                 if !tbs.is_empty() {
                     tie_band_count += 1;
@@ -2178,7 +2304,7 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
                     origin,
                     u,
                     v,
-                    base_od,
+                    eff_od,
                     band_w,
                     band_th,
                     p.add_tie_head,
@@ -2316,15 +2442,19 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             );
         }
 
-        // 선택: 지정 피치/개수로 케이블타이(스트랩 + 잠금 헤드 블록 + 꼬리 팁) 배치 (데이텀 평면 미생성)
+        // 선택: `include_ties_on_sleeve` 토글이 켜진 경우에만 피복 위 케이블타이 동시 생성 (데이텀 평면 미생성)
         let span_len = (s1 - s0).max(0.0);
-        let fracs = resolve_tie_fracs(
-            span_len,
-            &p.tie_layout_mode,
-            p.add_ties_pitch_mm,
-            p.tie_count,
-            None,
-        );
+        let fracs = if p.include_ties_on_sleeve {
+            resolve_tie_fracs(
+                span_len,
+                &p.tie_layout_mode,
+                p.add_ties_pitch_mm,
+                p.tie_count,
+                None,
+            )
+        } else {
+            Vec::new()
+        };
         if !fracs.is_empty() && span_samples.len() >= 2 {
             let (tw, tt) = resolve_tie_dims("ties_only", p.tie_width_mm, p.tie_thickness_mm);
             for (i, frac) in fracs.iter().copied().enumerate() {
@@ -2410,9 +2540,16 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             "start_mm": (s0 * 10.0).round() / 10.0,
             "end_mm": (s1 * 10.0).round() / 10.0,
             "length_mm": ((s1 - s0) * 10.0).round() / 10.0,
+            "include_ties_on_sleeve": is_pipe_sleeve_kind(&p.sleeve_kind) && p.include_ties_on_sleeve,
             "tie_layout_mode": p.tie_layout_mode,
             "add_ties_pitch_mm": p.add_ties_pitch_mm,
-            "tie_count": if p.tie_layout_mode == "count" && p.tie_count > 0 { p.tie_count as usize } else { tie_band_count },
+            "tie_count": if is_pipe_sleeve_kind(&p.sleeve_kind) && !p.include_ties_on_sleeve {
+                0
+            } else if p.tie_layout_mode == "count" && p.tie_count > 0 {
+                p.tie_count as usize
+            } else {
+                tie_band_count
+            },
             "tie_width_mm": p.tie_width_mm,
             "tie_thickness_mm": p.tie_thickness_mm,
             "add_tie_head": p.add_tie_head,
@@ -2434,10 +2571,15 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
     } else {
         String::new()
     };
+    let over_note = if over_sleeve_count > 0 {
+        format!(", 기존 피복 위 밀착 {over_sleeve_count}개")
+    } else {
+        String::new()
+    };
     log_msg(
         Level::Info,
         &format!(
-            "[Harness-Sleeve] {hid}에 {action_lbl}{label_ko}({sleeve_body}, Ø{sleeve_od:.1}mm, {:.1}~{:.1}mm, 길이 {:.1}mm, 타이 {}개) 적용 완료",
+            "[Harness-Sleeve] {hid}에 {action_lbl}{label_ko}({sleeve_body}, Ø{sleeve_od:.1}mm, {:.1}~{:.1}mm, 길이 {:.1}mm, 타이 {}개{over_note}) 적용 완료",
             s0,
             s1,
             s1 - s0,
@@ -3557,6 +3699,13 @@ pub(crate) fn rebuild_sleeves_on_path(
         let tie_layout_mode = sl.get("tie_layout_mode").and_then(|v| v.as_str()).unwrap_or("pitch");
         let saved_pitch_mm = sl.get("add_ties_pitch_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let saved_tie_count = sl.get("tie_count").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let saved_inc_ties = sl
+            .get("include_ties_on_sleeve")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| {
+                is_pipe_sleeve_kind(kind)
+                    && (saved_pitch_mm >= 5.0 || (tie_layout_mode == "count" && saved_tie_count > 0))
+            });
         let saved_tie_w = sl.get("tie_width_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let saved_tie_t = sl.get("tie_thickness_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let saved_add_head = sl.get("add_tie_head").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -3671,10 +3820,12 @@ pub(crate) fn rebuild_sleeves_on_path(
                 }
                 let (origin, _t, u, v) =
                     eval_curve_frame(&span_samples, &span_cum_s, &span_frames, span_total * frac);
+                let global_pct = lo_pct + (hi_pct - lo_pct) * frac;
+                let eff_od = resolve_effective_od_at_pct(old_sleeves, bundle_od, global_pct, Some(idx));
                 let b_nm = format!("{hid}_{tag}_R{run_id}_{}_{}", idx + 1, bi + 1);
                 if is_tape {
                     let (tbs, tfeats, tsks) = build_spot_tape_band_group(
-                        origin, u, v, bundle_od, band_w, band_th, color_hex, &b_nm,
+                        origin, u, v, eff_od, band_w, band_th, color_hex, &b_nm,
                     );
                     if !tbs.is_empty() {
                         rebuilt_tie_count += 1;
@@ -3686,7 +3837,7 @@ pub(crate) fn rebuild_sleeves_on_path(
                     origin,
                     u,
                     v,
-                    bundle_od,
+                    eff_od,
                     band_w,
                     band_th,
                     saved_add_head,
@@ -3786,14 +3937,18 @@ pub(crate) fn rebuild_sleeves_on_path(
             for f in sig_fs { push_unique_u64(&mut sl_feats, f); }
             for s in sig_sks { push_unique_val(&mut sl_sks, &s); }
 
-            // 피복 위 추가 케이블타이도 경로 수정 후 동일한 간격·개수·헤드 디테일로 재생성
-            let fracs = resolve_tie_fracs(
-                (s1 - s0).max(0.0),
-                tie_layout_mode,
-                saved_pitch_mm,
-                saved_tie_count,
-                None,
-            );
+            // 피복 위 추가 케이블타이는 `include_ties_on_sleeve`가 켜진 경우에만 재생성
+            let fracs = if saved_inc_ties {
+                resolve_tie_fracs(
+                    (s1 - s0).max(0.0),
+                    tie_layout_mode,
+                    saved_pitch_mm,
+                    saved_tie_count,
+                    None,
+                )
+            } else {
+                Vec::new()
+            };
             rebuilt_tie_count = 0;
             if !fracs.is_empty() && span_samples.len() >= 2 {
                 let (tw, tt) = resolve_tie_dims("ties_only", saved_tie_w, saved_tie_t);
@@ -3845,9 +4000,16 @@ pub(crate) fn rebuild_sleeves_on_path(
             "start_mm": (s0 * 10.0).round() / 10.0,
             "end_mm": (s1 * 10.0).round() / 10.0,
             "length_mm": ((s1 - s0) * 10.0).round() / 10.0,
+            "include_ties_on_sleeve": is_pipe_sleeve_kind(kind) && saved_inc_ties,
             "tie_layout_mode": tie_layout_mode,
             "add_ties_pitch_mm": saved_pitch_mm,
-            "tie_count": if tie_layout_mode == "count" && saved_tie_count > 0 { saved_tie_count as usize } else { rebuilt_tie_count },
+            "tie_count": if is_pipe_sleeve_kind(kind) && !saved_inc_ties {
+                0
+            } else if tie_layout_mode == "count" && saved_tie_count > 0 {
+                saved_tie_count as usize
+            } else {
+                rebuilt_tie_count
+            },
             "tie_width_mm": saved_tie_w,
             "tie_thickness_mm": saved_tie_t,
             "add_tie_head": saved_add_head,
