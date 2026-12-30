@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.3.7, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.3.8, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.3.7");
+        assert_eq!(manifest["version"], "1.3.8");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -2526,7 +2526,7 @@ mod tests {
                     "sketch.line3d" | "sketch.line" | "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.circle.center" => Ok(json!({ "curves": ["w1"] }).to_string()),
                     "sketch.finish" => Ok(json!({ "profiles": 2 }).to_string()),
                     "construct.plane.along_path" => Ok(json!({ "feature": 850, "name": v["name"] }).to_string()),
-                    "solid.pipe" | "solid.extrude" => Ok(json!({ "feature": 860, "created_bodies": [v["body_name"]] }).to_string()),
+                    "solid.pipe" | "solid.extrude" | "solid.revolve" => Ok(json!({ "feature": 860, "created_bodies": [v["body_name"]] }).to_string()),
                     "appearance.assign" => Ok(json!({ "ok": true }).to_string()),
                     "browser.visibility" => Ok(json!({ "visible": false }).to_string()),
                     "storage.patch" => Ok(json!({ "ok": true }).to_string()),
@@ -2537,6 +2537,8 @@ mod tests {
                 let params = json!({
                     "harness_id": "H_R1",
                     "sleeve_kind": "corrugated_loom",
+                    "corrugated_spec": "manual",
+                    "corrugated_od_mm": 11.0,
                     "start_pct": 15.0,
                     "end_pct": 85.0,
                     "wall_thickness_mm": 1.5,
@@ -9421,7 +9423,7 @@ mod tests {
                         pcs.borrow_mut().push(bn.clone());
                         Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
                     }
-                    "solid.extrude" => {
+                    "solid.extrude" | "solid.revolve" => {
                         let fid = { let mut f = nfeat.borrow_mut(); *f += 1; *f };
                         let bn = v["body_name"].as_str().unwrap_or("").to_string();
                         ecs.borrow_mut().push(bn.clone());
@@ -9736,5 +9738,198 @@ mod tests {
             },
         );
         res.expect("v1.3.7 orphan DRC & marker sphere cleanup test must pass");
+    }
+
+    #[test]
+    fn test_v138_corrugated_ks_specs_manual_od_and_realistic_cable_tie() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let slv_entry = manifest["runtime"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "add-sleeve-cover")
+            .unwrap();
+        let declared_props: HashSet<String> = slv_entry["input_schema"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        for req in ["corrugated_spec", "corrugated_od_mm", "corrugated_pitch_mm"] {
+            assert!(declared_props.contains(req), "add-sleeve-cover missing {req}");
+        }
+
+        let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({ "document": { "harnesses": {}, "connectors": {} } })));
+        let sr = saved_doc.clone();
+        let next_sk = Rc::new(RefCell::new(1600u64));
+        let nsk = next_sk.clone();
+        let next_ft = Rc::new(RefCell::new(2600u64));
+        let nft = next_ft.clone();
+        let rev_calls: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let rcs = rev_calls.clone();
+        let ext_calls: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let ecs = ext_calls.clone();
+        let app_colors: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let acs = app_colors.clone();
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "model.faces" => Ok(json!({ "body": "Box", "faces": [] }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": ["Box"], "timeline": [], "sketches": [] }).to_string()),
+                    "storage.get" => Ok(sr.borrow().to_string()),
+                    "storage.patch" => {
+                        if let Some(hm) = v.pointer("/patch/harnesses").and_then(|x| x.as_object()) {
+                            let mut d = sr.borrow_mut();
+                            for (k, val) in hm {
+                                d["document"]["harnesses"][k] = val.clone();
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "sketch.create" | "sketch.create3d" => {
+                        let id = { let mut n = nsk.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" | "sketch.line" | "sketch.circle.center" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" => {
+                        let fid = { let mut f = nft.borrow_mut(); *f += 1; *f };
+                        Ok(json!({ "feature": fid, "created_bodies": [v["body_name"]] }).to_string())
+                    }
+                    "solid.revolve" => {
+                        let fid = { let mut f = nft.borrow_mut(); *f += 1; *f };
+                        let bn = v["body_name"].as_str().unwrap_or("").to_string();
+                        assert_eq!(v["axis"], json!("y"));
+                        assert_eq!(v["angle"], json!("360.0000 deg"));
+                        assert_eq!(v["convention"], json!("sketch_normal"));
+                        rcs.borrow_mut().push(bn.clone());
+                        Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
+                    }
+                    "solid.extrude" => {
+                        let fid = { let mut f = nft.borrow_mut(); *f += 1; *f };
+                        let bn = v["body_name"].as_str().unwrap_or("").to_string();
+                        ecs.borrow_mut().push(bn.clone());
+                        Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
+                    }
+                    "appearance.assign" => {
+                        acs.borrow_mut().push(v["color"].as_str().unwrap_or("").to_string());
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                let h: Value = serde_json::from_str(&execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "type": "vertex", "body": "Box", "point": [0.0, 0.0, 10.0] },
+                            { "type": "vertex", "body": "Box", "point": [120.0, 0.0, 10.0] }
+                        ],
+                        "wire_spec": "kiv_10sq",
+                        "wire_count": 1,
+                        "strip_jacket": false
+                    })
+                    .to_string(),
+                )?)
+                .unwrap();
+                let hid = h["harness_id"].as_str().unwrap().to_string();
+
+                // 1) KS C 8454 CD/PF 22 corrugated loom + 2 realistic cable ties
+                rev_calls.borrow_mut().clear();
+                ext_calls.borrow_mut().clear();
+                app_colors.borrow_mut().clear();
+                let r1: Value = serde_json::from_str(&execute_entry(
+                    "add-sleeve-cover",
+                    &json!({
+                        "action": "add",
+                        "harness_id": hid,
+                        "sleeve_kind": "corrugated_loom",
+                        "corrugated_spec": "ks_22",
+                        "sleeve_color": "orange",
+                        "start_pct": 10.0,
+                        "end_pct": 90.0,
+                        "tie_layout_mode": "count",
+                        "tie_count": 2,
+                        "add_tie_head": true
+                    })
+                    .to_string(),
+                )?)
+                .unwrap();
+                assert_eq!(r1["sleeve_kind"], json!("corrugated_loom"));
+                assert!((r1["sleeve_od_mm"].as_f64().unwrap() - 27.5).abs() < 0.05, "KS C 8454 CD/PF 22 OD must be 27.5mm");
+                let rib_revs: Vec<String> = rev_calls.borrow().iter().filter(|b| b.contains("_Rib")).cloned().collect();
+                assert!((10..=60).contains(&rib_revs.len()), "corrugated ribs must be generated via solid.revolve (capped <=60), got {}", rib_revs.len());
+                let tie_revs: Vec<String> = rev_calls.borrow().iter().filter(|b| b.contains("_Tie")).cloned().collect();
+                assert_eq!(tie_revs.len(), 2, "realistic cable-tie straps must use chamfered solid.revolve");
+                let head_exts: Vec<String> = ext_calls.borrow().iter().filter(|b| b.contains("_Head")).cloned().collect();
+                let tail_exts: Vec<String> = ext_calls.borrow().iter().filter(|b| b.contains("_Tail")).cloned().collect();
+                assert_eq!(head_exts.len(), 2);
+                assert_eq!(tail_exts.len(), 2);
+                assert!(app_colors.borrow().iter().any(|c| c == "#f97316"), "corrugated ribs must use selected orange swatch");
+
+                // 2) dialog_hook check: returns only declared keys + live KS hint
+                let hook_raw = update_dialog_fields(
+                    "add-sleeve-cover",
+                    &json!({
+                        "action": "replace",
+                        "harness_id": hid,
+                        "sleeve_target": "1",
+                        "sleeve_kind": "corrugated_loom",
+                        "corrugated_spec": "ks_22"
+                    })
+                    .to_string(),
+                )?;
+                let hv: Value = serde_json::from_str(&hook_raw).unwrap();
+                for k in hv.as_object().unwrap().keys() {
+                    assert!(declared_props.contains(k), "add-sleeve-cover hook returned undeclared key: {k}");
+                }
+                assert_eq!(hv["corrugated_spec"]["value"], json!("ks_22"));
+                assert!(hv["selected_info"]["value"].as_str().unwrap_or("").contains("27.5"));
+
+                // 3) Manual OD corrugated loom (OD=18.5mm) + edit-harness rebuild preserves ribs & manual OD!
+                rev_calls.borrow_mut().clear();
+                let r2: Value = serde_json::from_str(&execute_entry(
+                    "add-sleeve-cover",
+                    &json!({
+                        "action": "replace",
+                        "harness_id": hid,
+                        "sleeve_target": "1",
+                        "sleeve_kind": "corrugated_loom",
+                        "corrugated_spec": "manual",
+                        "corrugated_od_mm": 18.5,
+                        "corrugated_pitch_mm": 8.0,
+                        "sleeve_color": "yellow",
+                        "start_pct": 10.0,
+                        "end_pct": 90.0
+                    })
+                    .to_string(),
+                )?)
+                .unwrap();
+                assert!((r2["sleeve_od_mm"].as_f64().unwrap() - 18.5).abs() < 0.05);
+                let rib_cnt_manual = rev_calls.borrow().iter().filter(|b| b.contains("_Rib")).count();
+                assert!((10..=14).contains(&rib_cnt_manual), "manual pitch=8mm over ~96mm must make ~12 ribs, got {rib_cnt_manual}");
+
+                rev_calls.borrow_mut().clear();
+                let _ed: Value = serde_json::from_str(&execute_entry(
+                    "edit-harness",
+                    &json!({ "harness_id": hid, "wire_spec": "kiv_10sq", "wire_count": 1, "strip_jacket": false }).to_string(),
+                )?)
+                .unwrap();
+                let rib_cnt_rebuilt = rev_calls.borrow().iter().filter(|b| b.contains("_Rib")).count();
+                assert_eq!(rib_cnt_rebuilt, rib_cnt_manual, "rebuild must preserve manual corrugated rib count");
+                let sl_after = saved_doc.borrow()["document"]["harnesses"][&hid]["sleeves"][0].clone();
+                assert_eq!(sl_after["corrugated_spec"], json!("manual"));
+                assert_eq!(sl_after["corrugated_od_mm"], json!(18.5));
+                assert_eq!(sl_after["color"], json!("yellow"));
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("v1.3.8 corrugated KS specs & realistic cable tie test must pass");
     }
 }

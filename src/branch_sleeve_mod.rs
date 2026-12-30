@@ -70,10 +70,216 @@ struct AddSleeveParams {
     /// 케이블타이 잠금 헤드 회전각(°)
     #[serde(default)]
     tie_head_angle_deg: f64,
+    /// 주름관 규격: "auto" | "col_7".."col_15" | "ks_16".."ks_42" | "manual"
+    #[serde(default = "default_auto")]
+    corrugated_spec: String,
+    /// 주름관 외경 수동입력 (mm, corrugated_spec == "manual"일 때 사용, 0=자동)
+    #[serde(default)]
+    corrugated_od_mm: f64,
+    /// 주름관 피치 수동입력 (mm, 0=규격 기본 피치)
+    #[serde(default)]
+    corrugated_pitch_mm: f64,
     #[serde(default = "default_auto")]
     sleeve_color: String,
     #[serde(default)]
     hide_helper_sketches: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CorrugatedSpecDef {
+    id: &'static str,
+    label: &'static str,
+    inner_mm: f64,
+    outer_mm: f64,
+    pitch_mm: f64,
+}
+
+/// 소형 콜게이트 튜브(Ø7~15) + KS C 8454 CD/PF 가요전선관(16~42) 표준 치수 테이블
+const CORRUGATED_SPECS: &[CorrugatedSpecDef] = &[
+    CorrugatedSpecDef { id: "col_7",  label: "콜게이트 Ø7",         inner_mm: 7.3,  outer_mm: 10.7, pitch_mm: 2.5 },
+    CorrugatedSpecDef { id: "col_10", label: "콜게이트 Ø10",        inner_mm: 10.7, outer_mm: 14.1, pitch_mm: 2.7 },
+    CorrugatedSpecDef { id: "col_13", label: "콜게이트 Ø13",        inner_mm: 13.2, outer_mm: 17.5, pitch_mm: 3.5 },
+    CorrugatedSpecDef { id: "col_15", label: "콜게이트 Ø15",        inner_mm: 15.3, outer_mm: 19.5, pitch_mm: 3.8 },
+    CorrugatedSpecDef { id: "ks_16",  label: "KS C 8454 CD/PF 16", inner_mm: 15.2, outer_mm: 21.0, pitch_mm: 4.2 },
+    CorrugatedSpecDef { id: "ks_22",  label: "KS C 8454 CD/PF 22", inner_mm: 20.9, outer_mm: 27.5, pitch_mm: 4.8 },
+    CorrugatedSpecDef { id: "ks_28",  label: "KS C 8454 CD/PF 28", inner_mm: 26.7, outer_mm: 34.0, pitch_mm: 5.2 },
+    CorrugatedSpecDef { id: "ks_36",  label: "KS C 8454 CD/PF 36", inner_mm: 36.0, outer_mm: 42.0, pitch_mm: 5.6 },
+    CorrugatedSpecDef { id: "ks_42",  label: "KS C 8454 CD/PF 42", inner_mm: 42.0, outer_mm: 48.0, pitch_mm: 6.0 },
+];
+
+/// (spec_label, effective_spec_id, outer_od_mm, valley_od_mm, wall_mm, pitch_mm, fit_warn_opt)
+fn resolve_corrugated_dims(
+    spec_id: &str,
+    manual_od_mm: f64,
+    manual_pitch_mm: f64,
+    bundle_od_mm: f64,
+    wall_hint_mm: f64,
+) -> (String, String, f64, f64, f64, f64, Option<String>) {
+    let min_clear_id = bundle_od_mm + 1.6;
+    let wall_fallback = wall_hint_mm.clamp(0.4, 6.0);
+    let mut warn: Option<String> = None;
+
+    let (label, eff_id, outer_od, inner_id, def_pitch) = if spec_id == "manual" && manual_od_mm.is_finite() && manual_od_mm >= 2.0 {
+        let od = manual_od_mm.clamp(2.0, 200.0);
+        let rib_depth = (od * 0.11).clamp(1.0, 4.0);
+        let id = (od - 2.0 * rib_depth).max(bundle_od_mm + 0.6);
+        let p = (od * 0.22).clamp(2.2, 12.0);
+        if od < bundle_od_mm + 1.8 {
+            warn = Some(format!(
+                "수동 외경(Ø{od:.1}mm)이 배선 외경(Ø{bundle_od_mm:.1}mm) 대비 좁습니다."
+            ));
+        }
+        (format!("수동 Ø{od:.1}"), "manual".to_string(), od.max(bundle_od_mm + 1.6), id, p)
+    } else if let Some(d) = CORRUGATED_SPECS.iter().find(|x| x.id == spec_id) {
+        if d.inner_mm < bundle_od_mm + 0.2 {
+            warn = Some(format!(
+                "{}(내경 Ø{:.1}mm)이 배선(Ø{bundle_od_mm:.1}mm)보다 좁아 골 외경을 자동 보정합니다.",
+                d.label, d.inner_mm
+            ));
+        }
+        (d.label.to_string(), d.id.to_string(), d.outer_mm.max(bundle_od_mm + 2.0), d.inner_mm, d.pitch_mm)
+    } else {
+        // auto: 배선 외경 + 여유(1.6mm)를 수용하는 가장 작은 표준 규격 자동 추천
+        let picked = CORRUGATED_SPECS
+            .iter()
+            .find(|x| x.inner_mm >= min_clear_id)
+            .copied();
+        if let Some(d) = picked {
+            (format!("자동→{}", d.label), d.id.to_string(), d.outer_mm, d.inner_mm, d.pitch_mm)
+        } else {
+            let od = (bundle_od_mm + 8.0).clamp(48.0, 200.0);
+            let p = (od * 0.14).clamp(5.5, 12.0);
+            (format!("자동→대형 Ø{od:.1}"), "auto".to_string(), od, bundle_od_mm + 2.0, p)
+        }
+    };
+
+    let pitch = if manual_pitch_mm.is_finite() && manual_pitch_mm >= 1.5 {
+        manual_pitch_mm.clamp(1.5, 50.0)
+    } else {
+        def_pitch
+    };
+    let rib_h = ((outer_od - inner_id) * 0.42).clamp(0.85, 3.8);
+    let valley_od = (outer_od - 2.0 * rib_h).max(bundle_od_mm + 0.8);
+    let wall = ((valley_od - bundle_od_mm) * 0.35).clamp(0.45, wall_fallback.max(1.2));
+    (label, eff_id, outer_od, valley_od, wall, pitch, warn)
+}
+
+/// Bishop 프레임 `(origin, x_dir: u, y_dir: t)`에서 `axis: "y"`(=전선 접선) 주위로 360° 회전해
+/// 데이텀 평면 없이 사다리꼴/챔퍼형 주름관 리브 링을 생성합니다. (최대 60개 자동 피치 보정)
+#[allow(clippy::too_many_arguments)]
+fn build_corrugated_ribs_on_curve(
+    samples: &[[f64; 3]],
+    cum_s: &[f64],
+    frames: &[([f64; 3], [f64; 3], [f64; 3])],
+    span_total: f64,
+    valley_od: f64,
+    outer_od: f64,
+    pitch_mm: f64,
+    color_hex: &str,
+    label_prefix: &str,
+) -> (Vec<String>, Vec<u64>, Vec<Value>, usize) {
+    let mut bodies = Vec::new();
+    let mut feats = Vec::new();
+    let mut sks = Vec::new();
+    if samples.len() < 2 || span_total < 2.0 {
+        return (bodies, feats, sks, 0);
+    }
+    let eff_pitch = pitch_mm.max(1.5).max(span_total / 60.0);
+    let n_ribs = ((span_total / eff_pitch).floor() as usize).clamp(1, 60);
+    let rib_base_w = (eff_pitch * 0.62).clamp(1.2, 16.0);
+    let rib_top_w = (rib_base_w * 0.48).clamp(0.6, 10.0);
+    let rib_mid_w = (rib_base_w * 0.78).clamp(0.9, 13.0);
+    let r_base = (valley_od * 0.5 - 0.12).max(0.4);
+    let r_outer = (outer_od * 0.5).max(r_base + 0.65);
+    let r_sh = r_base + (r_outer - r_base) * 0.76;
+    let mid_r = 0.5 * (r_base + r_outer);
+
+    for i in 0..n_ribs {
+        let s_pos = if n_ribs == 1 {
+            span_total * 0.5
+        } else {
+            let margin = (eff_pitch * 0.45).min(span_total * 0.08);
+            margin + (span_total - 2.0 * margin) * (i as f64) / ((n_ribs - 1) as f64)
+        };
+        let (origin, t_vec, u_vec, _v_vec) = eval_curve_frame(samples, cum_s, frames, s_pos);
+        let sk_name = format!("{label_prefix}_Rib{}Sk", i + 1);
+        let rib_body = format!("{label_prefix}_Rib{}", i + 1);
+        let Ok(sk_res) = run_cmd(
+            "sketch.create",
+            json!({
+                "plane": {
+                    "origin": origin,
+                    "x_dir": u_vec,
+                    "y_dir": t_vec
+                },
+                "name": sk_name
+            }),
+        ) else {
+            continue;
+        };
+        let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
+        // 6각 라운드·사다리꼴 주름 단면 (r, y) — y축(전선 접선 t_vec) 중심 360° 회전
+        let hb = rib_base_w * 0.5;
+        let hm = rib_mid_w * 0.5;
+        let ht = rib_top_w * 0.5;
+        let pts = [
+            [r_base, -hb],
+            [r_sh, -hm],
+            [r_outer, -ht],
+            [r_outer, ht],
+            [r_sh, hm],
+            [r_base, hb],
+        ];
+        let mut ok = true;
+        for k in 0..pts.len() {
+            let a = pts[k];
+            let b = pts[(k + 1) % pts.len()];
+            if run_cmd("sketch.line", json!({ "start": a, "end": b })).is_err() {
+                ok = false;
+                break;
+            }
+        }
+        let fin_res = run_cmd("sketch.finish", json!({}));
+        if !ok {
+            continue;
+        }
+        if let Ok(fin_val) = fin_res {
+            if sk_ref.is_string() {
+                if let Some(id) = extract_scalar_sketch_ref(&fin_val).filter(|v| v.is_number()) {
+                    sk_ref = id;
+                }
+            }
+            if let Ok(rev_res) = run_cmd(
+                "solid.revolve",
+                json!({
+                    "sketch": sk_ref,
+                    "profiles": [{ "point": [mid_r, 0.0] }],
+                    "exact_regions": true,
+                    "axis": "y",
+                    "angle": "360.0000 deg",
+                    "convention": "sketch_normal",
+                    "operation": "new",
+                    "name": rib_body,
+                    "body_name": rib_body
+                }),
+            ) {
+                let actual = rev_res
+                    .get("created_bodies")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&rib_body)
+                    .to_string();
+                let _ = run_cmd("appearance.assign", json!({ "bodies": [&actual], "color": color_hex }));
+                bodies.push(actual);
+                if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut feats, sid); }
+                if let Some(fid) = rev_res.get("feature").and_then(|v| v.as_u64()) { push_unique_u64(&mut feats, fid); }
+                push_unique_val(&mut sks, &sk_ref);
+            }
+        }
+    }
+    let cnt = bodies.len();
+    (bodies, feats, sks, cnt)
 }
 
 fn default_sleeve_action() -> String { "add".to_string() }
@@ -180,7 +386,8 @@ fn resolve_tie_fracs(
     }
 }
 
-/// Bishop 프레임 `(origin, u, v)` 위에서 데이텀 평면 없이 3D 케이블타이(밴드 + 사각 잠금 헤드 블록 + 꼬리 팁)를 생성합니다.
+/// Bishop 프레임 `(origin, u, v)` 위에서 데이텀 평면 없이 사실적인 3D 케이블타이
+/// (챔퍼 스트랩 링 + 모따기 경사 래치 헤드(전면 슬롯 관통 홈) + 쐐기형 테이퍼 꼬리 팁)를 생성합니다.
 #[allow(clippy::too_many_arguments)]
 fn attach_cable_tie_on_frame_tracked(
     origin: [f64; 3],
@@ -198,37 +405,119 @@ fn attach_cable_tie_on_frame_tracked(
     let mut out_feats = Vec::new();
     let mut out_sks = Vec::new();
 
-    // 1) 타이 스트랩(원형 링)
-    let (strap_b, sf, ss) = attach_collar_on_frame_tracked(
-        origin,
-        u,
-        v,
-        inner_od,
-        band_w,
-        band_th,
-        label,
-    )?;
-    let _ = run_cmd("appearance.assign", json!({ "bodies": [&strap_b], "color": color_hex }));
-    out_bodies.push(strap_b);
-    for f in sf { push_unique_u64(&mut out_feats, f); }
-    for s in ss { push_unique_val(&mut out_sks, &s); }
+    // 1) 챔퍼/모따기 성형 타이 스트랩 (y축 = u×v 전선 접선 기준 solid.revolve, 실패 시 collar 폴백)
+    let t_vec = vec_norm([
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ])
+    .unwrap_or([0.0, 0.0, 1.0]);
+    let inner_r = inner_od * 0.5 + 0.08;
+    let strap_outer_r = inner_r + band_th.max(0.45);
+    let chamfer = (band_th * 0.22).min(band_w * 0.16).clamp(0.12, 0.45);
+    let hw = band_w.max(1.0) * 0.5;
+    let mut strap_built = false;
+    let strap_sk_name = format!("{label}_Sk");
+    let strap_body_req = format!("{label}_Collar");
+    if let Ok(sk_res) = run_cmd(
+        "sketch.create",
+        json!({
+            "plane": {
+                "origin": origin,
+                "x_dir": u,
+                "y_dir": t_vec
+            },
+            "name": strap_sk_name
+        }),
+    ) {
+        let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(strap_sk_name));
+        let prof = [
+            [inner_r, -hw],
+            [strap_outer_r - chamfer, -hw],
+            [strap_outer_r, -(hw - chamfer)],
+            [strap_outer_r, hw - chamfer],
+            [strap_outer_r - chamfer, hw],
+            [inner_r, hw],
+        ];
+        let mut ok = true;
+        for k in 0..prof.len() {
+            if run_cmd("sketch.line", json!({ "start": prof[k], "end": prof[(k + 1) % prof.len()] })).is_err() {
+                ok = false;
+                break;
+            }
+        }
+        let fin_res = run_cmd("sketch.finish", json!({}));
+        if ok {
+            if let Ok(fin_val) = fin_res {
+                if sk_ref.is_string() {
+                    if let Some(id) = extract_scalar_sketch_ref(&fin_val).filter(|x| x.is_number()) {
+                        sk_ref = id;
+                    }
+                }
+                if let Ok(rev_res) = run_cmd(
+                    "solid.revolve",
+                    json!({
+                        "sketch": sk_ref,
+                        "profiles": [{ "point": [0.5 * (inner_r + strap_outer_r), 0.0] }],
+                        "exact_regions": true,
+                        "axis": "y",
+                        "angle": "360.0000 deg",
+                        "convention": "sketch_normal",
+                        "operation": "new",
+                        "name": strap_body_req,
+                        "body_name": strap_body_req
+                    }),
+                ) {
+                    let sb = rev_res
+                        .get("created_bodies")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&strap_body_req)
+                        .to_string();
+                    let _ = run_cmd("appearance.assign", json!({ "bodies": [&sb], "color": color_hex }));
+                    out_bodies.push(sb);
+                    if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut out_feats, sid); }
+                    if let Some(fid) = rev_res.get("feature").and_then(|x| x.as_u64()) { push_unique_u64(&mut out_feats, fid); }
+                    push_unique_val(&mut out_sks, &sk_ref);
+                    strap_built = true;
+                }
+            }
+        }
+    }
+    if !strap_built {
+        let (strap_b, sf, ss) = attach_collar_on_frame_tracked(
+            origin,
+            u,
+            v,
+            inner_od,
+            band_w,
+            band_th,
+            label,
+        )?;
+        let _ = run_cmd("appearance.assign", json!({ "bodies": [&strap_b], "color": color_hex }));
+        out_bodies.push(strap_b);
+        for f in sf { push_unique_u64(&mut out_feats, f); }
+        for s in ss { push_unique_val(&mut out_sks, &s); }
+    }
 
     if !add_head {
         return Ok((out_bodies, out_feats, out_sks));
     }
 
-    // 2) 잠금 래치 헤드 블록 + 돌출 꼬리 팁 (Bishop 프레임 회전각 반영, 데이텀 미생성)
+    // 2) 외경 곡률에 밀착된 모따기·경사 래치 헤드 하우징 + 전면 스트랩 관통 슬롯 홈
     let ang = head_angle_deg.to_radians();
     let (ca, sa) = (ang.cos(), ang.sin());
     let r_hat = vec_norm(vec_add(vec_scale(u, ca), vec_scale(v, sa))).unwrap_or(u);
     let t_hat = vec_norm(vec_add(vec_scale(u, -sa), vec_scale(v, ca))).unwrap_or(v);
-    let inner_r = inner_od * 0.5 + 0.1;
-    let strap_outer_r = inner_r + band_th.max(0.4);
-    let head_base_r = (strap_outer_r - band_th * 0.35).max(inner_r + 0.05);
-    let head_l = (band_w * 1.45).clamp(4.8, 16.0);
-    let head_h = (band_th * 2.15).clamp(2.6, 9.0);
-    let head_w = (band_w * 1.32).clamp(4.0, 18.0);
+    let head_l = (band_w * 1.55).clamp(5.2, 17.0);
+    let head_h = (band_th * 2.25).clamp(2.8, 9.2);
+    let head_w = (band_w * 1.38).clamp(4.2, 19.0);
     let hl_half = head_l * 0.5;
+    let saddle_drop = (inner_r - (inner_r * inner_r - (hl_half * 0.72).powi(2)).max(0.0).sqrt()).min(band_th * 0.45);
+    let head_base_r = (strap_outer_r - band_th * 0.40 - saddle_drop).max(inner_r + 0.02);
+    let ch = (head_h * 0.24).clamp(0.45, 1.5);
+    let top_r = head_base_r + head_h;
 
     let head_sk_name = format!("{label}_HeadSk");
     let head_body_req = format!("{label}_Head");
@@ -244,14 +533,42 @@ fn attach_cable_tie_on_frame_tracked(
         }),
     ) {
         let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(head_sk_name));
-        let p0 = [head_base_r, -hl_half];
-        let p1 = [head_base_r + head_h, -hl_half];
-        let p2 = [head_base_r + head_h, hl_half];
-        let p3 = [head_base_r, hl_half];
-        let draw_ok = run_cmd("sketch.line", json!({ "start": p0, "end": p1 })).is_ok()
-            && run_cmd("sketch.line", json!({ "start": p1, "end": p2 })).is_ok()
-            && run_cmd("sketch.line", json!({ "start": p2, "end": p3 })).is_ok()
-            && run_cmd("sketch.line", json!({ "start": p3, "end": p0 })).is_ok();
+        // 8각 모따기 경사 헤드 외곽 + 중앙 스트랩 관통 슬롯 홀
+        let outer = [
+            [head_base_r, -hl_half * 1.06],
+            [head_base_r + head_h * 0.35, -hl_half * 1.06],
+            [top_r - ch, -hl_half * 0.88],
+            [top_r, -hl_half * 0.62],
+            [top_r, hl_half * 0.68],
+            [top_r - ch, hl_half * 0.94],
+            [head_base_r + head_h * 0.32, hl_half * 1.04],
+            [head_base_r, hl_half * 1.04],
+        ];
+        let slot_r0 = head_base_r + head_h * 0.38;
+        let slot_r1 = (head_base_r + head_h * 0.72).max(slot_r0 + 0.55);
+        let slot_y0 = -hl_half * 0.42;
+        let slot_y1 = hl_half * 0.42;
+        let slot = [
+            [slot_r0, slot_y0],
+            [slot_r1, slot_y0],
+            [slot_r1, slot_y1],
+            [slot_r0, slot_y1],
+        ];
+        let mut draw_ok = true;
+        for k in 0..outer.len() {
+            if run_cmd("sketch.line", json!({ "start": outer[k], "end": outer[(k + 1) % outer.len()] })).is_err() {
+                draw_ok = false;
+                break;
+            }
+        }
+        if draw_ok {
+            for k in 0..slot.len() {
+                if run_cmd("sketch.line", json!({ "start": slot[k], "end": slot[(k + 1) % slot.len()] })).is_err() {
+                    draw_ok = false;
+                    break;
+                }
+            }
+        }
         let fin_res = run_cmd("sketch.finish", json!({}));
         if draw_ok {
             if let Ok(fin_val) = fin_res {
@@ -264,7 +581,7 @@ fn attach_cable_tie_on_frame_tracked(
                     "solid.extrude",
                     json!({
                         "sketch": sk_ref,
-                        "profiles": [{ "point": [head_base_r + head_h * 0.5, 0.0] }],
+                        "profiles": [{ "point": [head_base_r + head_h * 0.19, 0.0] }],
                         "exact_regions": true,
                         "distance": mm_expr(head_w),
                         "direction": "symmetric",
@@ -290,11 +607,12 @@ fn attach_cable_tie_on_frame_tracked(
         }
     }
 
-    // 3) 헤드에서 살짝 돌출된 마감 꼬리 팁(Tail)
-    let tail_len = (band_w * 1.30).clamp(3.6, 10.0);
-    let tail_t = (band_th * 0.85).clamp(0.8, 3.2);
-    let tail_w = (band_w * 0.80).clamp(2.4, 14.0);
-    let tail_r0 = (head_base_r + head_h * 0.35).max(strap_outer_r);
+    // 3) 헤드 슬롯에서 나오는 쐐기형 테이퍼 마감 꼬리 팁(Tail)
+    let tail_len = (band_w * 1.45).clamp(4.0, 11.0);
+    let tail_t = (band_th * 0.88).clamp(0.85, 3.2);
+    let tail_tip_t = (tail_t * 0.42).max(0.35);
+    let tail_w = (band_w * 0.82).clamp(2.4, 14.0);
+    let tail_r0 = (head_base_r + head_h * 0.38).max(strap_outer_r - 0.15);
     let tail_sk_name = format!("{label}_TailSk");
     let tail_body_req = format!("{label}_Tail");
     if let Ok(sk_res) = run_cmd(
@@ -309,14 +627,23 @@ fn attach_cable_tie_on_frame_tracked(
         }),
     ) {
         let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(tail_sk_name));
-        let q0 = [tail_r0, hl_half * 0.90];
-        let q1 = [tail_r0 + tail_t, hl_half * 0.90];
-        let q2 = [tail_r0 + tail_t, hl_half + tail_len];
-        let q3 = [tail_r0, hl_half + tail_len];
-        let draw_ok = run_cmd("sketch.line", json!({ "start": q0, "end": q1 })).is_ok()
-            && run_cmd("sketch.line", json!({ "start": q1, "end": q2 })).is_ok()
-            && run_cmd("sketch.line", json!({ "start": q2, "end": q3 })).is_ok()
-            && run_cmd("sketch.line", json!({ "start": q3, "end": q0 })).is_ok();
+        let y_start = hl_half * 0.72;
+        let y_neck = hl_half + tail_len * 0.58;
+        let y_end = hl_half + tail_len;
+        let q = [
+            [tail_r0, y_start],
+            [tail_r0 + tail_t, y_start],
+            [tail_r0 + tail_t * 0.92, y_neck],
+            [tail_r0 + tail_tip_t, y_end],
+            [tail_r0, y_end],
+        ];
+        let mut draw_ok = true;
+        for k in 0..q.len() {
+            if run_cmd("sketch.line", json!({ "start": q[k], "end": q[(k + 1) % q.len()] })).is_err() {
+                draw_ok = false;
+                break;
+            }
+        }
         let fin_res = run_cmd("sketch.finish", json!({}));
         if draw_ok {
             if let Ok(fin_val) = fin_res {
@@ -329,7 +656,7 @@ fn attach_cable_tie_on_frame_tracked(
                     "solid.extrude",
                     json!({
                         "sketch": sk_ref,
-                        "profiles": [{ "point": [tail_r0 + tail_t * 0.5, hl_half + tail_len * 0.5] }],
+                        "profiles": [{ "point": [tail_r0 + tail_t * 0.45, hl_half + tail_len * 0.35] }],
                         "exact_regions": true,
                         "distance": mm_expr(tail_w),
                         "direction": "symmetric",
@@ -751,6 +1078,9 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
     if matches!(action, "delete" | "delete_all") {
         for fk in [
             "sleeve_kind",
+            "corrugated_spec",
+            "corrugated_od_mm",
+            "corrugated_pitch_mm",
             "sleeve_color",
             "start_pct",
             "end_pct",
@@ -854,6 +1184,12 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
                         set_both(&mut patch, "add_tie_head", json!(ah));
                         let ha = sl.get("tie_head_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
                         set_both(&mut patch, "tie_head_angle_deg", json!(ha.clamp(0.0, 360.0)));
+                        let cs = sl.get("corrugated_spec").and_then(|v| v.as_str()).unwrap_or("auto");
+                        set_both(&mut patch, "corrugated_spec", json!(cs));
+                        let cod = sl.get("corrugated_od_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        set_both(&mut patch, "corrugated_od_mm", json!(cod.clamp(0.0, 200.0)));
+                        let cp = sl.get("corrugated_pitch_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        set_both(&mut patch, "corrugated_pitch_mm", json!(cp.clamp(0.0, 50.0)));
                     }
                 }
             }
@@ -861,14 +1197,29 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
             LAST_SLEEVE_LOAD_SIG.with(|c| c.borrow_mut().clear());
         }
 
+        let cur_kind = vals.get("sleeve_kind").and_then(|v| v.as_str()).unwrap_or("heat_shrink");
+        let cur_cspec = vals.get("corrugated_spec").and_then(|v| v.as_str()).unwrap_or("auto");
+        let cur_cod = vals.get("corrugated_od_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let cur_cp = vals.get("corrugated_pitch_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let corr_hint = if cur_kind == "corrugated_loom" && !matches!(action, "delete" | "delete_all") {
+            let (clbl, _, cod_eff, _, _, cp_eff, cwarn) =
+                resolve_corrugated_dims(cur_cspec, cur_cod, cur_cp, od, 1.2);
+            if let Some(w) = cwarn {
+                format!(" | 주름관: {clbl}(외경 Ø{cod_eff:.1}, P{cp_eff:.1}mm · ⚠ {w})")
+            } else {
+                format!(" | 주름관: {clbl}(외경 Ø{cod_eff:.1}, P{cp_eff:.1}mm)")
+            }
+        } else {
+            String::new()
+        };
         let msg = match action {
             "replace" => {
                 if sleeves.is_empty() {
                     format!("{hid} (Ø{od:.1}mm) | 교체할 기존 피복이 없습니다. 먼저 피복을 추가하세요.")
                 } else if let Some(tidx) = eff_idx_opt {
-                    format!("{hid} | 피복 #{} 선택됨 · {sl_summary} → 색상만 바꾸면 형상 재생성 없이 즉시 반영!", tidx + 1)
+                    format!("{hid} | 피복 #{} 선택됨 · {sl_summary}{corr_hint} → 색상만 바꾸면 즉시 반영!", tidx + 1)
                 } else {
-                    format!("{hid} | {sl_summary} → 교체할 피복 선택 후 [피복 적용]")
+                    format!("{hid} | {sl_summary}{corr_hint} → 교체할 피복 선택 후 [피복 적용]")
                 }
             }
             "delete" => {
@@ -887,7 +1238,7 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
                     format!("{hid} | {sl_summary} 전체 삭제 준비 (부모 전선·단자는 그대로 유지)")
                 }
             }
-            _ => format!("선택됨: {hid} (Ø{od:.1}mm, {len:.0}mm) | {sl_summary}"),
+            _ => format!("선택됨: {hid} (Ø{od:.1}mm, {len:.0}mm) | {sl_summary}{corr_hint}"),
         };
         patch.insert(
             "selected_info".to_string(),
@@ -1133,12 +1484,20 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             let old_tt = old_sl.get("tie_thickness_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let old_ah = old_sl.get("add_tie_head").and_then(|v| v.as_bool()).unwrap_or(true);
             let old_ha = old_sl.get("tie_head_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let old_cs = old_sl.get("corrugated_spec").and_then(|v| v.as_str()).unwrap_or("auto");
+            let old_cod = old_sl.get("corrugated_od_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let old_cp = old_sl.get("corrugated_pitch_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let new_lo = p.start_pct.clamp(0.0, 99.0);
             let new_hi = p.end_pct.clamp(new_lo + 1.0, 100.0);
             let new_wall = p.wall_thickness_mm.clamp(0.2, 10.0);
             let is_shared = old_kind.starts_with("shared_");
+            let corr_same = p.sleeve_kind != "corrugated_loom"
+                || (old_cs == p.corrugated_spec
+                    && (old_cod - p.corrugated_od_mm).abs() < 0.05
+                    && (old_cp - p.corrugated_pitch_mm).abs() < 0.05);
             let geom_same = is_shared
                 || (old_kind == p.sleeve_kind
+                    && corr_same
                     && (old_s0 - new_lo).abs() < 0.05
                     && (old_s1 - new_hi).abs() < 0.05
                     && (old_wall - new_wall).abs() < 0.02
@@ -1230,8 +1589,30 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
     }
 
     let base_od = rec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(8.0);
-    let wall = p.wall_thickness_mm.clamp(0.2, 10.0);
-    let sleeve_od = base_od + 2.0 * wall;
+    let mut wall = p.wall_thickness_mm.clamp(0.2, 10.0);
+    let mut sleeve_od = base_od + 2.0 * wall;
+    let mut pipe_od = sleeve_od;
+    let mut corr_pitch_eff = 0.0_f64;
+    let mut corr_spec_label = String::new();
+    let mut corr_spec_eff = p.corrugated_spec.clone();
+    if p.sleeve_kind == "corrugated_loom" {
+        let (clbl, cid, cod_eff, valley_od, cwall, cp_eff, cwarn) = resolve_corrugated_dims(
+            &p.corrugated_spec,
+            p.corrugated_od_mm,
+            p.corrugated_pitch_mm,
+            base_od,
+            wall,
+        );
+        if let Some(w) = cwarn {
+            log_msg(Level::Warn, &format!("[Harness-Loom] {w}"));
+        }
+        corr_spec_label = clbl;
+        corr_spec_eff = cid;
+        sleeve_od = cod_eff;
+        pipe_od = valley_od;
+        wall = cwall;
+        corr_pitch_eff = cp_eff;
+    }
     let (tag, default_color_hex, label_ko) = sleeve_style(&p.sleeve_kind);
     let color_hex = crate::specs::resolve_swatch_color_hex(&p.sleeve_color).unwrap_or(default_color_hex);
     let run_id = next_harness_run_id();
@@ -1476,7 +1857,7 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             json!({
                 "path_sketch": sk_ref,
                 "path": curves,
-                "diameter": mm_expr(sleeve_od),
+                "diameter": mm_expr(pipe_od),
                 "wall": mm_expr(wall),
                 "operation": "new",
                 "name": format!("{req_body} Pipe"),
@@ -1489,7 +1870,7 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
                 log_msg(
                     Level::Warn,
                     &format!(
-                        "[Harness-Sleeve] 중공 피복 스윕 실패({hollow_err:?}) -> 외경(Ø{sleeve_od:.2}mm) 솔리드 피복으로 자동 전환합니다."
+                        "[Harness-Sleeve] 중공 피복 스윕 실패({hollow_err:?}) -> 외경(Ø{pipe_od:.2}mm) 솔리드 피복으로 자동 전환합니다."
                     ),
                 );
                 run_cmd(
@@ -1497,7 +1878,7 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
                     json!({
                         "path_sketch": sk_ref,
                         "path": curves,
-                        "diameter": mm_expr(sleeve_od),
+                        "diameter": mm_expr(pipe_od),
                         "operation": "new",
                         "name": format!("{req_body} Pipe"),
                         "body_name": req_body
@@ -1517,6 +1898,30 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
         new_bodies.push(sleeve_body.clone());
         if let Some(fid) = pipe_res.get("feature").and_then(|v| v.as_u64()) {
             push_unique_u64(&mut new_feats, fid);
+        }
+
+        // v1.3.8: 주름관 선택 시 골 파이프 위에 사다리꼴·챔퍼 3D 주름 리브(`solid.revolve`, 최대 60개 자동 피치) 생성
+        if p.sleeve_kind == "corrugated_loom" && span_samples.len() >= 2 {
+            let (rib_bs, rib_fs, rib_sks, rib_cnt) = build_corrugated_ribs_on_curve(
+                &span_samples,
+                &span_cum_s,
+                &span_frames,
+                span_total,
+                pipe_od,
+                sleeve_od,
+                corr_pitch_eff,
+                color_hex,
+                &sleeve_body,
+            );
+            for b in rib_bs { new_bodies.push(b); }
+            for f in rib_fs { push_unique_u64(&mut new_feats, f); }
+            for s in rib_sks { push_unique_val(&mut new_sketches, &s); }
+            log_msg(
+                Level::Info,
+                &format!(
+                    "[Harness-Loom] {hid} 주름관 형상 적용: {corr_spec_label} | 외경 Ø{sleeve_od:.1}mm / 골 Ø{pipe_od:.1}mm | 피치 {corr_pitch_eff:.1}mm | 리브 {rib_cnt}개"
+                ),
+            );
         }
 
         // 선택: 지정 피치/개수로 케이블타이(스트랩 + 잠금 헤드 블록 + 꼬리 팁) 배치 (데이텀 평면 미생성)
@@ -1619,7 +2024,11 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             "tie_width_mm": p.tie_width_mm,
             "tie_thickness_mm": p.tie_thickness_mm,
             "add_tie_head": p.add_tie_head,
-            "tie_head_angle_deg": p.tie_head_angle_deg
+            "tie_head_angle_deg": p.tie_head_angle_deg,
+            "corrugated_spec": if p.sleeve_kind == "corrugated_loom" { corr_spec_eff.clone() } else { p.corrugated_spec.clone() },
+            "corrugated_od_mm": p.corrugated_od_mm,
+            "corrugated_pitch_mm": p.corrugated_pitch_mm,
+            "valley_od_mm": pipe_od
         }));
         rec["all_bodies"] = json!(all_bodies);
         rec["owned_features"] = json!(owned_feats);
@@ -2760,6 +3169,9 @@ pub(crate) fn rebuild_sleeves_on_path(
         let saved_tie_t = sl.get("tie_thickness_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let saved_add_head = sl.get("add_tie_head").and_then(|v| v.as_bool()).unwrap_or(true);
         let saved_head_ang = sl.get("tie_head_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let saved_corr_spec = sl.get("corrugated_spec").and_then(|v| v.as_str()).unwrap_or("auto");
+        let saved_corr_od = sl.get("corrugated_od_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let saved_corr_pitch = sl.get("corrugated_pitch_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
 
         let s0 = total_len * (lo_pct / 100.0);
         let s1 = total_len * (hi_pct / 100.0);
@@ -2774,7 +3186,24 @@ pub(crate) fn rebuild_sleeves_on_path(
         if span_pts.len() < 2 {
             continue;
         }
-        let sleeve_od = bundle_od + 2.0 * wall;
+        let mut eff_wall = wall;
+        let mut sleeve_od = bundle_od + 2.0 * eff_wall;
+        let mut pipe_od = sleeve_od;
+        let mut corr_pitch_eff = 0.0_f64;
+        if kind == "corrugated_loom" {
+            let (_clbl, _cid, cod_eff, valley_od, cwall, cp_eff, _cwarn) = resolve_corrugated_dims(
+                saved_corr_spec,
+                saved_corr_od,
+                saved_corr_pitch,
+                bundle_od,
+                eff_wall,
+            );
+            sleeve_od = cod_eff;
+            pipe_od = valley_od;
+            eff_wall = cwall;
+            corr_pitch_eff = cp_eff;
+        }
+        let wall = eff_wall;
         let span_kind = if use_ctrl_spline { "control_spline_3d" } else { "auto_spline_3d" };
         let (span_samples, span_cum_s) = sample_centerline_for_kind(&span_pts, span_kind);
         let span_frames = compute_bishop_frames(&span_samples);
@@ -2917,7 +3346,7 @@ pub(crate) fn rebuild_sleeves_on_path(
                 json!({
                     "path_sketch": sk_ref,
                     "path": curves,
-                    "diameter": mm_expr(sleeve_od),
+                    "diameter": mm_expr(pipe_od),
                     "wall": mm_expr(wall),
                     "operation": "new",
                     "name": format!("{req_body} Pipe"),
@@ -2930,7 +3359,7 @@ pub(crate) fn rebuild_sleeves_on_path(
                     json!({
                         "path_sketch": sk_ref,
                         "path": curves,
-                        "diameter": mm_expr(sleeve_od),
+                        "diameter": mm_expr(pipe_od),
                         "operation": "new",
                         "name": format!("{req_body} Pipe"),
                         "body_name": req_body
@@ -2952,6 +3381,23 @@ pub(crate) fn rebuild_sleeves_on_path(
             if let Some(fid) = pr.get("feature").and_then(|v| v.as_u64()) { push_unique_u64(&mut sl_feats, fid); }
             push_unique_val(&mut sl_sks, &sk_ref);
             sl_bodies.push(sb.clone());
+
+            if kind == "corrugated_loom" && span_samples.len() >= 2 {
+                let (rib_bs, rib_fs, rib_sks, _rc) = build_corrugated_ribs_on_curve(
+                    &span_samples,
+                    &span_cum_s,
+                    &span_frames,
+                    span_total,
+                    pipe_od,
+                    sleeve_od,
+                    corr_pitch_eff,
+                    color_hex,
+                    &sb,
+                );
+                for b in rib_bs { sl_bodies.push(b); }
+                for f in rib_fs { push_unique_u64(&mut sl_feats, f); }
+                for s in rib_sks { push_unique_val(&mut sl_sks, &s); }
+            }
 
             // 피복 위 추가 케이블타이도 경로 수정 후 동일한 간격·개수·헤드 디테일로 재생성
             let fracs = resolve_tie_fracs(
@@ -3018,7 +3464,11 @@ pub(crate) fn rebuild_sleeves_on_path(
             "tie_width_mm": saved_tie_w,
             "tie_thickness_mm": saved_tie_t,
             "add_tie_head": saved_add_head,
-            "tie_head_angle_deg": saved_head_ang
+            "tie_head_angle_deg": saved_head_ang,
+            "corrugated_spec": saved_corr_spec,
+            "corrugated_od_mm": saved_corr_od,
+            "corrugated_pitch_mm": saved_corr_pitch,
+            "valley_od_mm": pipe_od
         });
         if let Some(sp) = extra_spiral_pitch {
             rec_obj["pitch_mm"] = json!(sp);
