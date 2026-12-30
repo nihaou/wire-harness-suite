@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.4.4, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.4.5, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.4.4");
+        assert_eq!(manifest["version"], "1.4.5");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -10709,6 +10709,7 @@ mod tests {
                         "create_3d_flat": true,
                         "detail_3d_mode": "full",
                         "export_step": true,
+                        "step_output_dir": "D:\\bom",
                         "keep_in_source_doc": false,
                         "create_cad_sketch": false,
                         "output_mode": "write_all",
@@ -10722,9 +10723,10 @@ mod tests {
         assert_eq!(out1["harness_count"], json!(1));
         assert_eq!(out1["segment_count"], json!(1), "include_children=false must exclude H_R2 & H_R9");
         assert_eq!(out1["step_exported"], json!(true));
-        assert_eq!(out1["step_file"], json!("unfold_v143_H_R1.step"));
+        assert_eq!(out1["step_file"], json!("D:\\bom\\unfold_v143_H_R1.step"));
         assert_eq!(out1["kept_in_source_doc"], json!(false));
         assert_eq!(step_calls.borrow().len(), 1);
+        assert_eq!(step_calls.borrow()[0]["path"], json!("D:\\bom\\unfold_v143_H_R1.step"));
         assert_eq!(step_calls.borrow()[0]["structure"], json!("products"));
         assert!(!step_calls.borrow()[0]["bodies"].as_array().unwrap().is_empty());
         assert!(!tl_deletes.borrow().is_empty(), "temp unfolded bodies MUST be cleaned from source doc after STEP export");
@@ -10788,6 +10790,7 @@ mod tests {
                         "create_3d_flat": true,
                         "detail_3d_mode": "light",
                         "export_step": true,
+                        "step_output_dir": "D:\\bom",
                         "keep_in_source_doc": false,
                         "create_cad_sketch": false,
                         "output_mode": "sketch_and_blob"
@@ -10980,5 +10983,134 @@ mod tests {
         assert_eq!(rs.len(), 4, "expected 2 concentric circle pairs for base + lap");
         assert!((rs[0] - 1.78).abs() < 1e-3 && (rs[1] - 1.53).abs() < 1e-3, "base spot tape must be 0.25mm thick, got {rs:?}");
         assert!((rs[2] - 1.93).abs() < 1e-3 && (rs[3] - 1.78).abs() < 1e-3, "lap spot tape must sit flush (0.15mm thick), got {rs:?}");
+    }
+
+    #[test]
+    fn test_v145_step_output_dir_persistence_and_clean_inspect_card() {
+        let saved_doc = json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 2,
+                        "bundle_od_mm": 8.0,
+                        "single_core_od_mm": 3.0,
+                        "measured_length_mm": 120.0,
+                        "estimated_cut_length_mm": 220.0,
+                        "strip_jacket": true,
+                        "strip_start_mm": 15.0,
+                        "strip_end_mm": 15.0,
+                        "terminal_finish": "ring_terminal",
+                        "terminal_end_finish": "pin_terminal",
+                        "route_kind": "auto_spline_3d",
+                        "spline_points": [[0.0, 0.0, 0.0], [120.0, 0.0, 0.0]],
+                        "owned_features": [101, 102, 103],
+                        "sleeves": [
+                            { "label": "편조 슬리브", "start_pct": 10.0, "end_pct": 90.0 }
+                        ],
+                        "overall_status": "PASS"
+                    }
+                },
+                "polarity_harnesses": {}
+            }
+        });
+
+        // 1) Empty step_output_dir must skip file.export_step (no transaction poison) & keep bodies in doc
+        let d1 = saved_doc.clone();
+        let step_called = Rc::new(RefCell::new(false));
+        let sc = step_called.clone();
+        let next_id = Rc::new(RefCell::new(7000u64));
+        let nid = next_id.clone();
+        let (r1, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(d1.to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    "sketch.create" | "sketch.create3d" => {
+                        let id = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.line" | "sketch.line3d" | "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.circle.center" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" | "solid.revolve" => {
+                        let fid = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "feature": fid, "created_bodies": [v["body_name"]] }).to_string())
+                    }
+                    "file.export_step" => {
+                        *sc.borrow_mut() = true;
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true, "component": 990 }).to_string()),
+                }
+            },
+            || {
+                let out_empty: Value = serde_json::from_str(&execute_entry(
+                    "create-formboard",
+                    &json!({
+                        "harness_id": "H_R1",
+                        "include_all": false,
+                        "create_3d_flat": true,
+                        "export_step": true,
+                        "step_output_dir": "",
+                        "output_mode": "sketch_and_blob"
+                    })
+                    .to_string(),
+                )?)
+                .unwrap();
+                assert_eq!(out_empty["step_exported"], json!(false));
+                assert_eq!(out_empty["kept_in_source_doc"], json!(true));
+                assert!(!*step_called.borrow(), "must NOT invoke file.export_step with bare relative path");
+
+                // 2) Setting step_output_dir="D:\\bom" exports full path AND persists in user-storage
+                let out_dir: Value = serde_json::from_str(&execute_entry(
+                    "create-formboard",
+                    &json!({
+                        "harness_id": "H_R1",
+                        "include_all": false,
+                        "create_3d_flat": true,
+                        "export_step": true,
+                        "step_output_dir": "D:\\bom\\",
+                        "output_mode": "sketch_and_blob"
+                    })
+                    .to_string(),
+                )?)
+                .unwrap();
+                assert_eq!(out_dir["step_exported"], json!(true));
+                assert_eq!(out_dir["step_file"], json!("D:\\bom\\harness_unfolded_H_R1.step"));
+                assert_eq!(out_dir["step_output_dir"], json!("D:\\bom"));
+
+                // 3) Dialog hook auto-fills remembered D:\bom when field is empty
+                let hook_p: Value = serde_json::from_str(&update_dialog_fields(
+                    "create-formboard",
+                    &json!({ "action": "create", "harness_id": "H_R1", "include_all": false, "step_output_dir": "" }).to_string(),
+                )?)
+                .unwrap();
+                assert_eq!(hook_p["step_output_dir"]["value"], json!("D:\\bom"));
+
+                // 4) inspect-harness returns clean Korean summary card with NO raw spline_points / record / owned_features
+                let card_single: Value = serde_json::from_str(&execute_entry(
+                    "inspect-harness",
+                    &json!({ "harness_id": "H_R1" }).to_string(),
+                )?)
+                .unwrap();
+                assert_eq!(card_single["하네스"], json!("H_R1"));
+                assert!(card_single.get("record").is_none());
+                assert!(card_single.get("spline_points").is_none());
+                assert!(card_single.get("owned_features").is_none());
+
+                let card_all: Value = serde_json::from_str(&execute_entry("inspect-harness", "{}")?).unwrap();
+                assert_eq!(card_all["총개수"], json!(1));
+                assert!(card_all.get("harnesses").is_none());
+                assert!(card_all.get("polarity_harnesses").is_none());
+                assert_eq!(card_all["목록"][0]["하네스"], json!("H_R1"));
+                Ok::<(), PluginError>(())
+            },
+        );
+        r1.expect("v1.4.5 step_output_dir persistence & clean inspect card must pass");
     }
 }

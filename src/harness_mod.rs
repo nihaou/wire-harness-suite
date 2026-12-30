@@ -11918,22 +11918,85 @@ pub(crate) fn update_harness_dialog_fields(
     Ok(Value::Object(patch).to_string())
 }
 
+fn build_inspect_card(hid: &str, rec: &Value, is_pol: bool) -> Value {
+    let summary = if is_pol {
+        format_polarity_summary(hid, rec)
+    } else {
+        format_harness_summary(hid, rec)
+    };
+    let spec = rec.get("wire_spec").and_then(|v| v.as_str()).unwrap_or("custom");
+    let spec_lbl = find_wire_resolved(spec)
+        .map(|w| w.label)
+        .unwrap_or_else(|| spec.to_string());
+    let cnt = rec.get("wire_count").and_then(|v| v.as_u64()).unwrap_or(1);
+    let od = rec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let len = rec.get("measured_length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let cut = rec.get("estimated_cut_length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let strip_on = rec.get("strip_jacket").and_then(|v| v.as_bool()).unwrap_or(false);
+    let strip_txt = if strip_on {
+        let ss = rec.get("strip_start_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let se = rec.get("strip_end_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        format!("{ss:.0}mm / {se:.0}mm")
+    } else {
+        "없음".to_string()
+    };
+    let tf = rec.get("terminal_finish").and_then(|v| v.as_str()).unwrap_or("none");
+    let te = rec.get("terminal_end_finish").and_then(|v| v.as_str()).unwrap_or("same");
+    let bolt = rec.get("ring_bolt_size").and_then(|v| v.as_str()).unwrap_or("auto");
+    let core_od = rec.get("single_core_od_mm").and_then(|v| v.as_f64()).unwrap_or(od);
+    let area = estimate_area_sq(spec, core_od);
+    let eff_end = resolve_effective_end_finish(tf, te);
+    let term_txt = if tf == "none" && eff_end == "none" {
+        "없음".to_string()
+    } else if tf == eff_end {
+        format_terminal_label(tf, area, core_od, bolt)
+    } else {
+        format!(
+            "{} / {}",
+            format_terminal_label(tf, area, core_od, bolt),
+            format_terminal_label(eff_end, area, core_od, bolt)
+        )
+    };
+    let sleeves_txt = rec
+        .get("sleeves")
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+        .map(|a| {
+            let names: Vec<String> = a
+                .iter()
+                .map(|s| {
+                    let lbl = s.get("label").and_then(|v| v.as_str()).unwrap_or("피복");
+                    let s0 = s.get("start_pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let s1 = s.get("end_pct").and_then(|v| v.as_f64()).unwrap_or(100.0);
+                    format!("{lbl}({s0:.0}~{s1:.0}%)")
+                })
+                .collect();
+            format!("{}개 [{}]", a.len(), names.join(", "))
+        })
+        .unwrap_or_else(|| "없음".to_string());
+    let status = rec.get("overall_status").and_then(|v| v.as_str()).unwrap_or("PASS");
+
+    json!({
+        "하네스": hid,
+        "구분": if is_pol { "극성 배선" } else { "표준 하네스" },
+        "규격": format!("{spec_lbl} × {cnt}심"),
+        "외경": format!("Ø{od:.2} mm"),
+        "실측길이": format!("{len:.1} mm"),
+        "예상절단": format!("{cut:.1} mm"),
+        "탈피": strip_txt,
+        "단자": term_txt,
+        "보호피복": sleeves_txt,
+        "판정": status,
+        "요약": summary
+    })
+}
+
 fn inspect_harness_entry(p: &InspectHarnessParams) -> Result<String, PluginError> {
     if let Some((hid, rec, is_pol)) = resolve_any_harness_selection(&p.target_harness, &p.harness_id) {
-        let summary = if is_pol {
-            format_polarity_summary(&hid, &rec)
-        } else {
-            format_harness_summary(&hid, &rec)
-        };
+        let card = build_inspect_card(&hid, &rec, is_pol);
+        let summary = card["요약"].as_str().unwrap_or("").to_string();
         log_msg(Level::Info, &format!("[Harness-Inspect] {summary}"));
-        return Ok(json!({
-            "status": "ok",
-            "harness_id": hid,
-            "category": if is_pol { "polarity" } else { "standard" },
-            "summary": summary,
-            "record": rec
-        })
-        .to_string());
+        return Ok(card.to_string());
     }
     let id_trim = p.harness_id.trim();
     if !id_trim.is_empty() {
@@ -11951,10 +12014,20 @@ fn inspect_harness_entry(p: &InspectHarnessParams) -> Result<String, PluginError
         }
     }
     ids.sort();
+    let cards: Vec<Value> = ids
+        .iter()
+        .filter_map(|hid| {
+            if let Some(rec) = map.get(hid) {
+                Some(build_inspect_card(hid, rec, false))
+            } else {
+                pmap.get(hid).map(|rec| build_inspect_card(hid, rec, true))
+            }
+        })
+        .collect();
     log_msg(
         Level::Info,
         &format!(
-            "[Harness-Inspect] 총 {}개 하네스 기록됨(표준 {}, 극성 {}): {}",
+            "[Harness-Inspect] 총 {}개 하네스 (표준 {}, 극성 {}): {}",
             ids.len(),
             map.len(),
             pmap.len(),
@@ -11962,11 +12035,9 @@ fn inspect_harness_entry(p: &InspectHarnessParams) -> Result<String, PluginError
         ),
     );
     Ok(json!({
-        "status": "ok",
-        "count": ids.len(),
-        "ids": ids,
-        "harnesses": map,
-        "polarity_harnesses": pmap
+        "총개수": ids.len(),
+        "목록": cards,
+        "안내": "특정 케이블을 클릭하거나 ID를 선택하면 해당 케이블 요약 카드만 표시됩니다."
     })
     .to_string())
 }
