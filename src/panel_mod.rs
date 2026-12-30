@@ -1182,9 +1182,11 @@ pub fn execute_panel_entry(entry: &str, params: &str) -> Result<String, PluginEr
             let sel = resolve_target_selection(&[], &rows);
             let _ = push_panel_data(&rows, &sel);
 
-            // v1.3.2: 편집 스케치 제어점이 실제로 변경된 경우(디바운스 1회) 실행/반영 창 자동 팝업
+            // v1.3.3: 편집 스케치 제어점 이동 감지 시 1회 자동 팝업
+            // (forms_open이 성공했을 때만 디바운스 키를 저장해, 스케치 편집 중 일시 거부 시 완료 후 재시도!)
             thread_local! {
                 static LAST_AUTO_POPUP_SIG: RefCell<String> = const { RefCell::new(String::new()) };
+                static LAST_POPUP_REFUSED_SIG: RefCell<String> = const { RefCell::new(String::new()) };
             }
             let mut popup_candidate: Option<(String, String)> = None;
             let mut any_edit_sk = false;
@@ -1224,24 +1226,41 @@ pub fn execute_panel_entry(entry: &str, params: &str) -> Result<String, PluginEr
             let mut auto_opened = false;
             if !any_edit_sk {
                 LAST_AUTO_POPUP_SIG.with(|c| c.borrow_mut().clear());
+                LAST_POPUP_REFUSED_SIG.with(|c| c.borrow_mut().clear());
             } else if let Some((hid, sig)) = popup_candidate {
-                let should_fire = LAST_AUTO_POPUP_SIG.with(|c| {
-                    let mut last = c.borrow_mut();
-                    if *last != sig {
-                        *last = sig;
-                        true
-                    } else {
-                        false
-                    }
-                });
-                if should_fire {
+                let already_opened = LAST_AUTO_POPUP_SIG.with(|c| *c.borrow() == sig);
+                if !already_opened {
                     let payload = json!({
                         "harness_id": hid,
                         "action": "sync_all_sketches"
                     })
                     .to_string();
-                    if host::forms_open("edit-route-points", &payload).is_ok() {
-                        auto_opened = true;
+                    match host::forms_open("edit-route-points", &payload) {
+                        Ok(()) => {
+                            LAST_AUTO_POPUP_SIG.with(|c| *c.borrow_mut() = sig);
+                            auto_opened = true;
+                        }
+                        Err(_) => {
+                            // 호스트가 백그라운드 리스너 팝업을 일시/정책상 제한한 경우:
+                            // LAST_AUTO_POPUP_SIG는 비워 두어 이후 완료 시 재시도하고, 중복 없이 1회 안내 로그 출력
+                            let should_log = LAST_POPUP_REFUSED_SIG.with(|c| {
+                                let mut prev = c.borrow_mut();
+                                if *prev != sig {
+                                    *prev = sig;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            if should_log {
+                                host::log(
+                                    Level::Info,
+                                    &format!(
+                                        "[Harness-Panel] {hid} 경로 변경 감지! [하네스 관리] 패널의 [반영/완료] 버튼을 1회 클릭하면 팝업 없이 바로 재생성됩니다."
+                                    ),
+                                );
+                            }
+                        }
                     }
                 }
             }

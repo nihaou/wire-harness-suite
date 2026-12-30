@@ -3046,7 +3046,7 @@ fn handle_show_edit_sketch(
     log_msg(
         Level::Info,
         &format!(
-            "[Harness-RouteEdit] 1단계 완료({}): 핵심 점 {}개(중간점 전부 이동 가능, 끝점 고정={}) | M키·드래그 후 스케치 완료 → 패널 [반영/완료] 또는 [경로 편집] 다시 열어 [실행/반영]!",
+            "[Harness-RouteEdit] 1단계 완료({}): 핵심 점 {}개(중간점 전부 이동 가능, 끝점 고정={}) | M키·드래그 후 스케치 완료 → [하네스 관리] 패널 [반영/완료] 1클릭으로 즉시 재생성!",
             opened_ids.join(", "),
             last_pts.len(),
             locked_lead_points_all.len(),

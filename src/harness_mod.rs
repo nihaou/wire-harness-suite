@@ -11248,11 +11248,6 @@ pub(crate) fn update_harness_dialog_fields(
                     set_saved(&mut patch, "end_slack_mm", json!(es.clamp(0.0, 500.0)));
                 }
             }
-            if let Some(bf) = rec.get("bend_factor").and_then(|v| v.as_f64()) {
-                if bf.is_finite() {
-                    set_saved(&mut patch, "bend_factor", json!(bf.clamp(1.0, 20.0)));
-                }
-            }
             if let Some(cl) = rec.get("add_clamps").and_then(|v| v.as_bool()) {
                 set_saved(&mut patch, "add_clamps", json!(cl));
             }

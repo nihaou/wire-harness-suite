@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.3.2, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.3.3, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.3.2");
+        assert_eq!(manifest["version"], "1.3.3");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -8835,6 +8835,7 @@ mod tests {
                         "jacket_color": "blue",
                         "obstacle_mode": "avoid_only",
                         "obstacle_clearance_mm": 4.0,
+                        "bend_factor": 4.0,
                         "raw_guide_waypoints": [[0.0, 0.0, 10.0], [50.0, 0.0, 10.0], [100.0, 0.0, 10.0]],
                         "spline_points": [[0.0, 0.0, 10.0], [50.0, 0.0, 10.0], [100.0, 0.0, 10.0]],
                         "edit_sketch": 777
@@ -8893,6 +8894,23 @@ mod tests {
                     patch1["wire_spec"]["choices"].as_array().unwrap().iter().any(|c| c["const"] == json!("silicone_awg14")),
                     "wire_spec choices must be populated from saved Silicone family!"
                 );
+                // v1.3.3: EVERY key returned by edit-harness dialog_hook MUST exist in plugin.json schema!
+                // (Previously undeclared 'bend_factor' caused SolidCraft 0.77.0 to reject the ENTIRE reply!)
+                let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+                let eh_props = manifest["runtime"]["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|e| e["name"] == "edit-harness")
+                    .unwrap()["input_schema"]["properties"]
+                    .as_object()
+                    .unwrap();
+                for k in patch1.as_object().unwrap().keys() {
+                    assert!(
+                        eh_props.contains_key(k),
+                        "edit-harness dialog_hook returned undeclared schema key `{k}` (host rejects entire reply!)"
+                    );
+                }
 
                 // 3) Subsequently switching wire_family -> Robot on the SAME harness respects user's choice!
                 let patch2: Value = serde_json::from_str(&update_dialog_fields(
