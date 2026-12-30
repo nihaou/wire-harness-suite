@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.3.9, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.4.0, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.3.9");
+        assert_eq!(manifest["version"], "1.4.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -6102,7 +6102,12 @@ mod tests {
                             }]
                         }).to_string())
                     }
-                    "sketch.create3d" => Ok(json!({ "sketch": 700, "name": v["name"] }).to_string()),
+                    "sketch.create3d" | "sketch.create" => {
+                        let nm = v["name"].as_str().unwrap_or("");
+                        let sid = if nm.contains("_W1Sk") || nm.contains("_W2Sk") { 710 } else { 700 };
+                        Ok(json!({ "sketch": sid, "name": nm }).to_string())
+                    }
+                    "sketch.circle.center" => Ok(json!({ "curves": ["c1"] }).to_string()),
                     "sketch.spline3d.control_point" | "sketch.spline3d" | "sketch.line3d" => {
                         let pts: Vec<[f64; 3]> = v["points"]
                             .as_array()
@@ -6110,12 +6115,19 @@ mod tests {
                             .iter()
                             .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap(), p[2].as_f64().unwrap()])
                             .collect();
-                        drawn_ref.borrow_mut().push((cmd.to_string(), pts));
+                        // Weave strands have >= 12 points; keep base sleeve curves (partial/full) isolated
+                        if pts.len() < 35 {
+                            drawn_ref.borrow_mut().push((cmd.to_string(), pts));
+                        }
                         Ok(json!({ "curves": ["w1"] }).to_string())
                     }
-                    "sketch.finish" => Ok(json!({ "sketch": 700, "profiles": 0 }).to_string()),
+                    "sketch.finish" => Ok(json!({ "sketch": 700, "profiles": 1 }).to_string()),
+                    "solid.extrude" => Ok(json!({ "feature": 702, "created_bodies": [v["body_name"]] }).to_string()),
                     "solid.pipe" => {
-                        pipe_ref.borrow_mut().push(v.clone());
+                        let bn = v["body_name"].as_str().unwrap_or("");
+                        if !bn.contains("_Weave") {
+                            pipe_ref.borrow_mut().push(v.clone());
+                        }
                         // Simulate SMLib hollow tube failure on first call -> must auto-fallback to solid sleeve!
                         if v.get("wall").is_some() {
                             Err(PluginError::CommandFailed(CommandFailure {
@@ -6241,16 +6253,16 @@ mod tests {
                         Ok(json!({ "ok": true }).to_string())
                     }
                     "document.inspect" => Ok(json!({ "bodies": ["Harness_R1_Cable"], "timeline": [], "sketches": [] }).to_string()),
-                    "sketch.create3d" => {
+                    "sketch.create3d" | "sketch.create" => {
                         let mut c = next_ref.borrow_mut();
                         *c += 1;
                         Ok(json!({ "sketch": *c, "name": v["name"] }).to_string())
                     }
-                    "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" => {
+                    "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" | "sketch.circle.center" => {
                         Ok(json!({ "curves": ["w1"] }).to_string())
                     }
-                    "sketch.finish" => Ok(json!({ "profiles": 0 }).to_string()),
-                    "solid.pipe" => {
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" => {
                         let mut c = next_ref.borrow_mut();
                         *c += 1;
                         Ok(json!({ "feature": *c, "created_bodies": [v["body_name"]] }).to_string())
@@ -10071,6 +10083,110 @@ mod tests {
         }
         for user_id in [1u64, 2, 3, 4] {
             assert!(!df_sweep.contains(&user_id), "user sketch/feature {user_id} MUST NEVER be deleted!");
+        }
+    }
+
+    #[test]
+    fn test_v140_distinct_3d_signatures_for_all_sleeve_kinds() {
+        let cases: &[(&str, &str)] = &[
+            ("heat_shrink", "_ShrinkLip"),
+            ("braided_mesh", "_WeaveA"),
+            ("corrugated_loom", "_Rib"),
+            ("panel_grommet", "_Neck"),
+            ("spot_tape_pitch", "_Lap"),
+            ("ties_only", "_Head"),
+            ("tape_wrap", "_Lap"),
+            ("marker_yellow", "_Trim"),
+            ("marker_white", "_Trim"),
+            ("spiral_wrap", "SpiralWrap"),
+        ];
+        for &(kind, must_have) in cases {
+            let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({
+                "document": {
+                    "harnesses": {
+                        "H_R1": {
+                            "harness_id": "H_R1",
+                            "body": "Harness_R1_KIV",
+                            "bundle_od_mm": 8.0,
+                            "route_kind": "auto_spline_3d",
+                            "spline_points": [[0.0, 0.0, 0.0], [160.0, 0.0, 0.0]],
+                            "all_bodies": ["Harness_R1_KIV"],
+                            "owned_features": [101, 102],
+                            "owned_sketches": [101]
+                        }
+                    },
+                    "polarity_harnesses": {}
+                }
+            })));
+            let sr = saved_doc.clone();
+            let next_sk = Rc::new(RefCell::new(1000u64));
+            let nsk = next_sk.clone();
+            let next_ft = Rc::new(RefCell::new(2000u64));
+            let nft = next_ft.clone();
+            let created: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+            let cr = created.clone();
+            let host_call_count: Rc<RefCell<usize>> = Rc::new(RefCell::new(0usize));
+            let hc = host_call_count.clone();
+
+            let (res, _) = host::with_mock_host(
+                move |cmd, args| {
+                    *hc.borrow_mut() += 1;
+                    let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                    match cmd {
+                        "plugin.preview" => Ok(json!({ "preview": true }).to_string()),
+                        "storage.get" => Ok(sr.borrow().to_string()),
+                        "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                        "sketch.create" | "sketch.create3d" => {
+                            let id = { let mut n = nsk.borrow_mut(); *n += 1; *n };
+                            Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                        }
+                        "sketch.line" => {
+                            assert!(v.get("start").is_none() && v.get("end").is_none(), "{kind}: bad sketch.line schema {v}");
+                            assert_eq!(v["closed"], json!(true));
+                            Ok(json!({ "curves": ["w1"] }).to_string())
+                        }
+                        "sketch.line3d" | "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.circle.center" => {
+                            Ok(json!({ "curves": ["w1"] }).to_string())
+                        }
+                        "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                        "solid.pipe" | "solid.extrude" | "solid.revolve" => {
+                            let fid = { let mut f = nft.borrow_mut(); *f += 1; *f };
+                            let bn = v["body_name"].as_str().unwrap_or("").to_string();
+                            cr.borrow_mut().push(bn.clone());
+                            Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
+                        }
+                        _ => Ok(json!({ "ok": true }).to_string()),
+                    }
+                },
+                || {
+                    execute_entry(
+                        "add-sleeve-cover",
+                        &json!({
+                            "action": "add",
+                            "harness_id": "H_R1",
+                            "sleeve_kind": kind,
+                            "start_pct": 10.0,
+                            "end_pct": 90.0,
+                            "tie_layout_mode": "count",
+                            "tie_count": 3,
+                            "add_tie_head": true
+                        })
+                        .to_string(),
+                    )
+                },
+            );
+            let out: Value = serde_json::from_str(&res.unwrap_or_else(|e| panic!("{kind} preview failed: {e:?}"))).unwrap();
+            assert_eq!(out["status"], json!("ok"));
+            let bs = created.borrow();
+            assert!(
+                bs.iter().any(|b| b.contains(must_have)),
+                "{kind} must emit distinct signature body containing '{must_have}', got {bs:?}"
+            );
+            let calls = *host_call_count.borrow();
+            assert!(
+                calls <= 240,
+                "{kind} exceeded safe host_calls budget (240/256): used {calls}"
+            );
         }
     }
 }

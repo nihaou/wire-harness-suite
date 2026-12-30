@@ -171,7 +171,9 @@ fn discard_orphan_sketch(sk_ref: &Value) {
 }
 
 /// Bishop 프레임 `(origin, x_dir: u, y_dir: t)`에서 `axis: "y"`(=전선 접선) 주위로 360° 회전해
-/// 데이텀 평면 없이 사다리꼴/챔퍼형 주름관 리브 링을 생성합니다. (최대 60개 자동 피치 보정)
+/// 데이텀 평면 없이 사다리꼴/챔퍼형 주름관 리브 링을 생성합니다.
+/// - `host_calls: 256` 여유 확보를 위해 최대 32리브로 피치 자동 보정 + 단일 배치 `appearance.assign`
+/// - `solid.revolve` 실패 시 검증된 `attach_collar_on_frame_tracked`로 즉시 폴백해 주름 형상 보장
 #[allow(clippy::too_many_arguments)]
 fn build_corrugated_ribs_on_curve(
     samples: &[[f64; 3]],
@@ -190,15 +192,16 @@ fn build_corrugated_ribs_on_curve(
     if samples.len() < 2 || span_total < 2.0 {
         return (bodies, feats, sks, 0);
     }
-    let eff_pitch = pitch_mm.max(1.5).max(span_total / 60.0);
-    let n_ribs = ((span_total / eff_pitch).floor() as usize).clamp(1, 60);
+    let eff_pitch = pitch_mm.max(1.5).max(span_total / 32.0);
+    let n_ribs = ((span_total / eff_pitch).floor() as usize).clamp(1, 32);
     let rib_base_w = (eff_pitch * 0.62).clamp(1.2, 16.0);
     let rib_top_w = (rib_base_w * 0.48).clamp(0.6, 10.0);
     let rib_mid_w = (rib_base_w * 0.78).clamp(0.9, 13.0);
     let r_base = (valley_od * 0.5 - 0.12).max(0.4);
-    let r_outer = (outer_od * 0.5).max(r_base + 0.65);
+    let r_outer = (outer_od * 0.5).max(r_base + 0.85);
     let r_sh = r_base + (r_outer - r_base) * 0.76;
     let mid_r = 0.5 * (r_base + r_outer);
+    let mut warned_revolve = false;
 
     for i in 0..n_ribs {
         let s_pos = if n_ribs == 1 {
@@ -207,10 +210,11 @@ fn build_corrugated_ribs_on_curve(
             let margin = (eff_pitch * 0.45).min(span_total * 0.08);
             margin + (span_total - 2.0 * margin) * (i as f64) / ((n_ribs - 1) as f64)
         };
-        let (origin, t_vec, u_vec, _v_vec) = eval_curve_frame(samples, cum_s, frames, s_pos);
+        let (origin, t_vec, u_vec, v_vec) = eval_curve_frame(samples, cum_s, frames, s_pos);
         let sk_name = format!("{label_prefix}_Rib{}Sk", i + 1);
         let rib_body = format!("{label_prefix}_Rib{}", i + 1);
-        let Ok(sk_res) = run_cmd(
+        let mut built = false;
+        if let Ok(sk_res) = run_cmd(
             "sketch.create",
             json!({
                 "plane": {
@@ -220,67 +224,350 @@ fn build_corrugated_ribs_on_curve(
                 },
                 "name": sk_name
             }),
-        ) else {
-            continue;
-        };
-        let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
-        // 6각 라운드·사다리꼴 주름 단면 (r, y) — y축(전선 접선 t_vec) 중심 360° 회전
-        let hb = rib_base_w * 0.5;
-        let hm = rib_mid_w * 0.5;
-        let ht = rib_top_w * 0.5;
-        let pts = [
-            [r_base, -hb],
-            [r_sh, -hm],
-            [r_outer, -ht],
-            [r_outer, ht],
-            [r_sh, hm],
-            [r_base, hb],
-        ];
-        let draw_res = run_cmd("sketch.line", json!({ "points": pts, "closed": true }));
-        let fin_res = run_cmd("sketch.finish", json!({}));
-        if let Ok(ref fv) = fin_res {
-            if sk_ref.is_string() {
-                if let Some(id) = extract_scalar_sketch_ref(fv).filter(|v| v.is_number()) {
-                    sk_ref = id;
+        ) {
+            let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
+            // 6각 라운드·사다리꼴 주름 단면 (r, y) — y축(전선 접선 t_vec) 중심 360° 회전
+            let hb = rib_base_w * 0.5;
+            let hm = rib_mid_w * 0.5;
+            let ht = rib_top_w * 0.5;
+            let pts = [
+                [r_base, -hb],
+                [r_sh, -hm],
+                [r_outer, -ht],
+                [r_outer, ht],
+                [r_sh, hm],
+                [r_base, hb],
+            ];
+            let draw_res = run_cmd("sketch.line", json!({ "points": pts, "closed": true }));
+            let fin_res = run_cmd("sketch.finish", json!({}));
+            if let Ok(ref fv) = fin_res {
+                if sk_ref.is_string() {
+                    if let Some(id) = extract_scalar_sketch_ref(fv).filter(|v| v.is_number()) {
+                        sk_ref = id;
+                    }
                 }
             }
+            if let (Ok(_), Ok(_)) = (&draw_res, &fin_res) {
+                match run_cmd(
+                    "solid.revolve",
+                    json!({
+                        "sketch": sk_ref,
+                        "profiles": [{ "point": [mid_r, 0.0] }],
+                        "exact_regions": true,
+                        "axis": "y",
+                        "angle": "360.0000 deg",
+                        "convention": "sketch_normal",
+                        "operation": "new",
+                        "name": rib_body,
+                        "body_name": rib_body
+                    }),
+                ) {
+                    Ok(rev_res) => {
+                        let actual = rev_res
+                            .get("created_bodies")
+                            .and_then(|v| v.as_array())
+                            .and_then(|a| a.first())
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&rib_body)
+                            .to_string();
+                        bodies.push(actual);
+                        if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut feats, sid); }
+                        if let Some(fid) = rev_res.get("feature").and_then(|v| v.as_u64()) { push_unique_u64(&mut feats, fid); }
+                        push_unique_val(&mut sks, &sk_ref);
+                        built = true;
+                    }
+                    Err(e) => {
+                        if !warned_revolve {
+                            warned_revolve = true;
+                            log_msg(Level::Warn, &format!("[Harness-Loom] 리브 revolve 실패({e:?}) -> 원형 리브 링 폴백 사용"));
+                        }
+                        discard_orphan_sketch(&sk_ref);
+                    }
+                }
+            } else {
+                if !warned_revolve {
+                    warned_revolve = true;
+                    log_msg(Level::Warn, "[Harness-Loom] 리브 스케치 생성 실패 -> 원형 리브 링 폴백 사용");
+                }
+                discard_orphan_sketch(&sk_ref);
+            }
         }
-        if draw_res.is_err() || fin_res.is_err() {
-            discard_orphan_sketch(&sk_ref);
-            continue;
+        if !built {
+            // 폴백: 검증된 2D 동심원 extrude 리브 링 (주름관 외형이 민짜 파이프로 보이지 않도록 보장)
+            if let Ok((cb, cf, cs)) = attach_collar_on_frame_tracked(
+                origin,
+                u_vec,
+                v_vec,
+                (valley_od - 0.15).max(0.5),
+                rib_base_w,
+                (r_outer - r_base).max(0.8),
+                &rib_body,
+            ) {
+                bodies.push(cb);
+                for f in cf { push_unique_u64(&mut feats, f); }
+                for s in cs { push_unique_val(&mut sks, &s); }
+            }
         }
-        if let Ok(rev_res) = run_cmd(
-            "solid.revolve",
-            json!({
-                "sketch": sk_ref,
-                "profiles": [{ "point": [mid_r, 0.0] }],
-                "exact_regions": true,
-                "axis": "y",
-                "angle": "360.0000 deg",
-                "convention": "sketch_normal",
-                "operation": "new",
-                "name": rib_body,
-                "body_name": rib_body
-            }),
-        ) {
-            let actual = rev_res
-                .get("created_bodies")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str())
-                .unwrap_or(&rib_body)
-                .to_string();
-            let _ = run_cmd("appearance.assign", json!({ "bodies": [&actual], "color": color_hex }));
-            bodies.push(actual);
-            if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut feats, sid); }
-            if let Some(fid) = rev_res.get("feature").and_then(|v| v.as_u64()) { push_unique_u64(&mut feats, fid); }
-            push_unique_val(&mut sks, &sk_ref);
-        } else {
-            discard_orphan_sketch(&sk_ref);
-        }
+    }
+    if !bodies.is_empty() {
+        let _ = run_cmd("appearance.assign", json!({ "bodies": bodies, "color": color_hex }));
     }
     let cnt = bodies.len();
     (bodies, feats, sks, cnt)
+}
+
+/// v1.4.0: 보호피복 종류별 시각 특징(열수축 마감 턱, 편조 교차 나선, 절연테이프 겹침 나선, 마커 양단 트림 링)을 생성합니다.
+#[allow(clippy::too_many_arguments)]
+fn build_sleeve_signature_details(
+    kind: &str,
+    span_pts: &[[f64; 3]],
+    span_samples: &[[f64; 3]],
+    span_cum_s: &[f64],
+    span_frames: &[([f64; 3], [f64; 3], [f64; 3])],
+    span_total: f64,
+    pipe_od: f64,
+    sleeve_od: f64,
+    corr_pitch_eff: f64,
+    color_hex: &str,
+    sleeve_body: &str,
+) -> (Vec<String>, Vec<u64>, Vec<Value>, usize) {
+    let mut bodies = Vec::new();
+    let mut feats = Vec::new();
+    let mut sks = Vec::new();
+    let mut rib_cnt = 0usize;
+
+    match kind {
+        "corrugated_loom" => {
+            if span_samples.len() >= 2 {
+                let (rb, rf, rs, rc) = build_corrugated_ribs_on_curve(
+                    span_samples,
+                    span_cum_s,
+                    span_frames,
+                    span_total,
+                    pipe_od,
+                    sleeve_od,
+                    corr_pitch_eff,
+                    color_hex,
+                    sleeve_body,
+                );
+                rib_cnt = rc;
+                bodies.extend(rb);
+                for f in rf { push_unique_u64(&mut feats, f); }
+                for s in rs { push_unique_val(&mut sks, &s); }
+            }
+        }
+        "braided_mesh" => {
+            // 편조 슬리브: 어두운 내부 슬리브 + 좌·우 교차 이중 나선 직조 가닥 + 양단 열수축 마감 커프
+            let weave_col = if color_hex.eq_ignore_ascii_case("#3c4043") { "#6e7681" } else { "#2c313a" };
+            let cuff_col = "#16191f";
+            let weave_pitch = (pipe_od * 1.45).clamp(10.0, 24.0);
+            let strand_od = (pipe_od * 0.14).clamp(0.9, 2.2);
+            let r_off = (strand_od * 0.36).max(0.32);
+            if span_total >= 8.0 && span_pts.len() >= 2 {
+                for (si, (dir, phase, suffix)) in [
+                    (1.0_f64, 0.0_f64, "WeaveA"),
+                    (-1.0_f64, std::f64::consts::PI, "WeaveB"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    if let Ok((wb, wf, ws)) = crate::route_edit_mod::build_helical_strand_body(
+                        span_pts,
+                        pipe_od,
+                        weave_pitch,
+                        *phase,
+                        *dir,
+                        r_off,
+                        strand_od,
+                        weave_col,
+                        &format!("{sleeve_body}_{suffix}"),
+                        &format!("{sleeve_body}_W{}Sk", si + 1),
+                    ) {
+                        bodies.push(wb);
+                        for f in wf { push_unique_u64(&mut feats, f); }
+                        for s in ws { push_unique_val(&mut sks, &s); }
+                    }
+                }
+            }
+            if span_samples.len() >= 2 && span_total >= 6.0 {
+                let mut cuff_bs = Vec::new();
+                for (ci, s_pos) in [(1.5_f64).min(span_total * 0.15), span_total - (1.5_f64).min(span_total * 0.15)].iter().enumerate() {
+                    let (origin, _t, u, v) = eval_curve_frame(span_samples, span_cum_s, span_frames, *s_pos);
+                    if let Ok((cb, cf, cs)) = attach_collar_on_frame_tracked(
+                        origin, u, v, pipe_od, (pipe_od * 0.55).clamp(4.0, 10.0), (strand_od * 0.85).max(0.65),
+                        &format!("{sleeve_body}_Cuff{}", ci + 1),
+                    ) {
+                        cuff_bs.push(cb.clone());
+                        bodies.push(cb);
+                        for f in cf { push_unique_u64(&mut feats, f); }
+                        for s in cs { push_unique_val(&mut sks, &s); }
+                    }
+                }
+                if !cuff_bs.is_empty() {
+                    let _ = run_cmd("appearance.assign", json!({ "bodies": cuff_bs, "color": cuff_col }));
+                }
+            }
+        }
+        "tape_wrap" => {
+            // 절연 테이핑: 매끈한 내부 베이스 + 촘촘한 사선 겹침 나선 리지(테이프 겹침선 표현)
+            let ridge_col = if color_hex.eq_ignore_ascii_case("#202124") { "#383d46" } else { color_hex };
+            let tape_pitch = (pipe_od * 0.90).clamp(6.0, 16.0);
+            let ridge_od = (pipe_od * 0.11).clamp(0.7, 1.8);
+            if span_total >= 8.0 && span_pts.len() >= 2 {
+                if let Ok((tb, tf, ts)) = crate::route_edit_mod::build_helical_strand_body(
+                    span_pts,
+                    pipe_od,
+                    tape_pitch,
+                    0.0,
+                    1.0,
+                    ridge_od * 0.25,
+                    ridge_od,
+                    ridge_col,
+                    &format!("{sleeve_body}_Lap"),
+                    &format!("{sleeve_body}_LapSk"),
+                ) {
+                    bodies.push(tb);
+                    for f in tf { push_unique_u64(&mut feats, f); }
+                    for s in ts { push_unique_val(&mut sks, &s); }
+                }
+            }
+        }
+        "heat_shrink" => {
+            // 열수축 튜브: 양단에 얇은 수축 단차 마감 링을 추가해 일반 튜브와 구분
+            if span_samples.len() >= 2 && span_total >= 8.0 {
+                let mut cuff_bs = Vec::new();
+                for (ci, s_pos) in [(1.4_f64).min(span_total * 0.12), span_total - (1.4_f64).min(span_total * 0.12)].iter().enumerate() {
+                    let (origin, _t, u, v) = eval_curve_frame(span_samples, span_cum_s, span_frames, *s_pos);
+                    if let Ok((cb, cf, cs)) = attach_collar_on_frame_tracked(
+                        origin, u, v, (pipe_od - 0.6).max(0.6), 3.2, 0.55,
+                        &format!("{sleeve_body}_ShrinkLip{}", ci + 1),
+                    ) {
+                        cuff_bs.push(cb.clone());
+                        bodies.push(cb);
+                        for f in cf { push_unique_u64(&mut feats, f); }
+                        for s in cs { push_unique_val(&mut sks, &s); }
+                    }
+                }
+                if !cuff_bs.is_empty() {
+                    let _ = run_cmd("appearance.assign", json!({ "bodies": cuff_bs, "color": "#111318" }));
+                }
+            }
+        }
+        "marker_yellow" | "marker_white" => {
+            // 마커 튜브: 양단에 짙은 트림 링을 둘러 인쇄 식별 슬리브처럼 뚜렷하게 표시
+            if span_samples.len() >= 2 && span_total >= 8.0 {
+                let mut trim_bs = Vec::new();
+                for (ci, s_pos) in [(1.1_f64).min(span_total * 0.12), span_total - (1.1_f64).min(span_total * 0.12)].iter().enumerate() {
+                    let (origin, _t, u, v) = eval_curve_frame(span_samples, span_cum_s, span_frames, *s_pos);
+                    if let Ok((cb, cf, cs)) = attach_collar_on_frame_tracked(
+                        origin, u, v, pipe_od - 0.1, 2.0, 0.55,
+                        &format!("{sleeve_body}_Trim{}", ci + 1),
+                    ) {
+                        trim_bs.push(cb.clone());
+                        bodies.push(cb);
+                        for f in cf { push_unique_u64(&mut feats, f); }
+                        for s in cs { push_unique_val(&mut sks, &s); }
+                    }
+                }
+                if !trim_bs.is_empty() {
+                    let _ = run_cmd("appearance.assign", json!({ "bodies": trim_bs, "color": "#232830" }));
+                }
+            }
+        }
+        _ => {}
+    }
+    (bodies, feats, sks, rib_cnt)
+}
+
+/// 패널 관통 고무 그로밋(중앙 정렬 이중 플랜지 + 오목 패널홈 넥 + 양단 테이퍼 립)을 생성합니다.
+fn build_panel_grommet_group(
+    span_samples: &[[f64; 3]],
+    span_cum_s: &[f64],
+    span_frames: &[([f64; 3], [f64; 3], [f64; 3])],
+    span_total: f64,
+    bundle_od: f64,
+    wall: f64,
+    color_hex: &str,
+    label_prefix: &str,
+) -> (Vec<String>, Vec<u64>, Vec<Value>) {
+    let mut bodies = Vec::new();
+    let mut feats = Vec::new();
+    let mut sks = Vec::new();
+    if span_samples.len() < 2 || span_total < 2.0 {
+        return (bodies, feats, sks);
+    }
+    let mid_s = span_total * 0.5;
+    let fl_th = wall.max(3.6);
+    let neck_th = wall.max(1.6);
+    let lip_th = (wall * 0.95).clamp(1.1, 2.8);
+    for (gi, (ds, w_col, th_col, suffix)) in [
+        (-8.2_f64, 3.2_f64, lip_th, "LipA"),
+        (-4.4_f64, 3.6_f64, fl_th, "FlangeA"),
+        (0.0_f64, 5.2_f64, neck_th, "Neck"),
+        (4.4_f64, 3.6_f64, fl_th, "FlangeB"),
+        (8.2_f64, 3.2_f64, lip_th, "LipB"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let s_pos = (mid_s + ds).clamp(0.5, (span_total - 0.5).max(0.5));
+        let (origin, _t, u, v) = eval_curve_frame(span_samples, span_cum_s, span_frames, s_pos);
+        if let Ok((gb, gf, gs)) = attach_collar_on_frame_tracked(
+            origin,
+            u,
+            v,
+            bundle_od,
+            *w_col,
+            *th_col,
+            &format!("{label_prefix}_{suffix}_{}", gi + 1),
+        ) {
+            bodies.push(gb);
+            for f in gf { push_unique_u64(&mut feats, f); }
+            for s in gs { push_unique_val(&mut sks, &s); }
+        }
+    }
+    if !bodies.is_empty() {
+        let _ = run_cmd("appearance.assign", json!({ "bodies": bodies, "color": color_hex }));
+    }
+    (bodies, feats, sks)
+}
+
+/// 스팟 테이핑 2단 겹침 랩(기본 넓은 랩 + 중앙 겹침 상단 랩)을 생성합니다.
+fn build_spot_tape_band_group(
+    origin: [f64; 3],
+    u: [f64; 3],
+    v: [f64; 3],
+    bundle_od: f64,
+    band_w: f64,
+    band_th: f64,
+    color_hex: &str,
+    label: &str,
+) -> (Vec<String>, Vec<u64>, Vec<Value>) {
+    let mut bodies = Vec::new();
+    let mut feats = Vec::new();
+    let mut sks = Vec::new();
+    if let Ok((b1, f1, s1)) = attach_collar_on_frame_tracked(origin, u, v, bundle_od, band_w, band_th, label) {
+        bodies.push(b1);
+        for f in f1 { push_unique_u64(&mut feats, f); }
+        for s in s1 { push_unique_val(&mut sks, &s); }
+        if let Ok((b2, f2, s2)) = attach_collar_on_frame_tracked(
+            origin,
+            u,
+            v,
+            bundle_od + band_th * 1.4,
+            (band_w * 0.50).max(3.5),
+            (band_th * 0.90).max(0.5),
+            &format!("{label}_Lap"),
+        ) {
+            bodies.push(b2);
+            for f in f2 { push_unique_u64(&mut feats, f); }
+            for s in s2 { push_unique_val(&mut sks, &s); }
+        }
+    }
+    if !bodies.is_empty() {
+        let _ = run_cmd("appearance.assign", json!({ "bodies": bodies, "color": color_hex }));
+    }
+    (bodies, feats, sks)
 }
 
 fn default_sleeve_action() -> String { "add".to_string() }
@@ -464,43 +751,44 @@ fn attach_cable_tie_on_frame_tracked(
                     "body_name": strap_body_req
                 }),
             ) {
-                let sb = rev_res
-                    .get("created_bodies")
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&strap_body_req)
-                    .to_string();
-                let _ = run_cmd("appearance.assign", json!({ "bodies": [&sb], "color": color_hex }));
-                out_bodies.push(sb);
-                if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut out_feats, sid); }
-                if let Some(fid) = rev_res.get("feature").and_then(|x| x.as_u64()) { push_unique_u64(&mut out_feats, fid); }
-                push_unique_val(&mut out_sks, &sk_ref);
-                strap_built = true;
+                    let sb = rev_res
+                        .get("created_bodies")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&strap_body_req)
+                        .to_string();
+                    out_bodies.push(sb);
+                    if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut out_feats, sid); }
+                    if let Some(fid) = rev_res.get("feature").and_then(|x| x.as_u64()) { push_unique_u64(&mut out_feats, fid); }
+                    push_unique_val(&mut out_sks, &sk_ref);
+                    strap_built = true;
+                } else {
+                    discard_orphan_sketch(&sk_ref);
+                }
             } else {
                 discard_orphan_sketch(&sk_ref);
             }
-        } else {
-            discard_orphan_sketch(&sk_ref);
         }
-    }
-    if !strap_built {
-        let (strap_b, sf, ss) = attach_collar_on_frame_tracked(
-            origin,
-            u,
-            v,
-            inner_od,
-            band_w,
-            band_th,
-            label,
-        )?;
-        let _ = run_cmd("appearance.assign", json!({ "bodies": [&strap_b], "color": color_hex }));
-        out_bodies.push(strap_b);
-        for f in sf { push_unique_u64(&mut out_feats, f); }
-        for s in ss { push_unique_val(&mut out_sks, &s); }
-    }
+        if !strap_built {
+            let (strap_b, sf, ss) = attach_collar_on_frame_tracked(
+                origin,
+                u,
+                v,
+                inner_od,
+                band_w,
+                band_th,
+                label,
+            )?;
+            out_bodies.push(strap_b);
+            for f in sf { push_unique_u64(&mut out_feats, f); }
+            for s in ss { push_unique_val(&mut out_sks, &s); }
+        }
 
     if !add_head {
+        if !out_bodies.is_empty() {
+            let _ = run_cmd("appearance.assign", json!({ "bodies": out_bodies, "color": color_hex }));
+        }
         return Ok((out_bodies, out_feats, out_sks));
     }
 
@@ -589,7 +877,6 @@ fn attach_cable_tie_on_frame_tracked(
                     .and_then(|v| v.as_str())
                     .unwrap_or(&head_body_req)
                     .to_string();
-                let _ = run_cmd("appearance.assign", json!({ "bodies": [&hb], "color": color_hex }));
                 out_bodies.push(hb);
                 if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut out_feats, sid); }
                 if let Some(fid) = ext_res.get("feature").and_then(|x| x.as_u64()) { push_unique_u64(&mut out_feats, fid); }
@@ -662,7 +949,6 @@ fn attach_cable_tie_on_frame_tracked(
                     .and_then(|v| v.as_str())
                     .unwrap_or(&tail_body_req)
                     .to_string();
-                let _ = run_cmd("appearance.assign", json!({ "bodies": [&tb], "color": color_hex }));
                 out_bodies.push(tb);
                 if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut out_feats, sid); }
                 if let Some(fid) = ext_res.get("feature").and_then(|x| x.as_u64()) { push_unique_u64(&mut out_feats, fid); }
@@ -675,6 +961,9 @@ fn attach_cable_tie_on_frame_tracked(
         }
     }
 
+    if !out_bodies.is_empty() {
+        let _ = run_cmd("appearance.assign", json!({ "bodies": out_bodies, "color": color_hex }));
+    }
     Ok((out_bodies, out_feats, out_sks))
 }
 
@@ -1717,44 +2006,26 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
 
     let mut tie_band_count = 0usize;
     if p.sleeve_kind == "panel_grommet" {
-        // 패널 관통 고무 그로밋: 데이텀 평면 없이 Bishop 프레임 위 양측 플랜지 + 중앙 넥 이중 단차 칼라 배치
-        let grom_od = (base_od + 2.0 * wall.max(2.5)).max(base_od + 6.0);
-        let mut built_names: Vec<String> = Vec::new();
-        for (gi, (t_loc, w_col, th_col, suffix)) in [
-            (0.08_f64, 3.0_f64, wall.max(3.5), "FlangeA"),
-            (0.18_f64, 4.0_f64, wall.max(1.8), "Neck"),
-            (0.28_f64, 3.0_f64, wall.max(3.5), "FlangeB"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            if span_samples.len() >= 2 {
-                let (origin, _t, u, v) =
-                    eval_curve_frame(&span_samples, &span_cum_s, &span_frames, span_total * (*t_loc));
-                if let Ok((gb, gf, gs)) = attach_collar_on_frame_tracked(
-                    origin,
-                    u,
-                    v,
-                    base_od,
-                    *w_col,
-                    *th_col,
-                    &format!("{hid}_Grommet_R{run_id}_{suffix}_{}", gi + 1),
-                ) {
-                    let _ = run_cmd("appearance.assign", json!({ "bodies": [&gb], "color": color_hex }));
-                    built_names.push(gb.clone());
-                    new_bodies.push(gb);
-                    for f in gf { push_unique_u64(&mut new_feats, f); }
-                    for s in gs { push_unique_val(&mut new_sketches, &s); }
-                }
-            }
-        }
-        sleeve_body = built_names
+        // 패널 관통 고무 그로밋: 선택 구간 중앙에 이중 플랜지 + 오목 패널홈 넥 + 양단 테이퍼 립
+        let (g_bs, g_fs, g_sks) = build_panel_grommet_group(
+            &span_samples,
+            &span_cum_s,
+            &span_frames,
+            span_total,
+            base_od,
+            wall,
+            color_hex,
+            &format!("{hid}_Grommet_R{run_id}"),
+        );
+        sleeve_body = g_bs
             .first()
             .cloned()
             .unwrap_or_else(|| format!("{hid}_Grommet_R{run_id}"));
-        let _ = grom_od;
+        new_bodies.extend(g_bs);
+        for f in g_fs { push_unique_u64(&mut new_feats, f); }
+        for s in g_sks { push_unique_val(&mut new_sketches, &s); }
     } else if matches!(p.sleeve_kind.as_str(), "spot_tape_pitch" | "ties_only") {
-        // 일정 간격/개수 스팟 테이핑 또는 케이블타이(스트랩 + 잠금 헤드 블록 + 꼬리 팁) 단독 배치
+        // 일정 간격/개수 2단 겹침 스팟 테이핑 또는 사실적 케이블타이(스트랩 + 래치 헤드 + 테이퍼 꼬리 팁) 단독 배치
         let is_tape = p.sleeve_kind == "spot_tape_pitch";
         let (band_w, band_th) = resolve_tie_dims(&p.sleeve_kind, p.tie_width_mm, p.tie_thickness_mm);
         let span_len = (s1 - s0).max(0.0);
@@ -1773,42 +2044,51 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
                 eval_curve_frame(&span_samples, &span_cum_s, &span_frames, span_total * frac);
             let b_nm = format!("{hid}_{tag}_R{run_id}_{}", i + 1);
             if is_tape {
-                if let Ok((tb, tfeats, tsks)) = attach_collar_on_frame_tracked(
+                let (tbs, tfeats, tsks) = build_spot_tape_band_group(
+                    origin, u, v, base_od, band_w, band_th, color_hex, &b_nm,
+                );
+                if !tbs.is_empty() {
+                    tie_band_count += 1;
+                }
+                for tb in tbs {
+                    tie_bodies.push(tb.clone());
+                    new_bodies.push(tb);
+                }
+                for f in tfeats { push_unique_u64(&mut new_feats, f); }
+                for s in tsks { push_unique_val(&mut new_sketches, &s); }
+            } else {
+                match attach_cable_tie_on_frame_tracked(
                     origin,
                     u,
                     v,
                     base_od,
                     band_w,
                     band_th,
+                    p.add_tie_head,
+                    p.tie_head_angle_deg,
+                    color_hex,
                     &b_nm,
                 ) {
-                    let _ = run_cmd("appearance.assign", json!({ "bodies": [&tb], "color": color_hex }));
-                    tie_bodies.push(tb.clone());
-                    new_bodies.push(tb);
-                    tie_band_count += 1;
-                    for f in tfeats { push_unique_u64(&mut new_feats, f); }
-                    for s in tsks { push_unique_val(&mut new_sketches, &s); }
+                    Ok((tbs, tfeats, tsks)) => {
+                        for tb in tbs {
+                            tie_bodies.push(tb.clone());
+                            new_bodies.push(tb);
+                        }
+                        tie_band_count += 1;
+                        for f in tfeats { push_unique_u64(&mut new_feats, f); }
+                        for s in tsks { push_unique_val(&mut new_sketches, &s); }
+                    }
+                    Err(e) => {
+                        log_msg(Level::Warn, &format!("[Harness-Tie] {b_nm} 생성 실패: {e:?}"));
+                    }
                 }
-            } else if let Ok((tbs, tfeats, tsks)) = attach_cable_tie_on_frame_tracked(
-                origin,
-                u,
-                v,
-                base_od,
-                band_w,
-                band_th,
-                p.add_tie_head,
-                p.tie_head_angle_deg,
-                color_hex,
-                &b_nm,
-            ) {
-                for tb in tbs {
-                    tie_bodies.push(tb.clone());
-                    new_bodies.push(tb);
-                }
-                tie_band_count += 1;
-                for f in tfeats { push_unique_u64(&mut new_feats, f); }
-                for s in tsks { push_unique_val(&mut new_sketches, &s); }
             }
+        }
+        if new_bodies.is_empty() {
+            return Err(invalid_input(
+                "sleeve_kind",
+                format!("{label_ko} 형상을 생성하지 못했습니다. 대상 배선 길이나 타이 옵션을 확인해 주세요."),
+            ));
         }
         sleeve_body = tie_bodies
             .first()
@@ -1893,22 +2173,24 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             push_unique_u64(&mut new_feats, fid);
         }
 
-        // v1.3.8: 주름관 선택 시 골 파이프 위에 사다리꼴·챔퍼 3D 주름 리브(`solid.revolve`, 최대 60개 자동 피치) 생성
-        if p.sleeve_kind == "corrugated_loom" && span_samples.len() >= 2 {
-            let (rib_bs, rib_fs, rib_sks, rib_cnt) = build_corrugated_ribs_on_curve(
-                &span_samples,
-                &span_cum_s,
-                &span_frames,
-                span_total,
-                pipe_od,
-                sleeve_od,
-                corr_pitch_eff,
-                color_hex,
-                &sleeve_body,
-            );
-            for b in rib_bs { new_bodies.push(b); }
-            for f in rib_fs { push_unique_u64(&mut new_feats, f); }
-            for s in rib_sks { push_unique_val(&mut new_sketches, &s); }
+        // v1.4.0: 피복 종류별 고유 3D 시각 특징 적용 (주름관 리브, 편조 교차 나선, 테이프 겹침선, 열수축/마커 트림 링)
+        let (sig_bs, sig_fs, sig_sks, rib_cnt) = build_sleeve_signature_details(
+            &p.sleeve_kind,
+            &span_pts,
+            &span_samples,
+            &span_cum_s,
+            &span_frames,
+            span_total,
+            pipe_od,
+            sleeve_od,
+            corr_pitch_eff,
+            color_hex,
+            &sleeve_body,
+        );
+        for b in sig_bs { new_bodies.push(b); }
+        for f in sig_fs { push_unique_u64(&mut new_feats, f); }
+        for s in sig_sks { push_unique_val(&mut new_sketches, &s); }
+        if p.sleeve_kind == "corrugated_loom" {
             log_msg(
                 Level::Info,
                 &format!(
@@ -3230,33 +3512,19 @@ pub(crate) fn rebuild_sleeves_on_path(
             for f in sf { push_unique_u64(&mut sl_feats, f); }
             for s in ssk { push_unique_val(&mut sl_sks, &s); }
         } else if kind == "panel_grommet" {
-            for (gi, (t_loc, w_col, th_col, suffix)) in [
-                (0.08_f64, 3.0_f64, wall.max(3.5), "FlangeA"),
-                (0.18_f64, 4.0_f64, wall.max(1.8), "Neck"),
-                (0.28_f64, 3.0_f64, wall.max(3.5), "FlangeB"),
-            ]
-            .iter()
-            .enumerate()
-            {
-                if span_samples.len() >= 2 {
-                    let (origin, _t, u, v) =
-                        eval_curve_frame(&span_samples, &span_cum_s, &span_frames, span_total * (*t_loc));
-                    if let Ok((gb, gf, gs)) = attach_collar_on_frame_tracked(
-                        origin,
-                        u,
-                        v,
-                        bundle_od,
-                        *w_col,
-                        *th_col,
-                        &format!("{hid}_Grommet_R{run_id}_{}_{suffix}_{}", idx + 1, gi + 1),
-                    ) {
-                        let _ = run_cmd("appearance.assign", json!({ "bodies": [&gb], "color": color_hex }));
-                        sl_bodies.push(gb);
-                        for f in gf { push_unique_u64(&mut sl_feats, f); }
-                        for s in gs { push_unique_val(&mut sl_sks, &s); }
-                    }
-                }
-            }
+            let (g_bs, g_fs, g_sks) = build_panel_grommet_group(
+                &span_samples,
+                &span_cum_s,
+                &span_frames,
+                span_total,
+                bundle_od,
+                wall,
+                color_hex,
+                &format!("{hid}_Grommet_R{run_id}_{}", idx + 1),
+            );
+            sl_bodies.extend(g_bs);
+            for f in g_fs { push_unique_u64(&mut sl_feats, f); }
+            for s in g_sks { push_unique_val(&mut sl_sks, &s); }
             if sl_bodies.is_empty() {
                 continue;
             }
@@ -3279,15 +3547,15 @@ pub(crate) fn rebuild_sleeves_on_path(
                     eval_curve_frame(&span_samples, &span_cum_s, &span_frames, span_total * frac);
                 let b_nm = format!("{hid}_{tag}_R{run_id}_{}_{}", idx + 1, bi + 1);
                 if is_tape {
-                    if let Ok((tb, tfeats, tsks)) = attach_collar_on_frame_tracked(
-                        origin, u, v, bundle_od, band_w, band_th, &b_nm,
-                    ) {
-                        let _ = run_cmd("appearance.assign", json!({ "bodies": [&tb], "color": color_hex }));
-                        sl_bodies.push(tb);
+                    let (tbs, tfeats, tsks) = build_spot_tape_band_group(
+                        origin, u, v, bundle_od, band_w, band_th, color_hex, &b_nm,
+                    );
+                    if !tbs.is_empty() {
                         rebuilt_tie_count += 1;
-                        for f in tfeats { push_unique_u64(&mut sl_feats, f); }
-                        for s in tsks { push_unique_val(&mut sl_sks, &s); }
                     }
+                    for tb in tbs { sl_bodies.push(tb); }
+                    for f in tfeats { push_unique_u64(&mut sl_feats, f); }
+                    for s in tsks { push_unique_val(&mut sl_sks, &s); }
                 } else if let Ok((tbs, tfeats, tsks)) = attach_cable_tie_on_frame_tracked(
                     origin,
                     u,
@@ -3375,22 +3643,22 @@ pub(crate) fn rebuild_sleeves_on_path(
             push_unique_val(&mut sl_sks, &sk_ref);
             sl_bodies.push(sb.clone());
 
-            if kind == "corrugated_loom" && span_samples.len() >= 2 {
-                let (rib_bs, rib_fs, rib_sks, _rc) = build_corrugated_ribs_on_curve(
-                    &span_samples,
-                    &span_cum_s,
-                    &span_frames,
-                    span_total,
-                    pipe_od,
-                    sleeve_od,
-                    corr_pitch_eff,
-                    color_hex,
-                    &sb,
-                );
-                for b in rib_bs { sl_bodies.push(b); }
-                for f in rib_fs { push_unique_u64(&mut sl_feats, f); }
-                for s in rib_sks { push_unique_val(&mut sl_sks, &s); }
-            }
+            let (sig_bs, sig_fs, sig_sks, _rc) = build_sleeve_signature_details(
+                kind,
+                &span_pts,
+                &span_samples,
+                &span_cum_s,
+                &span_frames,
+                span_total,
+                pipe_od,
+                sleeve_od,
+                corr_pitch_eff,
+                color_hex,
+                &sb,
+            );
+            for b in sig_bs { sl_bodies.push(b); }
+            for f in sig_fs { push_unique_u64(&mut sl_feats, f); }
+            for s in sig_sks { push_unique_val(&mut sl_sks, &s); }
 
             // 피복 위 추가 케이블타이도 경로 수정 후 동일한 간격·개수·헤드 디테일로 재생성
             let fracs = resolve_tie_fracs(

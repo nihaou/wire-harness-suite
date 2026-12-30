@@ -477,10 +477,16 @@ fn vec_norm_re(v: [f64; 3]) -> Option<[f64; 3]> {
 
 /// 3D 곡선 번들 주위를 감싸는 실제 나선형 스파이럴 랩(`spiral_wrap`) 솔리드 바디 생성 헬퍼.
 /// Bishop 프레임으로 곡선을 따라 일정 피치의 3D 나선 제어점 스플라인을 만든 뒤 `solid.pipe`로 스윕합니다.
-pub(crate) fn build_helical_spiral_wrap_body(
+/// Bishop 프레임으로 곡선을 따라 지정 위상·회전방향·굵기의 3D 나선 B-스플라인 파이프를 생성합니다.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_helical_strand_body(
     center_pts: &[[f64; 3]],
     bundle_od: f64,
     pitch_mm: f64,
+    phase_rad: f64,
+    direction: f64,
+    radius_offset_mm: f64,
+    strand_od_mm: f64,
     color_hex: &str,
     body_name: &str,
     sk_name: &str,
@@ -488,14 +494,15 @@ pub(crate) fn build_helical_spiral_wrap_body(
     let (samples, cum_s) = sample_centerline_for_kind(center_pts, "auto_spline_3d");
     let total_len = cum_s.last().copied().unwrap_or(0.0);
     if samples.len() < 2 || total_len < 6.0 {
-        return Err(invalid_input("spiral_wrap", "스파이럴 랩을 감을 구간 길이가 너무 짧습니다."));
+        return Err(invalid_input("spiral_wrap", "나선 피복을 감을 구간 길이가 너무 짧습니다."));
     }
     let frames = crate::strip_engine::compute_bishop_frames(&samples);
-    let pitch = pitch_mm.clamp((bundle_od * 0.9).max(7.0), 28.0);
-    let turns = (total_len / pitch).clamp(1.2, 12.0);
+    let pitch = pitch_mm.clamp((bundle_od * 0.65).max(5.5), 32.0);
+    let turns = (total_len / pitch).clamp(1.2, 14.0);
     let n_pts = ((turns * 6.0).ceil() as usize).clamp(12, 84);
-    let r_helix = bundle_od * 0.5 + (bundle_od * 0.12).clamp(0.8, 2.0);
-    let band_od = (bundle_od * 0.16).clamp(1.2, 2.6);
+    let r_helix = bundle_od * 0.5 + radius_offset_mm.max(0.2);
+    let band_od = strand_od_mm.clamp(0.6, 5.0);
+    let dir = if direction < 0.0 { -1.0 } else { 1.0 };
 
     let mut helix_pts: Vec<[f64; 3]> = Vec::with_capacity(n_pts + 1);
     for i in 0..=n_pts {
@@ -514,7 +521,7 @@ pub(crate) fn build_helical_spiral_wrap_body(
             samples[idx][2] + (samples[next_i][2] - samples[idx][2]) * lt,
         ];
         let (_t, n_vec, b_vec) = frames[idx.min(frames.len() - 1)];
-        let theta = 2.0 * std::f64::consts::PI * turns * frac;
+        let theta = phase_rad + dir * 2.0 * std::f64::consts::PI * turns * frac;
         let off = vec_add(
             vec_scale(n_vec, r_helix * theta.cos()),
             vec_scale(b_vec, r_helix * theta.sin()),
@@ -527,7 +534,15 @@ pub(crate) fn build_helical_spiral_wrap_body(
     let pts_json: Vec<Value> = helix_pts.iter().map(|pt| json!([pt[0], pt[1], pt[2]])).collect();
     let sp_draw = run_cmd("sketch.spline3d.control_point", json!({ "points": pts_json }));
     let fin_res = run_cmd("sketch.finish", json!({}));
-    let sp_res = sp_draw?;
+    let sp_res = match sp_draw {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(sid) = sk_ref.as_u64() {
+                let _ = run_cmd("timeline.delete", json!({ "features": [sid] }));
+            }
+            return Err(e);
+        }
+    };
     let curves = extract_created_curves_3d(&sp_res);
     let fin_val = fin_res?;
     if sk_ref.is_string() {
@@ -535,7 +550,7 @@ pub(crate) fn build_helical_spiral_wrap_body(
             sk_ref = id;
         }
     }
-    let pr = run_cmd(
+    let pr = match run_cmd(
         "solid.pipe",
         json!({
             "path_sketch": sk_ref,
@@ -545,7 +560,15 @@ pub(crate) fn build_helical_spiral_wrap_body(
             "name": format!("{body_name} Spiral"),
             "body_name": body_name
         }),
-    )?;
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(sid) = sk_ref.as_u64() {
+                let _ = run_cmd("timeline.delete", json!({ "features": [sid] }));
+            }
+            return Err(e);
+        }
+    };
     let actual_body = pr
         .get("created_bodies")
         .and_then(|v| v.as_array())
@@ -562,6 +585,30 @@ pub(crate) fn build_helical_spiral_wrap_body(
         push_unique_u64(&mut feats, fid);
     }
     Ok((actual_body, feats, vec![sk_ref]))
+}
+
+pub(crate) fn build_helical_spiral_wrap_body(
+    center_pts: &[[f64; 3]],
+    bundle_od: f64,
+    pitch_mm: f64,
+    color_hex: &str,
+    body_name: &str,
+    sk_name: &str,
+) -> Result<(String, Vec<u64>, Vec<Value>), PluginError> {
+    let r_off = (bundle_od * 0.12).clamp(0.8, 2.0);
+    let band_od = (bundle_od * 0.16).clamp(1.2, 2.6);
+    build_helical_strand_body(
+        center_pts,
+        bundle_od,
+        pitch_mm,
+        0.0,
+        1.0,
+        r_off,
+        band_od,
+        color_hex,
+        body_name,
+        sk_name,
+    )
 }
 
 /// 다중 배선 나란히 병렬 정렬(`bunch_wires`):
