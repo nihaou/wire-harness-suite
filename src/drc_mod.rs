@@ -193,7 +193,7 @@ pub(crate) fn update_drc_dialog_fields(values_str: &str) -> Result<String, Plugi
     Ok(Value::Object(patch).to_string())
 }
 
-fn spawn_drc_marker(pt: [f64; 3], radius: f64, name: &str, color_hex: &str) -> Option<String> {
+fn spawn_drc_marker(pt: [f64; 3], radius: f64, name: &str, color_hex: &str) -> Option<(String, Option<u64>)> {
     let res = run_cmd(
         "solid.sphere",
         json!({
@@ -212,8 +212,9 @@ fn spawn_drc_marker(pt: [f64; 3], radius: f64, name: &str, color_hex: &str) -> O
         .and_then(|v| v.as_str())
         .unwrap_or(name)
         .to_string();
+    let fid = res.get("feature").and_then(|v| v.as_u64());
     let _ = run_cmd("appearance.assign", json!({ "bodies": [&actual], "color": color_hex }));
-    Some(actual)
+    Some((actual, fid))
 }
 
 pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
@@ -261,8 +262,34 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
     let mut marker_bodies: Vec<String> = Vec::new();
     let mut total_ng = 0usize;
     let mut total_warn = 0usize;
+    let doc_snap_markers = if !in_preview {
+        run_cmd("document.inspect", json!({ "timeline": "summary", "bodies": "names" })).ok()
+    } else {
+        None
+    };
 
     for (hid, mut rec) in targets {
+        // v1.3.7: 재검사 시 기존 DRC 마커 구체가 누적되지 않도록 이전 DRC_{hid}_* 구체를 먼저 정리
+        if !in_preview {
+            let saved_b: Vec<String> = rec
+                .get("drc_marker_bodies")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let saved_f: Vec<u64> = rec
+                .get("drc_marker_features")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
+                .unwrap_or_default();
+            crate::harness_mod::cleanup_drc_markers_for_harness(
+                &hid,
+                &saved_b,
+                &saved_f,
+                doc_snap_markers.as_ref(),
+            );
+        }
+        let mut h_marker_bodies: Vec<String> = Vec::new();
+        let mut h_marker_feats: Vec<u64> = Vec::new();
         let od = rec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(6.0);
         let wire_spec = rec.get("wire_spec").and_then(|v| v.as_str()).unwrap_or("kiv_1.5sq");
         let duty = rec.get("routing_duty").and_then(|v| v.as_str()).unwrap_or("fixed");
@@ -305,8 +332,10 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                         h_status = "NG";
                         issues.push(format!("자가교차 위험 곡률: R={min_r:.1}mm < 최소허용 {:.1}mm", od * 0.5));
                         if p.show_violation_markers && marker_bodies.len() < 16 {
-                            if let Some(m) = spawn_drc_marker(wpt, (od * 0.6).max(2.0), &format!("DRC_{hid}_BendNG"), "#d93025") {
-                                marker_bodies.push(m);
+                            if let Some((m, mf)) = spawn_drc_marker(wpt, (od * 0.6).max(2.0), &format!("DRC_{hid}_BendNG"), "#d93025") {
+                                marker_bodies.push(m.clone());
+                                h_marker_bodies.push(m);
+                                if let Some(fid) = mf { h_marker_feats.push(fid); }
                             }
                         }
                     } else if min_r < req_r_mm {
@@ -315,8 +344,10 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                         }
                         issues.push(format!("최소 굽힘반경 미달: R={min_r:.1}mm < 기준 R_min={req_r_mm:.1}mm"));
                         if p.show_violation_markers && marker_bodies.len() < 16 {
-                            if let Some(m) = spawn_drc_marker(wpt, (od * 0.55).max(1.8), &format!("DRC_{hid}_BendWarn"), "#f4b400") {
-                                marker_bodies.push(m);
+                            if let Some((m, mf)) = spawn_drc_marker(wpt, (od * 0.55).max(1.8), &format!("DRC_{hid}_BendWarn"), "#f4b400") {
+                                marker_bodies.push(m.clone());
+                                h_marker_bodies.push(m);
+                                if let Some(fid) = mf { h_marker_feats.push(fid); }
                             }
                         }
                     }
@@ -372,8 +403,10 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                             issues.push(format!("3D 간섭 충돌: {a} ↔ {b} ({vol:.2} mm³)"));
                             if idx < 4 && p.show_violation_markers && marker_bodies.len() < 16 {
                                 if let Some(cpt) = ov.get("center").and_then(parse_vec3) {
-                                    if let Some(m) = spawn_drc_marker(cpt, (od * 0.65).max(2.2), &format!("DRC_{hid}_Clash{}", idx + 1), "#d93025") {
-                                        marker_bodies.push(m);
+                                    if let Some((m, mf)) = spawn_drc_marker(cpt, (od * 0.65).max(2.2), &format!("DRC_{hid}_Clash{}", idx + 1), "#d93025") {
+                                        marker_bodies.push(m.clone());
+                                        h_marker_bodies.push(m);
+                                        if let Some(fid) = mf { h_marker_feats.push(fid); }
                                     }
                                 }
                             }
@@ -396,8 +429,10 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                                 if idx < 3 && p.show_violation_markers && marker_bodies.len() < 16 {
                                     if let (Some(fa), Some(fb)) = (nr.get("from").and_then(parse_vec3), nr.get("to").and_then(parse_vec3)) {
                                         let mid = [0.5 * (fa[0] + fb[0]), 0.5 * (fa[1] + fb[1]), 0.5 * (fa[2] + fb[2])];
-                                        if let Some(m) = spawn_drc_marker(mid, (od * 0.5).max(1.8), &format!("DRC_{hid}_Clr{}", idx + 1), "#f4b400") {
-                                            marker_bodies.push(m);
+                                        if let Some((m, mf)) = spawn_drc_marker(mid, (od * 0.5).max(1.8), &format!("DRC_{hid}_Clr{}", idx + 1), "#f4b400") {
+                                            marker_bodies.push(m.clone());
+                                            h_marker_bodies.push(m);
+                                            if let Some(fid) = mf { h_marker_feats.push(fid); }
                                         }
                                     }
                                 }
@@ -550,8 +585,10 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                                     "midpoint": mid_pt
                                 }));
                                 if p.show_violation_markers && marker_bodies.len() < 16 {
-                                    if let Some(m) = spawn_drc_marker(mid_pt, (od * 0.55).max(2.0), &format!("DRC_{hid}_EMI_{oid}"), "#8e24aa") {
-                                        marker_bodies.push(m);
+                                    if let Some((m, mf)) = spawn_drc_marker(mid_pt, (od * 0.55).max(2.0), &format!("DRC_{hid}_EMI_{oid}"), "#8e24aa") {
+                                        marker_bodies.push(m.clone());
+                                        h_marker_bodies.push(m);
+                                        if let Some(fid) = mf { h_marker_feats.push(fid); }
                                     }
                                 }
                             }
@@ -587,9 +624,13 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
             "issues": issues
         });
 
-        if p.update_harness_status && !in_preview {
-            rec["overall_status"] = json!(h_status);
-            rec["drc_report"] = drc_summary.clone();
+        if !in_preview {
+            rec["drc_marker_bodies"] = json!(h_marker_bodies);
+            rec["drc_marker_features"] = json!(h_marker_feats);
+            if p.update_harness_status {
+                rec["overall_status"] = json!(h_status);
+                rec["drc_report"] = drc_summary.clone();
+            }
             save_harness_record_inner(&hid, rec, in_preview);
         }
 

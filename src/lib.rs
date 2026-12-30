@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.3.6, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.3.7, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.3.6");
+        assert_eq!(manifest["version"], "1.3.7");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -9621,5 +9621,120 @@ mod tests {
             },
         );
         res.expect("v1.3.6 sleeve color/tie/rebuild/delete test must pass");
+    }
+
+    #[test]
+    fn test_v137_delete_harness_cleans_drc_and_orphan_marker_spheres() {
+        let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "body": "Harness_R1_KIV",
+                        "all_bodies": ["Harness_R1_KIV"],
+                        "owned_features": [101, 102],
+                        "owned_sketches": [101],
+                        "drc_marker_bodies": ["DRC_H_R1_BendNG", "DRC_H_R1_Clr1"],
+                        "drc_marker_features": [301, 302]
+                    }
+                },
+                "polarity_harnesses": {}
+            }
+        })));
+        let sr = saved_doc.clone();
+        let doc_bodies: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(vec![
+            "Flange".to_string(),
+            "Harness_R1_KIV".to_string(),
+            "DRC_H_R1_BendNG".to_string(),
+            "DRC_H_R1_Clr1".to_string(),
+            "DRC_H_R9_Clash1".to_string(),
+            "WH_PreviewPt_R9_P1".to_string(),
+            "WH_EditPt_P1".to_string(),
+            "WH_DelPt".to_string(),
+        ]));
+        let db = doc_bodies.clone();
+        let deleted_feats: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
+        let df = deleted_feats.clone();
+        let removed_bodies: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let rb = removed_bodies.clone();
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(sr.borrow().to_string()),
+                    "storage.patch" => {
+                        if let Some(hm) = v.pointer("/patch/harnesses").and_then(|x| x.as_object()) {
+                            let mut d = sr.borrow_mut();
+                            for (k, val) in hm {
+                                if val.is_null() {
+                                    d["document"]["harnesses"].as_object_mut().unwrap().remove(k);
+                                } else {
+                                    d["document"]["harnesses"][k] = val.clone();
+                                }
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "document.inspect" => Ok(json!({
+                        "bodies": db.borrow().clone(),
+                        "timeline": [
+                            { "id": 101, "name": "Harness3D_R1", "created_bodies": [] },
+                            { "id": 102, "name": "Harness_R1_KIV", "created_bodies": ["Harness_R1_KIV"] },
+                            { "id": 301, "name": "DRC_H_R1_BendNG", "created_bodies": ["DRC_H_R1_BendNG"] },
+                            { "id": 302, "name": "DRC_H_R1_Clr1", "created_bodies": ["DRC_H_R1_Clr1"] },
+                            { "id": 303, "name": "DRC_H_R9_Clash1", "created_bodies": ["DRC_H_R9_Clash1"] },
+                            { "id": 304, "name": "WH_PreviewPt_R9_P1", "created_bodies": ["WH_PreviewPt_R9_P1"] },
+                            { "id": 305, "name": "WH_EditPt_P1", "created_bodies": ["WH_EditPt_P1"] },
+                            { "id": 306, "name": "WH_DelPt", "created_bodies": ["WH_DelPt"] }
+                        ],
+                        "sketches": []
+                    }).to_string()),
+                    "timeline.delete" => {
+                        let fs: Vec<u64> = v["features"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect();
+                        df.borrow_mut().extend(fs);
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "solid.remove" => {
+                        let bs: Vec<String> = v["bodies"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+                        rb.borrow_mut().extend(bs);
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                // 1) Deleting the last harness H_R1 MUST delete H_R1 + its DRC spheres + orphan DRC_H_R9_* + WH_* spheres (and NEVER Flange!)
+                let out1: Value = serde_json::from_str(&execute_entry(
+                    "delete-harness",
+                    &json!({ "harness_id": "H_R1" }).to_string(),
+                )?)
+                .unwrap();
+                assert_eq!(out1["status"], json!("ok"));
+                let dfs = deleted_feats.borrow().clone();
+                for fid in [101u64, 102, 301, 302, 303, 304, 305, 306] {
+                    assert!(dfs.contains(&fid), "expected feature {fid} deleted, got {dfs:?}");
+                }
+                assert!(removed_bodies.borrow().iter().all(|b| b != "Flange"));
+
+                // 2) Calling delete_all_harnesses when storage is ALREADY empty MUST still sweep leftover DRC/preview spheres!
+                deleted_feats.borrow_mut().clear();
+                removed_bodies.borrow_mut().clear();
+                let out2: Value = serde_json::from_str(&execute_entry(
+                    "delete-harness",
+                    &json!({ "delete_all_harnesses": true }).to_string(),
+                )?)
+                .unwrap();
+                assert_eq!(out2["status"], json!("ok"));
+                assert!(deleted_feats.borrow().contains(&303));
+                assert!(deleted_feats.borrow().contains(&304));
+                assert!(deleted_feats.borrow().contains(&305));
+                assert!(deleted_feats.borrow().contains(&306));
+                assert!(removed_bodies.borrow().iter().all(|b| b != "Flange"));
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("v1.3.7 orphan DRC & marker sphere cleanup test must pass");
     }
 }

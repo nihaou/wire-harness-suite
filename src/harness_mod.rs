@@ -11936,6 +11936,169 @@ fn inspect_harness_entry(p: &InspectHarnessParams) -> Result<String, PluginError
     .to_string())
 }
 
+/// v1.3.7: 특정 하네스의 DRC 마커 구체(`DRC_{hid}_*`)를 타임라인/바디에서 정리합니다.
+pub(crate) fn cleanup_drc_markers_for_harness(
+    hid: &str,
+    saved_bodies: &[String],
+    saved_features: &[u64],
+    doc_snap: Option<&Value>,
+) -> (usize, Vec<String>) {
+    let mut del_feats: Vec<u64> = Vec::new();
+    let mut del_bodies: Vec<String> = Vec::new();
+    for &f in saved_features {
+        push_unique_u64(&mut del_feats, f);
+    }
+    for b in saved_bodies {
+        if !b.is_empty() && !del_bodies.contains(b) {
+            del_bodies.push(b.clone());
+        }
+    }
+    let pfx = format!("DRC_{hid}_");
+    let own_doc;
+    let doc_ref = match doc_snap {
+        Some(d) => Some(d),
+        None => {
+            own_doc = run_cmd("document.inspect", json!({ "timeline": "summary", "bodies": "names" })).ok();
+            own_doc.as_ref()
+        }
+    };
+    if let Some(doc) = doc_ref {
+        if let Some(tl) = doc.get("timeline").and_then(|v| v.as_array()) {
+            for item in tl {
+                let Some(fid) = item.get("id").or_else(|| item.get("feature")).and_then(|v| v.as_u64()) else {
+                    continue;
+                };
+                let nm = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let cb_hit = item
+                    .get("created_bodies")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| arr.iter().filter_map(|x| x.as_str()).any(|b| b.starts_with(&pfx)));
+                if nm.starts_with(&pfx) || cb_hit {
+                    push_unique_u64(&mut del_feats, fid);
+                }
+            }
+        }
+        if let Some(bs) = doc.get("bodies").and_then(|v| v.as_array()) {
+            for b in bs {
+                if let Some(bn) = b.as_str().or_else(|| b.get("name").and_then(|n| n.as_str())) {
+                    if bn.starts_with(&pfx) && !del_bodies.iter().any(|x| x == bn) {
+                        del_bodies.push(bn.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut feats_deleted = 0usize;
+    if !del_feats.is_empty() {
+        del_feats.sort_unstable();
+        del_feats.reverse();
+        if run_cmd("timeline.delete", json!({ "features": del_feats })).is_ok() {
+            feats_deleted = del_feats.len();
+        }
+    }
+    let mut removed_bodies: Vec<String> = Vec::new();
+    if !del_bodies.is_empty() {
+        if run_cmd("solid.remove", json!({ "bodies": del_bodies })).is_ok() {
+            removed_bodies = del_bodies;
+        }
+    }
+    (feats_deleted, removed_bodies)
+}
+
+/// v1.3.7: 삭제된 하네스의 DRC 마커 구체(`DRC_{hid}_*`) 및 고아 마커 구체(`WH_Preview*`, `WH_EditPt*`, `WH_DelPt`, 미소속 `DRC_*`)를 일괄 정리합니다.
+fn cleanup_orphan_marker_spheres(
+    deleted_ids: &[String],
+    remaining_ids: &HashSet<String>,
+    saved_marker_bodies: &[String],
+    saved_marker_features: &[u64],
+    sweep_temp_markers: bool,
+    doc_snap: Option<&Value>,
+) -> (usize, Vec<String>) {
+    let mut del_feats: Vec<u64> = Vec::new();
+    let mut del_bodies: Vec<String> = Vec::new();
+    for &f in saved_marker_features {
+        push_unique_u64(&mut del_feats, f);
+    }
+    for b in saved_marker_bodies {
+        if !b.is_empty() && !del_bodies.contains(b) {
+            del_bodies.push(b.clone());
+        }
+    }
+    let is_target_marker_name = |nm: &str| -> bool {
+        if nm.starts_with("DRC_") {
+            // 삭제 대상 하네스 소속이거나, 남아있는 하네스 목록 어디에도 속하지 않는 고아 DRC 구체는 삭제
+            if deleted_ids.iter().any(|id| nm.starts_with(&format!("DRC_{id}_"))) {
+                return true;
+            }
+            if remaining_ids.is_empty() {
+                return true;
+            }
+            return !remaining_ids.iter().any(|id| nm.starts_with(&format!("DRC_{id}_")));
+        }
+        if sweep_temp_markers {
+            return nm.starts_with("WH_PreviewPt")
+                || nm.starts_with("WH_PreviewMove")
+                || nm.starts_with("WH_EditPt")
+                || nm == "WH_DelPt"
+                || nm.starts_with("WH_DelPt_")
+                || nm.contains("_TermMk")
+                || nm.contains("_GuideMk")
+                || nm.contains("_MateMk")
+                || nm.contains("_PortMk");
+        }
+        false
+    };
+    let own_doc;
+    let doc_ref = match doc_snap {
+        Some(d) => Some(d),
+        None => {
+            own_doc = run_cmd("document.inspect", json!({ "timeline": "summary", "bodies": "names" })).ok();
+            own_doc.as_ref()
+        }
+    };
+    if let Some(doc) = doc_ref {
+        if let Some(tl) = doc.get("timeline").and_then(|v| v.as_array()) {
+            for item in tl {
+                let Some(fid) = item.get("id").or_else(|| item.get("feature")).and_then(|v| v.as_u64()) else {
+                    continue;
+                };
+                let nm = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let cb_hit = item
+                    .get("created_bodies")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| arr.iter().filter_map(|x| x.as_str()).any(is_target_marker_name));
+                if is_target_marker_name(nm) || cb_hit {
+                    push_unique_u64(&mut del_feats, fid);
+                }
+            }
+        }
+        if let Some(bs) = doc.get("bodies").and_then(|v| v.as_array()) {
+            for b in bs {
+                if let Some(bn) = b.as_str().or_else(|| b.get("name").and_then(|n| n.as_str())) {
+                    if is_target_marker_name(bn) && !del_bodies.iter().any(|x| x == bn) {
+                        del_bodies.push(bn.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut feats_deleted = 0usize;
+    if !del_feats.is_empty() {
+        del_feats.sort_unstable();
+        del_feats.reverse();
+        if run_cmd("timeline.delete", json!({ "features": del_feats })).is_ok() {
+            feats_deleted = del_feats.len();
+        }
+    }
+    let mut removed_bodies: Vec<String> = Vec::new();
+    if !del_bodies.is_empty() {
+        if run_cmd("solid.remove", json!({ "bodies": del_bodies })).is_ok() {
+            removed_bodies = del_bodies;
+        }
+    }
+    (feats_deleted, removed_bodies)
+}
+
 fn delete_harness_entry(p: &DeleteHarnessParams) -> Result<String, PluginError> {
     let in_preview = is_preview_mode();
     let empty_bodies: HashSet<&str> = HashSet::new();
@@ -11944,26 +12107,29 @@ fn delete_harness_entry(p: &DeleteHarnessParams) -> Result<String, PluginError> 
     if p.delete_all_harnesses {
         let hmap = load_harness_records();
         let pmap = load_polarity_records();
-        if hmap.is_empty() && pmap.is_empty() {
-            return Err(invalid_input(
-                "delete_all_harnesses",
-                "삭제할 저장된 하네스가 없습니다.",
-            ));
-        }
+        let doc_snap = run_cmd("document.inspect", json!({ "timeline": "summary", "bodies": "names" })).ok();
         let mut deleted_ids: Vec<String> = Vec::new();
         let mut total_feats = 0usize;
         let mut total_fallback_bodies: Vec<String> = Vec::new();
+        let mut saved_mb: Vec<String> = Vec::new();
+        let mut saved_mf: Vec<u64> = Vec::new();
         let mut h_patch = serde_json::Map::new();
         let mut p_patch = serde_json::Map::new();
 
         for (hid, rec) in &hmap {
+            if let Some(arr) = rec.get("drc_marker_bodies").and_then(|v| v.as_array()) {
+                for b in arr.iter().filter_map(|x| x.as_str()) { saved_mb.push(b.to_string()); }
+            }
+            if let Some(arr) = rec.get("drc_marker_features").and_then(|v| v.as_array()) {
+                for f in arr.iter().filter_map(|x| x.as_u64()) { saved_mf.push(f); }
+            }
             let (_, fcnt, rb) = cleanup_old_harness_ex(
                 rec,
                 u64::MAX,
                 &empty_bodies,
                 &empty_feats,
                 p.delete_source_sketch,
-                None,
+                doc_snap.as_ref(),
             );
             total_feats += fcnt;
             total_fallback_bodies.extend(rb);
@@ -11971,18 +12137,45 @@ fn delete_harness_entry(p: &DeleteHarnessParams) -> Result<String, PluginError> 
             h_patch.insert(hid.clone(), Value::Null);
         }
         for (hid, rec) in &pmap {
+            if let Some(arr) = rec.get("drc_marker_bodies").and_then(|v| v.as_array()) {
+                for b in arr.iter().filter_map(|x| x.as_str()) { saved_mb.push(b.to_string()); }
+            }
+            if let Some(arr) = rec.get("drc_marker_features").and_then(|v| v.as_array()) {
+                for f in arr.iter().filter_map(|x| x.as_u64()) { saved_mf.push(f); }
+            }
             let (_, fcnt, rb) = cleanup_old_harness_ex(
                 rec,
                 u64::MAX,
                 &empty_bodies,
                 &empty_feats,
                 p.delete_source_sketch,
-                None,
+                doc_snap.as_ref(),
             );
             total_feats += fcnt;
             total_fallback_bodies.extend(rb);
             deleted_ids.push(hid.clone());
             p_patch.insert(hid.clone(), Value::Null);
+        }
+        let empty_rem: HashSet<String> = HashSet::new();
+        let (mk_feats, mk_bodies) = cleanup_orphan_marker_spheres(
+            &deleted_ids,
+            &empty_rem,
+            &saved_mb,
+            &saved_mf,
+            true,
+            doc_snap.as_ref(),
+        );
+        total_feats += mk_feats;
+        for b in mk_bodies {
+            if !total_fallback_bodies.contains(&b) {
+                total_fallback_bodies.push(b);
+            }
+        }
+        if hmap.is_empty() && pmap.is_empty() && mk_feats == 0 && total_fallback_bodies.is_empty() {
+            return Err(invalid_input(
+                "delete_all_harnesses",
+                "삭제할 저장된 하네스나 잔여 마커 구체가 없습니다.",
+            ));
         }
         deleted_ids.sort();
         if !in_preview {
@@ -12056,9 +12249,17 @@ fn delete_harness_entry(p: &DeleteHarnessParams) -> Result<String, PluginError> 
     let mut deleted_any = false;
     let mut feat_cnt = 0usize;
     let mut removed_bodies: Vec<String> = Vec::new();
+    let mut saved_mb: Vec<String> = Vec::new();
+    let mut saved_mf: Vec<u64> = Vec::new();
     let doc_snap = run_cmd("document.inspect", json!({ "timeline": "summary", "bodies": "names" })).ok();
 
     if is_pol {
+        if let Some(arr) = rec.get("drc_marker_bodies").and_then(|v| v.as_array()) {
+            for b in arr.iter().filter_map(|x| x.as_str()) { saved_mb.push(b.to_string()); }
+        }
+        if let Some(arr) = rec.get("drc_marker_features").and_then(|v| v.as_array()) {
+            for f in arr.iter().filter_map(|x| x.as_u64()) { saved_mf.push(f); }
+        }
         let (da, fc, rb) = cleanup_old_harness_ex(
             &rec,
             u64::MAX,
@@ -12073,6 +12274,12 @@ fn delete_harness_entry(p: &DeleteHarnessParams) -> Result<String, PluginError> 
     } else {
         for did in &ids_to_delete {
             if let Some(drec) = hmap_before.get(did) {
+                if let Some(arr) = drec.get("drc_marker_bodies").and_then(|v| v.as_array()) {
+                    for b in arr.iter().filter_map(|x| x.as_str()) { saved_mb.push(b.to_string()); }
+                }
+                if let Some(arr) = drec.get("drc_marker_features").and_then(|v| v.as_array()) {
+                    for f in arr.iter().filter_map(|x| x.as_u64()) { saved_mf.push(f); }
+                }
                 let (da, fc, rb) = cleanup_old_harness_ex(
                     drec,
                     u64::MAX,
@@ -12085,6 +12292,28 @@ fn delete_harness_entry(p: &DeleteHarnessParams) -> Result<String, PluginError> 
                 feat_cnt += fc;
                 removed_bodies.extend(rb);
             }
+        }
+    }
+    let pmap_before = load_polarity_records();
+    let del_set_mk: HashSet<&str> = ids_to_delete.iter().map(String::as_str).collect();
+    let remaining_ids: HashSet<String> = hmap_before
+        .keys()
+        .chain(pmap_before.keys())
+        .filter(|id| !del_set_mk.contains(id.as_str()))
+        .cloned()
+        .collect();
+    let (mk_feats, mk_bodies) = cleanup_orphan_marker_spheres(
+        &ids_to_delete,
+        &remaining_ids,
+        &saved_mb,
+        &saved_mf,
+        remaining_ids.is_empty(),
+        doc_snap.as_ref(),
+    );
+    feat_cnt += mk_feats;
+    for b in mk_bodies {
+        if !removed_bodies.contains(&b) {
+            removed_bodies.push(b);
         }
     }
 
