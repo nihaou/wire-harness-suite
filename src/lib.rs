@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.5.0, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.6.1, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.5.0");
+        assert_eq!(manifest["version"], "1.6.1");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -11960,5 +11960,1324 @@ mod tests {
             },
         );
         sl_hook_res.expect("v1.5.0 sleeve_target and initial wall checks must pass");
+    }
+
+    fn expand_schema_ref_for_test(val: &Value, defs: &serde_json::Map<String, Value>) -> Value {
+        match val {
+            Value::Array(arr) => Value::Array(
+                arr.iter()
+                    .map(|x| expand_schema_ref_for_test(x, defs))
+                    .collect(),
+            ),
+            Value::Object(obj) => {
+                let mut merged = obj.clone();
+                let mut depth = 0usize;
+                while let Some(ref_str) = merged
+                    .get("$ref")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                {
+                    depth += 1;
+                    assert!(depth <= 16, "$ref cycle or excessive depth: {ref_str}");
+                    merged.remove("$ref");
+                    let name = ref_str
+                        .strip_prefix("#/$defs/")
+                        .expect("valid #/$defs/ ref");
+                    let mut base = defs
+                        .get(name)
+                        .unwrap_or_else(|| panic!("missing $defs entry: {name}"))
+                        .as_object()
+                        .unwrap()
+                        .clone();
+                    for (k, v) in merged {
+                        base.insert(k, v);
+                    }
+                    merged = base;
+                }
+                for (k, v) in merged.iter_mut() {
+                    if !matches!(
+                        k.as_str(),
+                        "const" | "default" | "enum" | "examples" | "x-solidcraft-defaults"
+                    ) {
+                        *v = expand_schema_ref_for_test(v, defs);
+                    }
+                }
+                Value::Object(merged)
+            }
+            _ => val.clone(),
+        }
+    }
+
+    fn eval_schema_cond_for_test(
+        cond: &Value,
+        eff_vals: &serde_json::Map<String, Value>,
+    ) -> bool {
+        let Some(obj) = cond.as_object() else {
+            return false;
+        };
+        if let Some(arr) = obj.get("all").and_then(|v| v.as_array()) {
+            return arr.iter().all(|c| eval_schema_cond_for_test(c, eff_vals));
+        }
+        if let Some(arr) = obj.get("any").and_then(|v| v.as_array()) {
+            return arr.iter().any(|c| eval_schema_cond_for_test(c, eff_vals));
+        }
+        if let Some(inner) = obj.get("not") {
+            return !eval_schema_cond_for_test(inner, eff_vals);
+        }
+        let Some(field) = obj.get("field").and_then(|v| v.as_str()) else {
+            return false;
+        };
+        let cur = eff_vals.get(field);
+        if let Some(eq_v) = obj.get("eq") {
+            return cur == Some(eq_v);
+        }
+        if let Some(in_arr) = obj.get("in").and_then(|v| v.as_array()) {
+            return cur.is_some_and(|cv| in_arr.contains(cv));
+        }
+        false
+    }
+
+    fn check_schema_value_for_test(
+        entry_name: &str,
+        field_name: &str,
+        prop: &serde_json::Map<String, Value>,
+        val: &Value,
+    ) {
+        let ty = prop
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("{entry_name}.{field_name}: missing type"));
+        match ty {
+            "string" => {
+                let s = val.as_str().unwrap_or_else(|| {
+                    panic!("{entry_name}.{field_name}: expected string, got {val}")
+                });
+                let ch_len = s.chars().count();
+                if let Some(min_l) = prop.get("minLength").and_then(|v| v.as_u64()) {
+                    assert!(
+                        ch_len >= min_l as usize,
+                        "{entry_name}.{field_name}: len {ch_len} < minLength {min_l} for `{s}`"
+                    );
+                }
+                if let Some(max_l) = prop.get("maxLength").and_then(|v| v.as_u64()) {
+                    assert!(
+                        ch_len <= max_l as usize,
+                        "{entry_name}.{field_name}: len {ch_len} > maxLength {max_l} for `{s}`"
+                    );
+                }
+            }
+            "boolean" => {
+                assert!(
+                    val.is_boolean(),
+                    "{entry_name}.{field_name}: expected boolean, got {val}"
+                );
+            }
+            "integer" => {
+                let n_ok = val.is_i64()
+                    || val.is_u64()
+                    || val
+                        .as_f64()
+                        .is_some_and(|f| f.is_finite() && f.fract() == 0.0);
+                assert!(
+                    n_ok,
+                    "{entry_name}.{field_name}: expected integer, got {val}"
+                );
+                let num = val.as_f64().unwrap();
+                if let Some(mn) = prop.get("minimum").and_then(|v| v.as_f64()) {
+                    assert!(
+                        num >= mn,
+                        "{entry_name}.{field_name}: {num} < minimum {mn}"
+                    );
+                }
+                if let Some(mx) = prop.get("maximum").and_then(|v| v.as_f64()) {
+                    assert!(
+                        num <= mx,
+                        "{entry_name}.{field_name}: {num} > maximum {mx}"
+                    );
+                }
+                if let Some(emn) = prop.get("exclusiveMinimum").and_then(|v| v.as_f64()) {
+                    assert!(
+                        num > emn,
+                        "{entry_name}.{field_name}: {num} <= exclusiveMinimum {emn}"
+                    );
+                }
+                if let Some(emx) = prop.get("exclusiveMaximum").and_then(|v| v.as_f64()) {
+                    assert!(
+                        num < emx,
+                        "{entry_name}.{field_name}: {num} >= exclusiveMaximum {emx}"
+                    );
+                }
+            }
+            "number" => {
+                let num = val.as_f64().filter(|f| f.is_finite()).unwrap_or_else(|| {
+                    panic!("{entry_name}.{field_name}: expected finite number, got {val}")
+                });
+                if let Some(mn) = prop.get("minimum").and_then(|v| v.as_f64()) {
+                    assert!(
+                        num >= mn,
+                        "{entry_name}.{field_name}: {num} < minimum {mn}"
+                    );
+                }
+                if let Some(mx) = prop.get("maximum").and_then(|v| v.as_f64()) {
+                    assert!(
+                        num <= mx,
+                        "{entry_name}.{field_name}: {num} > maximum {mx}"
+                    );
+                }
+                if let Some(emn) = prop.get("exclusiveMinimum").and_then(|v| v.as_f64()) {
+                    assert!(
+                        num > emn,
+                        "{entry_name}.{field_name}: {num} <= exclusiveMinimum {emn}"
+                    );
+                }
+                if let Some(emx) = prop.get("exclusiveMaximum").and_then(|v| v.as_f64()) {
+                    assert!(
+                        num < emx,
+                        "{entry_name}.{field_name}: {num} >= exclusiveMaximum {emx}"
+                    );
+                }
+            }
+            "array" => {
+                let arr = val.as_array().unwrap_or_else(|| {
+                    panic!("{entry_name}.{field_name}: expected array, got {val}")
+                });
+                if let Some(mn) = prop.get("minItems").and_then(|v| v.as_u64()) {
+                    assert!(arr.len() >= mn as usize);
+                }
+                if let Some(mx) = prop.get("maxItems").and_then(|v| v.as_u64()) {
+                    assert!(arr.len() <= mx as usize);
+                }
+            }
+            other => panic!("{entry_name}.{field_name}: unsupported type `{other}`"),
+        }
+        if let Some(en) = prop.get("enum").and_then(|v| v.as_array()) {
+            assert!(
+                en.contains(val),
+                "{entry_name}.{field_name}: value {val} not in enum {en:?}"
+            );
+        }
+        if let Some(one_of) = prop.get("oneOf").and_then(|v| v.as_array()) {
+            let allowed: Vec<&Value> = one_of.iter().filter_map(|o| o.get("const")).collect();
+            assert!(
+                allowed.contains(&val),
+                "{entry_name}.{field_name}: value {val} not in oneOf consts {allowed:?}"
+            );
+        }
+    }
+
+    fn validate_dialog_patch_strict(
+        entry_name: &str,
+        input_vals: &Value,
+        patch_raw: &str,
+        expanded_props: &serde_json::Map<String, Value>,
+    ) -> Value {
+        let patch_val: Value = serde_json::from_str(patch_raw).unwrap_or_else(|e| {
+            panic!("{entry_name}: dialog_hook returned invalid JSON `{patch_raw}`: {e}")
+        });
+        let patch_obj = patch_val.as_object().unwrap_or_else(|| {
+            panic!("{entry_name}: dialog_hook reply must be a JSON object, got {patch_val}")
+        });
+
+        let mut eff_vals = serde_json::Map::new();
+        for (pk, pv) in expanded_props {
+            if let Some(def) = pv.get("default") {
+                eff_vals.insert(pk.clone(), def.clone());
+            }
+        }
+        if let Some(in_obj) = input_vals.as_object() {
+            for (ik, iv) in in_obj {
+                eff_vals.insert(ik.clone(), iv.clone());
+            }
+        }
+
+        let allowed_patch_keys = ["visible", "enabled", "hint", "choices", "default", "value"];
+        for (field_key, field_patch_val) in patch_obj {
+            let prop_val = expanded_props.get(field_key).unwrap_or_else(|| {
+                panic!(
+                    "{entry_name}: dialog_hook returned undeclared property `{field_key}`"
+                )
+            });
+            let prop = prop_val.as_object().unwrap();
+            let fp_obj = field_patch_val.as_object().unwrap_or_else(|| {
+                panic!("{entry_name}.{field_key}: patch value must be an object, got {field_patch_val}")
+            });
+            for pk in fp_obj.keys() {
+                assert!(
+                    allowed_patch_keys.contains(&pk.as_str()),
+                    "{entry_name}.{field_key}: disallowed patch key `{pk}`"
+                );
+            }
+
+            if let Some(vis) = fp_obj.get("visible") {
+                let vb = vis.as_bool().unwrap_or_else(|| {
+                    panic!("{entry_name}.{field_key}: `visible` must be bool, got {vis}")
+                });
+                if vb {
+                    if let Some(cond) = prop.get("x-solidcraft-visible-when") {
+                        assert!(
+                            eval_schema_cond_for_test(cond, &eff_vals),
+                            "{entry_name}.{field_key}: hook cannot relax declarative x-solidcraft-visible-when"
+                        );
+                    }
+                }
+            }
+            if let Some(en) = fp_obj.get("enabled") {
+                let eb = en.as_bool().unwrap_or_else(|| {
+                    panic!("{entry_name}.{field_key}: `enabled` must be bool, got {en}")
+                });
+                if eb {
+                    if let Some(cond) = prop.get("x-solidcraft-enabled-when") {
+                        assert!(
+                            eval_schema_cond_for_test(cond, &eff_vals),
+                            "{entry_name}.{field_key}: hook cannot relax declarative x-solidcraft-enabled-when"
+                        );
+                    }
+                }
+            }
+            if let Some(hint) = fp_obj.get("hint") {
+                let hs = hint.as_str().unwrap_or_else(|| {
+                    panic!("{entry_name}.{field_key}: `hint` must be string, got {hint}")
+                });
+                assert!(
+                    !hs.chars().any(char::is_control),
+                    "{entry_name}.{field_key}: `hint` contains control characters"
+                );
+            }
+            if let Some(def_v) = fp_obj.get("default") {
+                check_schema_value_for_test(entry_name, field_key, prop, def_v);
+            }
+            if let Some(val_v) = fp_obj.get("value") {
+                check_schema_value_for_test(entry_name, field_key, prop, val_v);
+            }
+            if let Some(ch_v) = fp_obj.get("choices") {
+                let ch_arr = ch_v.as_array().unwrap_or_else(|| {
+                    panic!("{entry_name}.{field_key}: `choices` must be array, got {ch_v}")
+                });
+                assert!(
+                    ch_arr.len() <= 256,
+                    "{entry_name}.{field_key}: `choices` len {} exceeds 256",
+                    ch_arr.len()
+                );
+                let is_hook_choices = prop.get("x-solidcraft-choices") == Some(&json!("hook"));
+                if is_hook_choices {
+                    assert_eq!(
+                        prop.get("type").and_then(|v| v.as_str()),
+                        Some("string"),
+                        "{entry_name}.{field_key}: x-solidcraft-choices requires type=string"
+                    );
+                } else {
+                    assert!(
+                        prop.get("oneOf").is_some(),
+                        "{entry_name}.{field_key}: hook choices need schema oneOf consts"
+                    );
+                }
+                let mut seen_consts: HashSet<String> = HashSet::new();
+                for item in ch_arr {
+                    let c_val = if let Some(s) = item.as_str() {
+                        Value::String(s.to_string())
+                    } else if let Some(obj) = item.as_object() {
+                        if let Some(title_v) = obj.get("title") {
+                            let ts = title_v.as_str().unwrap_or_else(|| {
+                                panic!("{entry_name}.{field_key}: choice title must be string")
+                            });
+                            assert!(
+                                !ts.trim().is_empty()
+                                    && ts.chars().count() <= 256
+                                    && !ts.chars().any(char::is_control),
+                                "{entry_name}.{field_key}: invalid choice title `{ts}`"
+                            );
+                        }
+                        obj.get("const").cloned().unwrap_or_else(|| {
+                            panic!("{entry_name}.{field_key}: choice object missing `const`: {item}")
+                        })
+                    } else {
+                        panic!("{entry_name}.{field_key}: invalid choice entry {item}");
+                    };
+                    let c_str = c_val.as_str().unwrap_or_else(|| {
+                        panic!("{entry_name}.{field_key}: choice const must be string, got {c_val}")
+                    });
+                    assert!(
+                        seen_consts.insert(c_str.to_string()),
+                        "{entry_name}.{field_key}: duplicate choice const `{c_str}`"
+                    );
+                    check_schema_value_for_test(entry_name, field_key, prop, &c_val);
+                }
+                if !ch_arr.is_empty() {
+                    for k in ["default", "value"] {
+                        if let Some(dv) = fp_obj.get(k) {
+                            let ds = dv.as_str().unwrap_or("");
+                            assert!(
+                                seen_consts.contains(ds),
+                                "{entry_name}.{field_key}: hook `{k}` `{ds}` is outside its choices"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        patch_val
+    }
+
+    fn expanded_props_by_entry_for_test(
+        manifest: &Value,
+    ) -> HashMap<String, serde_json::Map<String, Value>> {
+        let defs = manifest
+            .get("$defs")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        let mut out = HashMap::new();
+        for entry in manifest["runtime"]["entries"].as_array().unwrap() {
+            let name = entry["name"].as_str().unwrap().to_string();
+            let raw_props = entry["input_schema"]
+                .get("properties")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            let mut props = serde_json::Map::new();
+            for (k, v) in raw_props {
+                props.insert(k, expand_schema_ref_for_test(&v, &defs));
+            }
+            out.insert(name, props);
+        }
+        out
+    }
+
+    #[test]
+    fn test_v160_r1_edit_harness_full_record_custom_wire_spec_and_fresh_sandbox() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let props_map = expanded_props_by_entry_for_test(&manifest);
+        let eh_props = &props_map["edit-harness"];
+
+        let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "body": "Harness_R1_S_C1_JOR_Brl",
+                        "all_bodies": ["Harness_R1_S_C1_JOR_Brl", "H_R1_SLV_1"],
+                        "sizing_mode": "wire",
+                        "wire_spec": "ul1015_awg16",
+                        "custom_wire_spec_id": "CUST-01",
+                        "wire_count": 3,
+                        "routing_duty": "radius_mm",
+                        "bend_radius_mm": 30.0,
+                        "terminal_finish": "ring_terminal",
+                        "terminal_end_finish": "pin_terminal",
+                        "jacket_color": "red",
+                        "sag_dir_mode": "px",
+                        "own_component": true,
+                        "target_length_mm": 0.0,
+                        "strip_jacket": true,
+                        "strip_start_mm": 15.0,
+                        "strip_end_mm": 15.0,
+                        "measured_length_mm": 220.0,
+                        "estimated_cut_length_mm": 320.0,
+                        "raw_guide_waypoints": [[0.0, 0.0, 10.0], [110.0, 0.0, 10.0], [220.0, 0.0, 10.0]],
+                        "spline_points": [[0.0, 0.0, 10.0], [110.0, 0.0, 10.0], [220.0, 0.0, 10.0]],
+                        "sleeves": [
+                            { "kind": "corrugated_loom", "label": "주름관", "body": "H_R1_SLV_1", "start_pct": 10.0, "end_pct": 90.0 }
+                        ]
+                    },
+                    "H_LEGACY": {
+                        "harness_id": "H_LEGACY",
+                        "body": "Harness_R2_KIV",
+                        "all_bodies": ["Harness_R2_KIV"],
+                        "sizing_mode": "wire",
+                        "wire_spec": "1.5sq",
+                        "wire_count": 2,
+                        "jacket_color": "invalid_neon_hex",
+                        "target_length_mm": 0.0,
+                        "measured_length_mm": 150.0,
+                        "estimated_cut_length_mm": 250.0,
+                        "raw_guide_waypoints": [[0.0, 0.0, 0.0], [150.0, 0.0, 0.0]],
+                        "spline_points": [[0.0, 0.0, 0.0], [150.0, 0.0, 0.0]]
+                    },
+                    "H_ALIAS": {
+                        "harness_id": "H_ALIAS",
+                        "body": "Harness_R3_ALIAS",
+                        "all_bodies": ["Harness_R3_ALIAS"],
+                        "sizing_mode": "wire",
+                        "wire_spec": "kiv_2.5sq",
+                        "wire_count": 1,
+                        "jacket_color": "grey",
+                        "target_length_mm": 0.0
+                    }
+                }
+            }
+        })));
+        let sr = saved_doc.clone();
+        let next_sk = Rc::new(RefCell::new(2000u64));
+        let nsk = next_sk.clone();
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(sr.borrow().to_string()),
+                    "storage.patch" => {
+                        if let Some(hm) = v.pointer("/patch/harnesses").and_then(|x| x.as_object()) {
+                            let mut d = sr.borrow_mut();
+                            for (k, val) in hm {
+                                d["document"]["harnesses"][k] = val.clone();
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "document.inspect" => Ok(json!({ "bodies": ["Flange"], "timeline": [], "sketches": [] }).to_string()),
+                    "model.faces" => Ok(json!({
+                        "body": "Flange",
+                        "faces": [
+                            { "index": 0, "surface_type": "plane", "centroid": [0.0, 0.0, 10.0], "plane_normal": [0.0, 0.0, 1.0] }
+                        ]
+                    }).to_string()),
+                    "sketch.create" | "sketch.create3d" => {
+                        let id = { let mut n = nsk.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d.control_point" | "sketch.spline3d" | "sketch.line3d" | "sketch.line" | "sketch.circle.center" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" => {
+                        let fid = { let mut n = nsk.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "feature": fid, "created_bodies": [v["body_name"]] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                // 1) Face-suffix selection `Harness_R1_S_C1_JOR_Brl · face 0` + stale schema defaults
+                let stale_input = json!({
+                    "target_harness": [{ "type": "face", "body": "Harness_R1_S_C1_JOR_Brl · face 0", "index": 0 }],
+                    "selected_info": "선택 대기...",
+                    "wire_family": "KIV",
+                    "wire_spec": "kiv_1.5sq",
+                    "wire_count": 1,
+                    "routing_duty": "fixed",
+                    "bend_radius_mm": 20.0,
+                    "terminal_finish": "none",
+                    "terminal_end_finish": "same",
+                    "jacket_color": "auto",
+                    "sag_dir_mode": "nz",
+                    "own_component": false,
+                    "custom_wire_spec_id": ""
+                });
+                let raw1 = update_dialog_fields("edit-harness", &stale_input.to_string())?;
+                let p1 = validate_dialog_patch_strict("edit-harness", &stale_input, &raw1, eh_props);
+
+                assert_eq!(p1["harness_id"]["value"], json!("H_R1"));
+                assert_eq!(p1["wire_family"]["value"], json!("UL1015"));
+                assert_eq!(p1["wire_spec"]["value"], json!("ul1015_awg16"));
+                assert!(!p1["wire_spec"]["choices"].as_array().unwrap().is_empty());
+                assert!(p1["wire_spec"]["choices"].as_array().unwrap().iter().any(|c| c["const"] == json!("ul1015_awg16")));
+                assert_eq!(p1["wire_count"]["value"], json!(3));
+                assert_eq!(p1["routing_duty"]["value"], json!("radius_mm"));
+                assert_eq!(p1["bend_radius_mm"]["value"], json!(30.0));
+                assert_eq!(p1["terminal_finish"]["value"], json!("ring_terminal"));
+                assert_eq!(p1["terminal_end_finish"]["value"], json!("pin_terminal"));
+                assert_eq!(p1["jacket_color"]["value"], json!("red"));
+                assert_eq!(p1["sag_dir_mode"]["value"], json!("px"));
+                assert_eq!(p1["own_component"]["value"], json!(true));
+                assert_eq!(p1["custom_wire_spec_id"]["value"], json!("CUST-01"));
+                if let Some(tl) = p1.get("target_length_mm") {
+                    for k in ["default", "value"] {
+                        if let Some(v) = tl.get(k).and_then(|x| x.as_f64()) {
+                            assert!(v >= 1.0, "target_length_mm.{k} must be >= 1.0 when present, got {v}");
+                        }
+                    }
+                }
+                let sinfo = p1["selected_info"]["value"].as_str().unwrap();
+                assert!(sinfo.starts_with("선택됨: H_R1 "), "selected_info={sinfo}");
+                assert!(sinfo.contains("피복 1개") && sinfo.contains("주름관"), "sleeve summary missing: {sinfo}");
+
+                // 2) Component-prefix body selection (`SubAssy/Harness_R1_S_C1_JOR_Brl · face 0` & `Comp1:Harness_R1_S_C1_JOR_Brl`)
+                for sel_body in [
+                    "SubAssy/Harness_R1_S_C1_JOR_Brl · face 0",
+                    "Comp1:Harness_R1_S_C1_JOR_Brl",
+                    "H_R1_SLV_1",
+                ] {
+                    let comp_in = json!({
+                        "target_harness": [{ "type": "face", "body": sel_body, "index": 0 }],
+                        "selected_info": "선택 대기..."
+                    });
+                    let raw_c = update_dialog_fields("edit-harness", &comp_in.to_string())?;
+                    let pc = validate_dialog_patch_strict("edit-harness", &comp_in, &raw_c, eh_props);
+                    assert_eq!(pc["harness_id"]["value"], json!("H_R1"), "failed for `{sel_body}`");
+                }
+
+                // 3) Legacy `1.5sq` -> canonical `kiv_1.5sq` + invalid `jacket_color` omitted + `grey` -> `gray`
+                let leg_in = json!({
+                    "harness_id": "H_LEGACY",
+                    "selected_info": "선택 대기...",
+                    "wire_family": "UL1015",
+                    "wire_spec": "ul1015_awg16"
+                });
+                let raw_leg = update_dialog_fields("edit-harness", &leg_in.to_string())?;
+                let p_leg = validate_dialog_patch_strict("edit-harness", &leg_in, &raw_leg, eh_props);
+                assert_eq!(p_leg["wire_family"]["value"], json!("KIV"));
+                assert_eq!(p_leg["wire_spec"]["value"], json!("kiv_1.5sq"));
+                assert!(p_leg.get("jacket_color").is_none(), "invalid legacy jacket_color must be skipped");
+
+                let alias_in = json!({ "harness_id": "H_ALIAS", "selected_info": "선택 대기..." });
+                let raw_alias = update_dialog_fields("edit-harness", &alias_in.to_string())?;
+                let p_alias = validate_dialog_patch_strict("edit-harness", &alias_in, &raw_alias, eh_props);
+                assert_eq!(p_alias["jacket_color"]["value"], json!("gray"));
+
+                // 4) Fresh-sandbox simulation: LAST_EDIT_HID is currently "H_ALIAS" (NOT "H_R1"),
+                //    yet `selected_info` already starts with "선택됨: H_R1 ", and user switches wire_family -> Robot!
+                let switch_in = json!({
+                    "target_harness": [{ "type": "face", "body": "Harness_R1_S_C1_JOR_Brl · face 0", "index": 0 }],
+                    "harness_id": "H_R1",
+                    "selected_info": sinfo,
+                    "wire_family": "Robot",
+                    "wire_spec": "ul1015_awg16"
+                });
+                let raw_sw = update_dialog_fields("edit-harness", &switch_in.to_string())?;
+                let p_sw = validate_dialog_patch_strict("edit-harness", &switch_in, &raw_sw, eh_props);
+                let sw_choices = p_sw["wire_spec"]["choices"].as_array().unwrap();
+                assert!(!sw_choices.is_empty());
+                assert!(
+                    sw_choices.iter().all(|c| c["const"].as_str().unwrap_or("").starts_with("robot_")),
+                    "fresh-sandbox wire_family switch must filter choices to Robot, got {sw_choices:?}"
+                );
+
+                // 5) custom_wire_spec_id persistence round-trip across manage-wire-specs, auto-spline-harness & edit-harness
+                for (cid, od) in [("CUST-01", 3.4), ("CUST-02", 4.2)] {
+                    execute_entry(
+                        "manage-wire-specs",
+                        &json!({
+                            "action": "add_or_update",
+                            "spec_id": cid,
+                            "label": format!("Custom {cid}"),
+                            "od_mm": od,
+                            "fixed_bend_mult": 5.0,
+                            "flexible_bend_mult": 8.0,
+                            "weight_g_per_m": 22.0,
+                            "ampacity_a": 18.0
+                        }).to_string(),
+                    )?;
+                }
+                let created: Value = serde_json::from_str(&execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "type": "vertex", "body": "Flange", "point": [0.0, 0.0, 10.0] },
+                            { "type": "vertex", "body": "Flange", "point": [120.0, 0.0, 10.0] }
+                        ],
+                        "sizing_mode": "wire",
+                        "wire_spec": "kiv_1.5sq",
+                        "custom_wire_spec_id": "CUST-01",
+                        "strip_jacket": false
+                    }).to_string(),
+                )?).unwrap();
+                let new_hid = created["harness_id"].as_str().unwrap().to_string();
+                assert_eq!(
+                    saved_doc.borrow()["document"]["harnesses"][&new_hid]["custom_wire_spec_id"],
+                    json!("CUST-01")
+                );
+
+                let open_new = json!({ "harness_id": new_hid, "selected_info": "선택 대기..." });
+                let raw_on = update_dialog_fields("edit-harness", &open_new.to_string())?;
+                let p_on = validate_dialog_patch_strict("edit-harness", &open_new, &raw_on, eh_props);
+                assert_eq!(p_on["custom_wire_spec_id"]["value"], json!("CUST-01"));
+
+                let edited: Value = serde_json::from_str(&execute_entry(
+                    "edit-harness",
+                    &json!({
+                        "harness_id": new_hid,
+                        "wire_spec": "kiv_2.5sq",
+                        "wire_count": 4,
+                        "custom_wire_spec_id": "CUST-02",
+                        "strip_jacket": false
+                    }).to_string(),
+                )?).unwrap();
+                assert_eq!(edited["status"], json!("ok"));
+                assert_eq!(
+                    saved_doc.borrow()["document"]["harnesses"][&new_hid]["custom_wire_spec_id"],
+                    json!("CUST-02")
+                );
+
+                let reopen_in = json!({ "harness_id": new_hid, "selected_info": "선택 대기..." });
+                let raw_re = update_dialog_fields("edit-harness", &reopen_in.to_string())?;
+                let p_re = validate_dialog_patch_strict("edit-harness", &reopen_in, &raw_re, eh_props);
+                assert_eq!(p_re["custom_wire_spec_id"]["value"], json!("CUST-02"));
+                assert_eq!(p_re["wire_count"]["value"], json!(4));
+                assert_eq!(p_re["wire_spec"]["value"], json!("kiv_2.5sq"));
+
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("R1 full-record, custom_wire_spec_id, and fresh-sandbox regression tests must pass");
+    }
+
+    #[test]
+    fn test_v160_all_dialog_hooks_solidcraft_patch_parity_and_r2_guards() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let props_map = expanded_props_by_entry_for_test(&manifest);
+        let hook_entries: Vec<String> = manifest["runtime"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e.get("dialog_hook") == Some(&json!(true)))
+            .map(|e| e["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(hook_entries.len(), 21, "expected all 21 dialog_hook entries");
+
+        // 1) Empty & schema-default states across ALL 21 dialog_hook entries
+        let (r_empty, _) = host::with_mock_host(
+            |cmd, _| match cmd {
+                "storage.get" => Ok(json!({ "document": {} }).to_string()),
+                "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || {
+                for ename in &hook_entries {
+                    let props = &props_map[ename];
+                    let empty_in = json!({});
+                    let raw_empty = update_dialog_fields(ename, &empty_in.to_string())?;
+                    validate_dialog_patch_strict(ename, &empty_in, &raw_empty, props);
+
+                    let mut defaults_obj = serde_json::Map::new();
+                    for (pk, pv) in props {
+                        if let Some(d) = pv.get("default") {
+                            defaults_obj.insert(pk.clone(), d.clone());
+                        }
+                    }
+                    let def_in = Value::Object(defaults_obj);
+                    let raw_def = update_dialog_fields(ename, &def_in.to_string())?;
+                    validate_dialog_patch_strict(ename, &def_in, &raw_def, props);
+                }
+                Ok::<(), PluginError>(())
+            },
+        );
+        r_empty.expect("all 21 dialog_hooks must pass strict patch validation on empty/default state");
+
+        // 2) Populated, multi-select, action-variant, and R2 edge-case states across ALL 21 dialog_hook entries
+        let long_id_95 = format!("H_LONG_{}", "X".repeat(88));
+        let long_id_135 = format!("H_EXTRA_LONG_{}", "Y".repeat(122));
+        let long_cid_75 = format!("VG_LONG_{}", "Z".repeat(67));
+        let mut multi_harnesses = serde_json::Map::new();
+        multi_harnesses.insert(
+            "H_R1".to_string(),
+            json!({
+                "harness_id": "H_R1",
+                "body": "Harness_R1_KIV",
+                "all_bodies": ["Harness_R1_KIV", "H_R1_SLV_1"],
+                "wire_spec": "silicone_awg14",
+                "wire_count": 3,
+                "bundle_od_mm": 6.5,
+                "measured_length_mm": 180.0,
+                "measured_len_mm": 180.0,
+                "estimated_cut_length_mm": 280.0,
+                "target_length_mm": 0.0,
+                "raw_guide_waypoints": [[0.0, 0.0, 0.0], [90.0, 0.0, 0.0], [180.0, 0.0, 0.0]],
+                "spline_points": [[0.0, 0.0, 0.0], [90.0, 0.0, 0.0], [180.0, 0.0, 0.0]],
+                "edit_sketch": 501,
+                "sleeves": [
+                    {
+                        "kind": "corrugated_loom",
+                        "label": "주름관",
+                        "body": "H_R1_SLV_1",
+                        "color": "black",
+                        "start_pct": 10.0,
+                        "end_pct": 85.0,
+                        "wall_thickness_mm": 1.2,
+                        "corrugated_spec": "ks_16",
+                        "tie_layout_mode": "count",
+                        "tie_count": 6,
+                        "include_ties_on_sleeve": true
+                    },
+                    {
+                        "kind": "heat_shrink",
+                        "label": "열수축",
+                        "color": "invalid_neon",
+                        "corrugated_spec": "bad_spec",
+                        "tie_layout_mode": "bad_mode",
+                        "start_pct": 85.0,
+                        "end_pct": 95.0
+                    }
+                ]
+            }),
+        );
+        multi_harnesses.insert(
+            long_id_95.clone(),
+            json!({
+                "harness_id": long_id_95,
+                "body": "Harness_Long95",
+                "all_bodies": ["Harness_Long95"],
+                "wire_spec": "kiv_2.5sq",
+                "wire_count": 2,
+                "bundle_od_mm": 5.0,
+                "measured_length_mm": 120.0,
+                "raw_guide_waypoints": [[0.0, 0.0, 0.0], [120.0, 0.0, 0.0]],
+                "spline_points": [[0.0, 0.0, 0.0], [120.0, 0.0, 0.0]],
+                "edit_sketch": 502
+            }),
+        );
+        multi_harnesses.insert(
+            long_id_135.clone(),
+            json!({
+                "harness_id": long_id_135,
+                "body": "Harness_Long135",
+                "all_bodies": ["Harness_Long135"],
+                "wire_spec": &"S".repeat(72),
+                "wire_count": 1,
+                "bundle_od_mm": 4.0,
+                "measured_length_mm": 100.0,
+                "raw_guide_waypoints": [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]],
+                "spline_points": [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]]
+            }),
+        );
+        for i in 10..26 {
+            let hid = format!("H_MULTI_ROUTE_ITEM_{i:02}_ALPHA");
+            multi_harnesses.insert(
+                hid.clone(),
+                json!({
+                    "harness_id": hid,
+                    "body": format!("Body_M_{i}"),
+                    "all_bodies": [format!("Body_M_{i}")],
+                    "wire_spec": "kiv_1.5sq",
+                    "wire_count": 1,
+                    "measured_length_mm": 80.0,
+                    "raw_guide_waypoints": [[0.0, 0.0, 0.0], [80.0, 0.0, 0.0]],
+                    "spline_points": [[0.0, 0.0, 0.0], [80.0, 0.0, 0.0]]
+                }),
+            );
+        }
+
+        let populated_doc = json!({
+            "document": {
+                "harnesses": Value::Object(multi_harnesses.clone()),
+                "connectors": {
+                    "VG_P1": {
+                        "connector_id": "VG_P1",
+                        "hardware_family": "vg95234",
+                        "shell_size": "10sl",
+                        "connector_type": "plug",
+                        "backshell_style": "angle90",
+                        "pin_count": 4,
+                        "finish": "olive_drab",
+                        "origin_mm": [25000.0, -25000.0, 12000.0],
+                        "body_name": "VG95234_P1_Body",
+                        "all_bodies": ["VG95234_P1_Body"],
+                        "mate_anchor": { "xyz_mm": [0.0, 0.0, 0.0], "dir_xyz": [0.0, 0.0, 1.0] },
+                        "cable_port": { "xyz_mm": [0.0, 0.0, -20.0], "dir_xyz": [0.0, 0.0, -1.0] }
+                    },
+                    "VG_J1": {
+                        "connector_id": "VG_J1",
+                        "hardware_family": "vg95234",
+                        "shell_size": "18",
+                        "connector_type": "receptacle_wall",
+                        "body_name": "VG95234_J1_Body",
+                        "all_bodies": ["VG95234_J1_Body"],
+                        "mate_anchor": { "xyz_mm": [200.0, 0.0, 0.0], "dir_xyz": [0.0, 0.0, 1.0] },
+                        "cable_port": { "xyz_mm": [200.0, 0.0, -20.0], "dir_xyz": [0.0, 0.0, -1.0] }
+                    },
+                    (long_cid_75.clone()): {
+                        "connector_id": long_cid_75,
+                        "hardware_family": "vg95234",
+                        "shell_size": "14s",
+                        "body_name": "VG95234_LONG_Body",
+                        "all_bodies": ["VG95234_LONG_Body"],
+                        "mate_anchor": { "xyz_mm": [50.0, 0.0, 0.0], "dir_xyz": [0.0, 0.0, 1.0] },
+                        "cable_port": { "xyz_mm": [50.0, 0.0, -20.0], "dir_xyz": [0.0, 0.0, -1.0] }
+                    }
+                },
+                "clip_guides": {
+                    "CLIP_1": { "xyz_mm": [90.0, 0.0, 0.0], "body_name": "Clip1_Body" }
+                },
+                "netlist": [
+                    { "signal": "PWR_24V", "from": "VG_P1", "to": "VG_J1", "wire_spec": "kiv_1.5sq" }
+                ],
+                "formboard": {
+                    "sketch": 901,
+                    "flat_3d_bodies": ["Flat3D_R1_H_R1"]
+                }
+            }
+        });
+
+        let (r_pop, _) = host::with_mock_host(
+            move |cmd, _| match cmd {
+                "storage.get" => Ok(populated_doc.to_string()),
+                "document.inspect" => Ok(json!({
+                    "path": r"D:\proj\harness_asm.sc",
+                    "bodies": ["Harness_R1_KIV", "VG95234_P1_Body"],
+                    "timeline": [],
+                    "sketches": []
+                }).to_string()),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || {
+                // Seed 270 custom wire specs (including >64-char IDs) & >260-char sc_output_dir
+                let mut custom_specs = Vec::new();
+                for i in 0..268 {
+                    custom_specs.push(json!({
+                        "id": format!("cust_spec_{i:03}"),
+                        "label": format!("Custom Spec {i}"),
+                        "area_sq": 1.5,
+                        "od_mm": 3.0,
+                        "fixed_bend_mult": 5.0,
+                        "flexible_bend_mult": 8.0,
+                        "weight_g_per_m": 20.0,
+                        "ampacity_a": 15.0,
+                        "shielded": false
+                    }));
+                }
+                custom_specs.push(json!({
+                    "id": &"LONG_CUSTOM_SPEC_".repeat(5),
+                    "label": "Too Long ID",
+                    "area_sq": 2.5,
+                    "od_mm": 4.0,
+                    "fixed_bend_mult": 5.0,
+                    "flexible_bend_mult": 8.0,
+                    "weight_g_per_m": 25.0,
+                    "ampacity_a": 20.0,
+                    "shielded": false
+                }));
+                host::user_storage_set(
+                    crate::specs::USER_SPECS_KEY,
+                    &Value::Array(custom_specs).to_string(),
+                )?;
+                let long_dir = format!(r"D:\{}", "sub\\".repeat(70));
+                host::user_storage_set("formboard_sc_output_dir", &json!(long_dir).to_string())?;
+
+                // A. Custom family 256-choice cap + >64-char target_default guard
+                let cust_in = json!({ "wire_family": "Custom", "wire_spec": "kiv_1.5sq" });
+                let raw_cust = update_dialog_fields("auto-spline-harness", &cust_in.to_string())?;
+                let p_cust = validate_dialog_patch_strict(
+                    "auto-spline-harness",
+                    &cust_in,
+                    &raw_cust,
+                    &props_map["auto-spline-harness"],
+                );
+                let c_arr = p_cust["wire_spec"]["choices"].as_array().unwrap();
+                assert!(c_arr.len() <= 256 && !c_arr.is_empty());
+
+                let long_spec_in = json!({ "harness_id": long_id_135, "selected_info": "선택 대기..." });
+                let raw_ls = update_dialog_fields("edit-harness", &long_spec_in.to_string())?;
+                validate_dialog_patch_strict(
+                    "edit-harness",
+                    &long_spec_in,
+                    &raw_ls,
+                    &props_map["edit-harness"],
+                );
+
+                // B. create-formboard: harnesses + x-solidcraft-choices="hook" + long sc_output_dir + >120 harness_id
+                assert_eq!(
+                    props_map["create-formboard"]["harness_id"].get("x-solidcraft-choices"),
+                    Some(&json!("hook")),
+                    "create-formboard.harness_id MUST declare x-solidcraft-choices: hook"
+                );
+                for fb_in in [
+                    json!({ "action": "create", "include_all": false, "harness_id": "H_R1", "unfold_mode": "3d_only", "export_sc_file": true, "sc_save_location": "custom_dir" }),
+                    json!({ "action": "create", "include_all": false, "harness_id": long_id_135 }),
+                    json!({ "action": "delete" }),
+                ] {
+                    let raw_fb = update_dialog_fields("create-formboard", &fb_in.to_string())?;
+                    let p_fb = validate_dialog_patch_strict(
+                        "create-formboard",
+                        &fb_in,
+                        &raw_fb,
+                        &props_map["create-formboard"],
+                    );
+                    if fb_in["action"] == "create" {
+                        assert!(!p_fb["harness_id"]["choices"].as_array().unwrap().is_empty());
+                    }
+                }
+
+                // C. edit-route-points: waypoints_summary > 300 & whole-ID harness_id <= 120 truncation & resolve_multiple_harnesses
+                let mut long_targets = Vec::new();
+                for i in 10..26 {
+                    long_targets.push(json!({ "type": "body", "body": format!("Body_M_{i}") }));
+                }
+                for act in ["bunch_wires", "merge_bundles", "dress_shared_run", "show_edit_sketch", "sync_all_sketches", "add_and_move", "move_point", "delete_point", "fit_fixed_length"] {
+                    let erp_in = json!({
+                        "action": act,
+                        "target_harness": long_targets,
+                        "wall_clearance_mode": "custom",
+                        "point_index": 2,
+                        "segment_index": 1
+                    });
+                    let raw_erp = update_dialog_fields("edit-route-points", &erp_in.to_string())?;
+                    let p_erp = validate_dialog_patch_strict(
+                        "edit-route-points",
+                        &erp_in,
+                        &raw_erp,
+                        &props_map["edit-route-points"],
+                    );
+                    if matches!(act, "bunch_wires" | "merge_bundles" | "dress_shared_run" | "show_edit_sketch") {
+                        let hid_val = p_erp["harness_id"]["value"].as_str().unwrap();
+                        assert!(hid_val.chars().count() <= 120);
+                        let parsed = crate::harness_mod::resolve_multiple_harnesses(&[], hid_val, &multi_harnesses);
+                        assert!(
+                            parsed.len() >= 2,
+                            "truncated multi-select harness_id `{hid_val}` must resolve cleanly on whole IDs"
+                        );
+                    }
+                }
+                // First ID > 120 chars must omit harness_id rather than exceeding maxLength
+                let erp_over = json!({
+                    "action": "bunch_wires",
+                    "target_harness": [{ "type": "body", "body": "Harness_Long135" }, { "type": "body", "body": "Harness_R1_KIV" }]
+                });
+                let raw_eo = update_dialog_fields("edit-route-points", &erp_over.to_string())?;
+                validate_dialog_patch_strict("edit-route-points", &erp_over, &raw_eo, &props_map["edit-route-points"]);
+
+                // D. check-harness-drc / branch-harness / add-branch-core / export-harness-bom long IDs
+                let drc_in = json!({ "check_all_harnesses": false, "harness_id": long_id_95 });
+                let raw_drc = update_dialog_fields("check-harness-drc", &drc_in.to_string())?;
+                let p_drc = validate_dialog_patch_strict("check-harness-drc", &drc_in, &raw_drc, &props_map["check-harness-drc"]);
+                assert!(p_drc.get("harness_id").is_none());
+
+                let drc_all = json!({ "check_all_harnesses": true });
+                let raw_drc_all = update_dialog_fields("check-harness-drc", &drc_all.to_string())?;
+                validate_dialog_patch_strict("check-harness-drc", &drc_all, &raw_drc_all, &props_map["check-harness-drc"]);
+
+                // branch-harness: long parent ID + stateless `"부모: {hid} "` detection
+                let br_long = json!({ "parent_harness_id": long_id_95 });
+                let raw_brl = update_dialog_fields("branch-harness", &br_long.to_string())?;
+                validate_dialog_patch_strict("branch-harness", &br_long, &raw_brl, &props_map["branch-harness"]);
+
+                let br_init = json!({
+                    "parent_harness_id": "H_R1",
+                    "selected_info": "선택 대기...",
+                    "wire_family": "KIV",
+                    "wire_spec": "kiv_1.5sq",
+                    "attach_mode": "mid_branch"
+                });
+                let raw_bri = update_dialog_fields("branch-harness", &br_init.to_string())?;
+                let p_bri = validate_dialog_patch_strict("branch-harness", &br_init, &raw_bri, &props_map["branch-harness"]);
+                assert_eq!(p_bri["wire_family"]["value"], json!("Silicone"));
+                assert_eq!(p_bri["wire_spec"]["value"], json!("silicone_awg14"));
+
+                let br_sw = json!({
+                    "parent_harness_id": "H_R1",
+                    "selected_info": p_bri["selected_info"]["value"],
+                    "wire_family": "Robot",
+                    "wire_spec": "silicone_awg14",
+                    "attach_mode": "end_continue"
+                });
+                let raw_brs = update_dialog_fields("branch-harness", &br_sw.to_string())?;
+                let p_brs = validate_dialog_patch_strict("branch-harness", &br_sw, &raw_brs, &props_map["branch-harness"]);
+                assert!(
+                    p_brs["wire_spec"]["choices"].as_array().unwrap().iter().all(|c| {
+                        c["const"].as_str().unwrap_or("").starts_with("robot_")
+                    }),
+                    "branch-harness must allow wire_family switch when selected_info starts with '부모: H_R1 '"
+                );
+
+                for (ename, key) in [("add-branch-core", "harness_id"), ("export-harness-bom", "harness_id")] {
+                    let in_v = json!({ (key): long_id_135 });
+                    let raw = update_dialog_fields(ename, &in_v.to_string())?;
+                    validate_dialog_patch_strict(ename, &in_v, &raw, &props_map[ename]);
+                }
+
+                // E. add-sleeve-cover: replace/delete + fresh-sandbox `"{hid} | 피복 #{}"`
+                let sl_rep = json!({
+                    "action": "replace",
+                    "harness_id": "H_R1",
+                    "selected_info": "선택 대기...",
+                    "sleeve_target": "1"
+                });
+                let raw_slr = update_dialog_fields("add-sleeve-cover", &sl_rep.to_string())?;
+                let p_slr = validate_dialog_patch_strict("add-sleeve-cover", &sl_rep, &raw_slr, &props_map["add-sleeve-cover"]);
+                assert_eq!(p_slr["sleeve_kind"]["value"], json!("corrugated_loom"));
+                assert_eq!(p_slr["corrugated_spec"]["value"], json!("ks_16"));
+                assert_eq!(p_slr["tie_layout_mode"]["value"], json!("count"));
+
+                let sl_sw = json!({
+                    "action": "replace",
+                    "harness_id": "H_R1",
+                    "selected_info": "H_R1 | 피복 #1 · 주름관",
+                    "sleeve_target": "1",
+                    "sleeve_kind": "tape_wrap"
+                });
+                let raw_slsw = update_dialog_fields("add-sleeve-cover", &sl_sw.to_string())?;
+                let p_slsw = validate_dialog_patch_strict("add-sleeve-cover", &sl_sw, &raw_slsw, &props_map["add-sleeve-cover"]);
+                assert!(
+                    p_slsw.get("sleeve_kind").is_none(),
+                    "fresh-sandbox sleeve replace must not overwrite user-selected sleeve_kind when selected_info matches"
+                );
+
+                for sl_act in [
+                    json!({ "action": "replace", "harness_id": "H_R1", "sleeve_target": "2" }),
+                    json!({ "action": "delete", "harness_id": "H_R1", "sleeve_target": "1" }),
+                    json!({ "action": "delete_all", "harness_id": "H_R1" }),
+                ] {
+                    let raw = update_dialog_fields("add-sleeve-cover", &sl_act.to_string())?;
+                    validate_dialog_patch_strict("add-sleeve-cover", &sl_act, &raw, &props_map["add-sleeve-cover"]);
+                }
+
+                // F. create-vg95234: lowercase "10sl" -> "10SL", extreme origin_x/y/z, long connector_id
+                let vg_rep = json!({ "action": "replace", "connector_id": "VG_P1" });
+                let raw_vg = update_dialog_fields("create-vg95234", &vg_rep.to_string())?;
+                let p_vg = validate_dialog_patch_strict("create-vg95234", &vg_rep, &raw_vg, &props_map["create-vg95234"]);
+                assert_eq!(p_vg["shell_size"]["default"], json!("10SL"));
+                assert_eq!(p_vg["origin_x"]["default"], json!(10000.0));
+                assert_eq!(p_vg["origin_y"]["default"], json!(-10000.0));
+                assert_eq!(p_vg["origin_z"]["default"], json!(10000.0));
+
+                for vg_in in [
+                    json!({ "action": "replace", "connector_id": long_cid_75 }),
+                    json!({ "action": "delete", "connector_id": long_cid_75 }),
+                    json!({ "action": "delete", "connector_id": "VG_P1" }),
+                    json!({ "action": "create", "hardware_family": "vg95234", "backshell_style": "angle90", "boot_orient_preset": "custom" }),
+                ] {
+                    let raw = update_dialog_fields("create-vg95234", &vg_in.to_string())?;
+                    validate_dialog_patch_strict("create-vg95234", &vg_in, &raw, &props_map["create-vg95234"]);
+                }
+
+                // G. Remaining dialog_hook entries in populated & variant states
+                let extra_cases: Vec<(&str, Value)> = vec![
+                    ("connect-points", json!({ "wire_family": "UL1007", "wire_spec": "kiv_1.5sq" })),
+                    ("auto-spline-harness", json!({
+                        "wire_family": "FLRY",
+                        "wire_spec": "kiv_1.5sq",
+                        "target_length_mm": 250.0,
+                        "waypoints": [{ "point": [0.0, 0.0, 0.0] }, { "point": [150.0, 0.0, 0.0] }]
+                    })),
+                    ("route-harness", json!({ "wire_family": "AVSS", "wire_spec": "kiv_1.5sq" })),
+                    ("route-between-ports", json!({ "from_port_id": "VG_P1", "to_port_id": "VG_J1", "wire_family": "CV", "wire_spec": "kiv_1.5sq" })),
+                    ("delete-harness", json!({ "harness_id": "H_R1", "delete_all_harnesses": false })),
+                    ("delete-harness", json!({ "harness_id": long_id_135, "delete_all_harnesses": false })),
+                    ("inspect-harness", json!({ "harness_id": "H_R1" })),
+                    ("inspect-harness", json!({ "harness_id": long_id_135 })),
+                    ("export-harness-bom", json!({ "harness_id": "H_R1", "include_polarity": true })),
+                    ("import-wire-netlist", json!({ "source_mode": "paste_csv" })),
+                    ("manage-wire-specs", json!({ "action": "list" })),
+                    ("manage-wire-specs", json!({ "action": "delete" })),
+                    ("register-port", json!({ "action": "delete", "connector_id": "VG_P1" })),
+                    ("register-port", json!({ "action": "clear_all", "port_kind": "clip_guide" })),
+                    ("mate-connectors", json!({ "plug_id": "VG_P1", "receptacle_id": "VG_J1" })),
+                    ("unmate-connectors", json!({ "plug_id": "VG_P1" })),
+                    ("list-ports", json!({ "connector_id": "VG_P1" })),
+                    ("list-ports", json!({ "connector_id": "CLIP_1" })),
+                ];
+                for (ename, in_v) in extra_cases {
+                    let raw = update_dialog_fields(ename, &in_v.to_string())?;
+                    validate_dialog_patch_strict(ename, &in_v, &raw, &props_map[ename]);
+                }
+
+                Ok::<(), PluginError>(())
+            },
+        );
+        r_pop.expect("all 21 dialog_hooks and R2 guards must pass strict SolidCraft dialog::patch parity");
+    }
+
+    #[test]
+    fn test_v160_panel_entry_effects_and_sync_harness_panel_no_user_storage_write() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let entries = manifest["runtime"]["entries"].as_array().unwrap();
+        let effect_of = |name: &str| -> &str {
+            entries
+                .iter()
+                .find(|e| e["name"] == name)
+                .unwrap_or_else(|| panic!("missing entry `{name}`"))
+                .get("effect")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+        };
+
+        for edit_name in [
+            "open-harness-panel",
+            "panel-open-edit",
+            "panel-open-sleeve",
+            "panel-open-delete",
+        ] {
+            assert_eq!(effect_of(edit_name), "edit", "{edit_name} must declare effect=edit");
+        }
+        for read_name in ["sync-harness-panel", "inspect-harness", "list-ports"] {
+            assert_eq!(effect_of(read_name), "read", "{read_name} must declare effect=read");
+        }
+
+        let doc = json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 2,
+                        "measured_length_mm": 120.0,
+                        "raw_guide_waypoints": [[0.0, 0.0, 0.0], [60.0, 0.0, 0.0], [120.0, 0.0, 0.0]],
+                        "edit_sketch": 701
+                    }
+                }
+            }
+        });
+        let (res, _) = host::with_mock_host(
+            move |cmd, _| match cmd {
+                "storage.get" => Ok(doc.to_string()),
+                "sketch.inspect" => Ok(json!({
+                    "wires": [{ "id": "w1", "control": { "points": [[0.0, 0.0, 0.0], [60.0, 15.0, 0.0], [120.0, 0.0, 0.0]] } }]
+                }).to_string()),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || {
+                let sync_out: Value = serde_json::from_str(&execute_entry("sync-harness-panel", "{}")?).unwrap();
+                assert_eq!(sync_out["ok"], json!(true));
+                assert_eq!(host::user_storage_get("panel_selected_hids")?, None);
+                assert_eq!(host::user_storage_get("panel_selected_hid")?, None);
+
+                let open_out: Value = serde_json::from_str(&execute_entry(
+                    "open-harness-panel",
+                    &json!({ "row": "H_R1" }).to_string(),
+                )?).unwrap();
+                assert_eq!(open_out["ok"], json!(true));
+                assert!(
+                    host::user_storage_get("panel_selected_hids")?.is_some(),
+                    "open-harness-panel (effect=edit) persists selected row via user-storage"
+                );
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("panel effect & sync-harness-panel read-only user-storage test must pass");
+    }
+
+    #[test]
+    fn test_v160_vg95234_mod_only_long_port_ids_and_merge_field_choices_bounds() {
+        // 1) Direct verification that merge_field_choices strips >max_const_len value/default even when choices is empty
+        let long_75 = format!("VG_LONG_{}", "A".repeat(67));
+        let long_80 = format!("VG_DEF_{}", "B".repeat(73));
+        let mut p1 = serde_json::Map::new();
+        p1.insert(
+            "connector_id".to_string(),
+            json!({ "value": long_75, "default": long_80 }),
+        );
+        crate::harness_mod::merge_field_choices(&mut p1, "connector_id", Vec::new(), 64);
+        assert!(p1["connector_id"].get("value").is_none(), "empty choices must still strip >64 value");
+        assert!(p1["connector_id"].get("default").is_none(), "empty choices must still strip >64 default");
+        assert_eq!(p1["connector_id"]["choices"], json!([]));
+
+        let mut p2 = serde_json::Map::new();
+        p2.insert(
+            "connector_id".to_string(),
+            json!({ "value": "SHORT_OK", "default": long_80 }),
+        );
+        crate::harness_mod::merge_field_choices(&mut p2, "connector_id", Vec::new(), 64);
+        assert_eq!(p2["connector_id"]["value"], json!("SHORT_OK"));
+        assert!(p2["connector_id"].get("default").is_none());
+
+        // 2) Seed document.connectors & document.clip_guides with ONLY >64-char IDs (build_port_dropdown_choices -> [])
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let props_map = expanded_props_by_entry_for_test(&manifest);
+        let plug_long = format!("VG_LONG_PLUG_{}", "P".repeat(62));
+        let recp_long = format!("VG_LONG_RECP_{}", "R".repeat(62));
+        let clip_long = format!("CLIP_LONG_{}", "C".repeat(65));
+        assert!(plug_long.chars().count() > 64 && recp_long.chars().count() > 64 && clip_long.chars().count() > 64);
+
+        let only_long_doc = json!({
+            "document": {
+                "connectors": {
+                    (plug_long.clone()): {
+                        "connector_id": plug_long,
+                        "body_name": "LongPlug_Body",
+                        "all_bodies": ["LongPlug_Body"],
+                        "shell_size": "18",
+                        "mated_to": recp_long
+                    },
+                    (recp_long.clone()): {
+                        "connector_id": recp_long,
+                        "body_name": "LongRecp_Body",
+                        "all_bodies": ["LongRecp_Body"],
+                        "shell_size": "18"
+                    }
+                },
+                "clip_guides": {
+                    (clip_long.clone()): {
+                        "body_name": "LongClip_Body",
+                        "xyz_mm": [10.0, 20.0, 30.0]
+                    }
+                }
+            }
+        });
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, _| match cmd {
+                "storage.get" => Ok(only_long_doc.to_string()),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || {
+                let cases: Vec<(&str, Value, &[&str])> = vec![
+                    (
+                        "register-port",
+                        json!({
+                            "action": "delete",
+                            "port_kind": "connector",
+                            "connector_body": [{ "type": "body", "body": "LongPlug_Body" }],
+                            "connector_id": plug_long
+                        }),
+                        &["connector_id"],
+                    ),
+                    (
+                        "register-port",
+                        json!({
+                            "action": "delete",
+                            "port_kind": "clip_guide",
+                            "connector_body": [{ "type": "body", "body": "LongClip_Body" }],
+                            "connector_id": clip_long
+                        }),
+                        &["connector_id"],
+                    ),
+                    (
+                        "register-port",
+                        json!({
+                            "action": "clear_all",
+                            "port_kind": "connector",
+                            "connector_body": [{ "type": "body", "body": "LongPlug_Body" }],
+                            "connector_id": plug_long
+                        }),
+                        &["connector_id"],
+                    ),
+                    (
+                        "register-port",
+                        json!({
+                            "action": "clear_all",
+                            "port_kind": "clip_guide",
+                            "connector_body": [{ "type": "body", "body": "LongClip_Body" }]
+                        }),
+                        &["connector_id"],
+                    ),
+                    (
+                        "mate-connectors",
+                        json!({
+                            "plug_target": [{ "type": "body", "body": "LongPlug_Body" }],
+                            "receptacle_target": [{ "type": "body", "body": "LongRecp_Body" }],
+                            "plug_id": plug_long,
+                            "receptacle_id": recp_long
+                        }),
+                        &["plug_id", "receptacle_id"],
+                    ),
+                    (
+                        "unmate-connectors",
+                        json!({
+                            "plug_target": [{ "type": "body", "body": "LongPlug_Body" }],
+                            "plug_id": plug_long
+                        }),
+                        &["plug_id"],
+                    ),
+                ];
+
+                for (ename, in_val, id_fields) in cases {
+                    let raw = update_dialog_fields(ename, &in_val.to_string())?;
+                    let patch = validate_dialog_patch_strict(ename, &in_val, &raw, &props_map[ename]);
+                    for &fld in id_fields {
+                        if let Some(fp) = patch.get(fld) {
+                            for k in ["value", "default"] {
+                                if let Some(s) = fp.get(k).and_then(|v| v.as_str()) {
+                                    assert!(
+                                        s.chars().count() <= 64,
+                                        "{ename}.{fld}.{k} exceeded 64 chars: `{s}`"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("vg95234_mod must handle only->64-char port IDs cleanly without violating schema maxLength");
     }
 }

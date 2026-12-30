@@ -547,7 +547,9 @@ pub(crate) fn update_bom_dialog_fields(values_str: &str) -> Result<String, Plugi
 
     let mut patch = serde_json::Map::new();
     let filter_id = if let Some((hid, _, _)) = resolve_any_harness_selection(&target_harness, manual_id) {
-        patch.insert("harness_id".to_string(), json!({ "value": hid }));
+        if hid.chars().count() <= 120 {
+            patch.insert("harness_id".to_string(), json!({ "value": hid }));
+        }
         Some(hid)
     } else if !manual_id.trim().is_empty() {
         Some(manual_id.trim().to_string())

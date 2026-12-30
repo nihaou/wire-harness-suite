@@ -279,6 +279,60 @@ fn save_port(cid: &str, rec: Value) {
     let _ = run_cmd("storage.patch", json!({ "patch": patch }));
 }
 
+fn enforce_choices_and_value_bounds(
+    patch: &mut serde_json::Map<String, Value>,
+    field: &str,
+    max_chars: usize,
+) {
+    let Some(obj) = patch.get_mut(field).and_then(|v| v.as_object_mut()) else {
+        return;
+    };
+    for k in ["value", "default"] {
+        if obj
+            .get(k)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.chars().count() > max_chars)
+        {
+            obj.remove(k);
+        }
+    }
+    let val_entries: Vec<(&'static str, String)> = ["value", "default"]
+        .into_iter()
+        .filter_map(|k| obj.get(k).and_then(|v| v.as_str()).map(|s| (k, s.to_string())))
+        .collect();
+    let mut to_remove: Vec<&'static str> = Vec::new();
+    if let Some(arr) = obj.get_mut("choices").and_then(|v| v.as_array_mut()) {
+        arr.retain(|c| {
+            c.get("const")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.chars().count() <= max_chars)
+        });
+        arr.truncate(256);
+        if !arr.is_empty() {
+            for (k, val_str) in val_entries {
+                let exists = arr
+                    .iter()
+                    .any(|c| c.get("const").and_then(|v| v.as_str()) == Some(val_str.as_str()));
+                if !exists {
+                    if arr.len() < 256 {
+                        let title = if val_str.is_empty() {
+                            "(뷰포트 클릭 / 자동 선택)".to_string()
+                        } else {
+                            sanitize_dialog_text(&format!("{val_str} (선택됨)"), 120)
+                        };
+                        arr.push(json!({ "const": val_str, "title": title }));
+                    } else {
+                        to_remove.push(k);
+                    }
+                }
+            }
+        }
+    }
+    for k in to_remove {
+        obj.remove(k);
+    }
+}
+
 /// `dialog@0.1` 실시간 훅: VG95234 커넥터 등록·결합·분리·조회 시 뷰포트 클릭 정보를 자동 반영합니다.
 pub(crate) fn update_vg95234_dialog_fields(
     entry: &str,
@@ -324,7 +378,13 @@ pub(crate) fn update_vg95234_dialog_fields(
                         .or_else(|| resolve_port_id_from_pick(&body_pick, manual_id, &guides))
                 };
                 if let Some(ref id) = picked_id {
-                    patch.insert("connector_id".to_string(), json!({ "value": id }));
+                    if id.chars().count() <= 64 {
+                        if let Some(obj) = patch.get_mut("connector_id").and_then(|v| v.as_object_mut()) {
+                            obj.insert("value".to_string(), json!(id));
+                        } else {
+                            patch.insert("connector_id".to_string(), json!({ "value": id }));
+                        }
+                    }
                 }
                 let summary = if action == "clear_all" {
                     if port_kind == "clip_guide" {
@@ -343,6 +403,7 @@ pub(crate) fn update_vg95234_dialog_fields(
                 if action == "delete" {
                     let p_choices = crate::harness_mod::build_port_dropdown_choices(&ports, Some(&guides), manual_id, 64);
                     crate::harness_mod::merge_field_choices(&mut patch, "connector_id", p_choices, 64);
+                    enforce_choices_and_value_bounds(&mut patch, "connector_id", 64);
                 }
             } else if action == "auto_discover_terminals" {
                 for fk in [
@@ -413,10 +474,14 @@ pub(crate) fn update_vg95234_dialog_fields(
             let p_id = resolve_port_id_from_pick(&p_pick, p_man, &ports);
             let r_id = resolve_port_id_from_pick(&r_pick, r_man, &ports);
             if let Some(ref id) = p_id {
-                patch.insert("plug_id".to_string(), json!({ "value": id }));
+                if id.chars().count() <= 64 {
+                    patch.insert("plug_id".to_string(), json!({ "value": id }));
+                }
             }
             if let Some(ref id) = r_id {
-                patch.insert("receptacle_id".to_string(), json!({ "value": id }));
+                if id.chars().count() <= 64 {
+                    patch.insert("receptacle_id".to_string(), json!({ "value": id }));
+                }
             }
             let mut ids: Vec<String> = ports.keys().cloned().collect();
             ids.sort();
@@ -430,13 +495,17 @@ pub(crate) fn update_vg95234_dialog_fields(
             let r_choices = crate::harness_mod::build_port_dropdown_choices(&ports, None, r_man, 64);
             crate::harness_mod::merge_field_choices(&mut patch, "plug_id", p_choices, 64);
             crate::harness_mod::merge_field_choices(&mut patch, "receptacle_id", r_choices, 64);
+            enforce_choices_and_value_bounds(&mut patch, "plug_id", 64);
+            enforce_choices_and_value_bounds(&mut patch, "receptacle_id", 64);
         }
         "unmate-connectors" => {
             let p_pick = vals.get("plug_target").and_then(|v| v.as_array()).cloned().unwrap_or_default();
             let p_man = vals.get("plug_id").and_then(|v| v.as_str()).unwrap_or("");
             let p_id = resolve_port_id_from_pick(&p_pick, p_man, &ports);
             if let Some(ref id) = p_id {
-                patch.insert("plug_id".to_string(), json!({ "value": id }));
+                if id.chars().count() <= 64 {
+                    patch.insert("plug_id".to_string(), json!({ "value": id }));
+                }
             }
             let mut ids: Vec<String> = ports.keys().cloned().collect();
             ids.sort();
@@ -455,6 +524,7 @@ pub(crate) fn update_vg95234_dialog_fields(
             patch.insert("selected_info".to_string(), json!({ "value": sanitize_dialog_text(&summary, 260) }));
             let p_choices = crate::harness_mod::build_port_dropdown_choices(&ports, None, p_man, 64);
             crate::harness_mod::merge_field_choices(&mut patch, "plug_id", p_choices, 64);
+            enforce_choices_and_value_bounds(&mut patch, "plug_id", 64);
         }
         "list-ports" => {
             let mut entries_desc: Vec<String> = Vec::new();

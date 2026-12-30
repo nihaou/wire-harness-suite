@@ -1344,6 +1344,60 @@ fn delete_component_assets(
     (feats_deleted, if removed_bodies.is_empty() { all_bodies } else { removed_bodies })
 }
 
+fn enforce_choices_and_value_bounds(
+    patch: &mut serde_json::Map<String, Value>,
+    field: &str,
+    max_chars: usize,
+) {
+    let Some(obj) = patch.get_mut(field).and_then(|v| v.as_object_mut()) else {
+        return;
+    };
+    for k in ["value", "default"] {
+        if obj
+            .get(k)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.chars().count() > max_chars)
+        {
+            obj.remove(k);
+        }
+    }
+    let val_entries: Vec<(&'static str, String)> = ["value", "default"]
+        .into_iter()
+        .filter_map(|k| obj.get(k).and_then(|v| v.as_str()).map(|s| (k, s.to_string())))
+        .collect();
+    let mut to_remove: Vec<&'static str> = Vec::new();
+    if let Some(arr) = obj.get_mut("choices").and_then(|v| v.as_array_mut()) {
+        arr.retain(|c| {
+            c.get("const")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.chars().count() <= max_chars)
+        });
+        arr.truncate(256);
+        if !arr.is_empty() {
+            for (k, val_str) in val_entries {
+                let exists = arr
+                    .iter()
+                    .any(|c| c.get("const").and_then(|v| v.as_str()) == Some(val_str.as_str()));
+                if !exists {
+                    if arr.len() < 256 {
+                        let title = if val_str.is_empty() {
+                            "(뷰포트 클릭 / 자동 선택)".to_string()
+                        } else {
+                            sanitize_dialog_text(&format!("{val_str} (선택됨)"), 120)
+                        };
+                        arr.push(json!({ "const": val_str, "title": title }));
+                    } else {
+                        to_remove.push(k);
+                    }
+                }
+            }
+        }
+    }
+    for k in to_remove {
+        obj.remove(k);
+    }
+}
+
 pub(crate) fn update_create_vg95234_dialog(values_str: &str) -> Result<String, PluginError> {
     let vals: Value = serde_json::from_str(values_str).unwrap_or_else(|_| json!({}));
     let action = vals.get("action").and_then(|v| v.as_str()).unwrap_or("create");
@@ -1403,7 +1457,9 @@ pub(crate) fn update_create_vg95234_dialog(values_str: &str) -> Result<String, P
         let mut ids: Vec<String> = ports.keys().cloned().collect();
         ids.sort();
         if let Some((cid, rec)) = resolve_existing_component(&target_comp, &mount_pick, manual_cid, &ports) {
-            patch.insert("connector_id".to_string(), json!({ "value": cid }));
+            if cid.chars().count() <= 64 {
+                patch.insert("connector_id".to_string(), json!({ "value": cid }));
+            }
             let sh = rec.get("shell_size").and_then(|v| v.as_str()).unwrap_or("-");
             let fam = rec.get("hardware_family").and_then(|v| v.as_str()).unwrap_or("vg95234");
             let bcnt = rec.get("all_bodies").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(1);
@@ -1414,6 +1470,7 @@ pub(crate) fn update_create_vg95234_dialog(values_str: &str) -> Result<String, P
                 patch.insert("selected_info".to_string(), json!({ "value": sanitize_dialog_text(&msg, 280) }));
                 let p_choices = crate::harness_mod::build_port_dropdown_choices(&ports, None, manual_cid, 64);
                 crate::harness_mod::merge_field_choices(&mut patch, "connector_id", p_choices, 64);
+                enforce_choices_and_value_bounds(&mut patch, "connector_id", 64);
                 return Ok(Value::Object(patch).to_string());
             }
 
@@ -1421,8 +1478,10 @@ pub(crate) fn update_create_vg95234_dialog(values_str: &str) -> Result<String, P
             if matches!(fam, "vg95234" | "deutsch_dt" | "cable_gland" | "din_terminal_block") {
                 patch.insert("hardware_family".to_string(), json!({ "default": fam }));
             }
-            if fam == "vg95234" && VG95234_SHELLS.iter().any(|s| s.size.eq_ignore_ascii_case(sh)) {
-                patch.insert("shell_size".to_string(), json!({ "default": sh }));
+            if fam == "vg95234" {
+                if let Some(shell_spec) = VG95234_SHELLS.iter().find(|s| s.size.eq_ignore_ascii_case(sh)) {
+                    patch.insert("shell_size".to_string(), json!({ "default": shell_spec.size }));
+                }
             }
             if let Some(bs) = rec.get("backshell_style").and_then(|v| v.as_str()) {
                 if matches!(bs, "straight" | "angle90") {
@@ -1443,14 +1502,30 @@ pub(crate) fn update_create_vg95234_dialog(values_str: &str) -> Result<String, P
                 }
             }
             if let Some(org) = rec.get("origin_mm").and_then(parse_vec3) {
-                patch.insert("origin_x".to_string(), json!({ "default": (org[0] * 1000.0).round() / 1000.0 }));
-                patch.insert("origin_y".to_string(), json!({ "default": (org[1] * 1000.0).round() / 1000.0 }));
-                patch.insert("origin_z".to_string(), json!({ "default": (org[2] * 1000.0).round() / 1000.0 }));
+                if org[0].is_finite() {
+                    patch.insert(
+                        "origin_x".to_string(),
+                        json!({ "default": ((org[0] * 1000.0).round() / 1000.0).clamp(-10000.0, 10000.0) }),
+                    );
+                }
+                if org[1].is_finite() {
+                    patch.insert(
+                        "origin_y".to_string(),
+                        json!({ "default": ((org[1] * 1000.0).round() / 1000.0).clamp(-10000.0, 10000.0) }),
+                    );
+                }
+                if org[2].is_finite() {
+                    patch.insert(
+                        "origin_z".to_string(),
+                        json!({ "default": ((org[2] * 1000.0).round() / 1000.0).clamp(-10000.0, 10000.0) }),
+                    );
+                }
             }
             let msg = format!("교체 대상: {cid} ({fam} / {sh}) → 규격·방향·오프셋 변경 후 [확인] (위치 미지정 시 기존 위치 유지)");
             patch.insert("selected_info".to_string(), json!({ "value": sanitize_dialog_text(&msg, 280) }));
             let p_choices = crate::harness_mod::build_port_dropdown_choices(&ports, None, manual_cid, 64);
             crate::harness_mod::merge_field_choices(&mut patch, "connector_id", p_choices, 64);
+            enforce_choices_and_value_bounds(&mut patch, "connector_id", 64);
             return Ok(Value::Object(patch).to_string());
         } else {
             if action == "delete" {
@@ -1464,6 +1539,7 @@ pub(crate) fn update_create_vg95234_dialog(values_str: &str) -> Result<String, P
             patch.insert("selected_info".to_string(), json!({ "value": sanitize_dialog_text(&msg, 280) }));
             let p_choices = crate::harness_mod::build_port_dropdown_choices(&ports, None, manual_cid, 64);
             crate::harness_mod::merge_field_choices(&mut patch, "connector_id", p_choices, 64);
+            enforce_choices_and_value_bounds(&mut patch, "connector_id", 64);
             return Ok(Value::Object(patch).to_string());
         }
     }
@@ -1499,9 +1575,24 @@ pub(crate) fn update_create_vg95234_dialog(values_str: &str) -> Result<String, P
     // 생성 방향 기준면(또는 장착면)이 선택되면 수동 X/Y/Z 축 옵션을 숨기고, 면 미선택 시에만 표시
     patch.insert("mount_axis".to_string(), json!({ "visible": !has_face_dir }));
     if has_pick_origin {
-        patch.insert("origin_x".to_string(), json!({ "value": (base_origin[0] * 1000.0).round() / 1000.0 }));
-        patch.insert("origin_y".to_string(), json!({ "value": (base_origin[1] * 1000.0).round() / 1000.0 }));
-        patch.insert("origin_z".to_string(), json!({ "value": (base_origin[2] * 1000.0).round() / 1000.0 }));
+        if base_origin[0].is_finite() {
+            patch.insert(
+                "origin_x".to_string(),
+                json!({ "value": ((base_origin[0] * 1000.0).round() / 1000.0).clamp(-10000.0, 10000.0) }),
+            );
+        }
+        if base_origin[1].is_finite() {
+            patch.insert(
+                "origin_y".to_string(),
+                json!({ "value": ((base_origin[1] * 1000.0).round() / 1000.0).clamp(-10000.0, 10000.0) }),
+            );
+        }
+        if base_origin[2].is_finite() {
+            patch.insert(
+                "origin_z".to_string(),
+                json!({ "value": ((base_origin[2] * 1000.0).round() / 1000.0).clamp(-10000.0, 10000.0) }),
+            );
+        }
     }
     let off_note = if face_off.abs() > 1e-6 {
         format!(" [오프셋 {face_off:+.1}mm]")

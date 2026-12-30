@@ -174,7 +174,9 @@ pub(crate) fn update_drc_dialog_fields(values_str: &str) -> Result<String, Plugi
         let msg = format!("전체 DRC 검사 대상: 총 {}개 하네스 (간섭·이격·굽힘반경 일괄 검사)", map.len());
         patch.insert("selected_info".to_string(), json!({ "value": sanitize_dialog_text(&msg, 260) }));
     } else if let Some((hid, rec)) = resolve_harness_selection(&target_harness, manual_id, &map) {
-        patch.insert("harness_id".to_string(), json!({ "value": hid }));
+        if hid.chars().count() <= 80 {
+            patch.insert("harness_id".to_string(), json!({ "value": hid }));
+        }
         let od = rec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let prev = rec.get("overall_status").and_then(|v| v.as_str()).unwrap_or("PASS");
         let msg = format!("검사 대상: {hid} (외피 Ø{od:.1}mm, 현재 판정: {prev})");

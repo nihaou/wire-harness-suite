@@ -488,7 +488,9 @@ pub(crate) fn update_polarity_dialog_fields(
     let manual_id = vals.get("harness_id").and_then(|v| v.as_str()).unwrap_or("");
     let mut patch = serde_json::Map::new();
     if let Some(hid) = resolve_branch_harness_id(&target_harness, manual_id) {
-        patch.insert("harness_id".to_string(), json!({ "value": hid }));
+        if hid.chars().count() <= 120 {
+            patch.insert("harness_id".to_string(), json!({ "value": hid }));
+        }
     }
     Ok(Value::Object(patch).to_string())
 }

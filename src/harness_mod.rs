@@ -2564,7 +2564,7 @@ pub(crate) fn attach_collar_on_frame_tracked_ex(
     Ok((actual_collar, created_features, created_sketches))
 }
 
-#[cfg(test)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn attach_collar_on_frame(
     origin: [f64; 3],
     x_dir: [f64; 3],
@@ -9050,6 +9050,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             "all_bodies": built.all_bodies,
             "sizing_mode": p.sizing_mode,
             "wire_spec": p.wire_spec,
+            "custom_wire_spec_id": p.custom_wire_spec_id.trim(),
             "wire_count": p.wire_count,
             "custom_od_mm": p.custom_od_mm,
             "bundle_od_mm": bundle_od,
@@ -9758,6 +9759,7 @@ fn route_harness(p: &HarnessParams) -> Result<String, PluginError> {
                         "all_bodies": built.all_bodies,
                         "sizing_mode": p.sizing_mode,
                         "wire_spec": p.wire_spec,
+                        "custom_wire_spec_id": p.custom_wire_spec_id.trim(),
                         "wire_count": p.wire_count,
                         "custom_od_mm": p.custom_od_mm,
                         "bundle_od_mm": bundle_od,
@@ -10034,6 +10036,7 @@ fn route_harness(p: &HarnessParams) -> Result<String, PluginError> {
                         "all_bodies": built.all_bodies,
                         "sizing_mode": p.sizing_mode,
                         "wire_spec": p.wire_spec,
+                        "custom_wire_spec_id": p.custom_wire_spec_id.trim(),
                         "wire_count": p.wire_count,
                         "custom_od_mm": p.custom_od_mm,
                         "bundle_od_mm": bundle_od,
@@ -10635,6 +10638,7 @@ fn connect_points_line(p: &ConnectPointsParams) -> Result<String, PluginError> {
                 "all_bodies": built.all_bodies,
                 "sizing_mode": p.sizing_mode,
                 "wire_spec": p.wire_spec,
+                "custom_wire_spec_id": p.custom_wire_spec_id.trim(),
                 "wire_count": p.wire_count,
                 "custom_od_mm": p.custom_od_mm,
                 "bundle_od_mm": bundle_od,
@@ -11141,24 +11145,62 @@ pub(crate) fn resolve_harness_selection(
             .map(value_to_label)
             .filter(|s| !s.trim().is_empty());
 
-        if let Some(bname) = sel_body {
-            // 1) body / jacket_body / all_bodies 완전 일치
-            for (hid, rec) in map {
-                if rec.get("body").and_then(|v| v.as_str()) == Some(bname)
-                    || rec.get("jacket_body").and_then(|v| v.as_str()) == Some(bname)
-                {
-                    return Some((hid.clone(), rec.clone()));
+        if let Some(raw_bname) = sel_body {
+            let base_no_face = raw_bname
+                .split(" · ")
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(raw_bname);
+            let mut candidates: Vec<&str> = Vec::with_capacity(4);
+            candidates.push(raw_bname);
+            if base_no_face != raw_bname {
+                candidates.push(base_no_face);
+            }
+            if let Some(tail) = base_no_face
+                .rsplit(['/', ':'])
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !candidates.contains(&tail) {
+                    candidates.push(tail);
                 }
-                if let Some(arr) = rec.get("all_bodies").and_then(|v| v.as_array()) {
-                    if arr.iter().any(|v| v.as_str() == Some(bname)) {
+            }
+
+            // 1) body / jacket_body / all_bodies / sleeves 바디 완전 일치
+            for &bname in &candidates {
+                for (hid, rec) in map {
+                    if rec.get("body").and_then(|v| v.as_str()) == Some(bname)
+                        || rec.get("jacket_body").and_then(|v| v.as_str()) == Some(bname)
+                    {
                         return Some((hid.clone(), rec.clone()));
+                    }
+                    if let Some(arr) = rec.get("all_bodies").and_then(|v| v.as_array()) {
+                        if arr.iter().any(|v| v.as_str() == Some(bname)) {
+                            return Some((hid.clone(), rec.clone()));
+                        }
+                    }
+                    if let Some(slv_arr) = rec.get("sleeves").and_then(|v| v.as_array()) {
+                        for slv in slv_arr {
+                            if slv.get("body").and_then(|v| v.as_str()) == Some(bname) {
+                                return Some((hid.clone(), rec.clone()));
+                            }
+                            if let Some(sbs) = slv.get("bodies").and_then(|v| v.as_array()) {
+                                if sbs.iter().any(|v| v.as_str() == Some(bname)) {
+                                    return Some((hid.clone(), rec.clone()));
+                                }
+                            }
+                        }
                     }
                 }
             }
             // 2) 바디 이름 패턴(Harness_R{N}_...) -> H_R{N} 매칭
-            if let Some(guessed_id) = extract_harness_run_id_from_body_name(bname) {
-                if let Some(rec) = map.get(&guessed_id) {
-                    return Some((guessed_id, rec.clone()));
+            for &bname in &candidates {
+                if let Some(guessed_id) = extract_harness_run_id_from_body_name(bname) {
+                    if let Some(rec) = map.get(&guessed_id) {
+                        return Some((guessed_id, rec.clone()));
+                    }
                 }
             }
         }
@@ -11368,8 +11410,32 @@ pub(crate) fn format_harness_summary(hid: &str, rec: &Value) -> String {
     } else {
         "탈피 꺼짐".to_string()
     };
+    let sleeve_str = rec
+        .get("sleeves")
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+        .map(|a| {
+            let labels: Vec<&str> = a
+                .iter()
+                .filter_map(|s| {
+                    s.get("label")
+                        .or_else(|| s.get("kind"))
+                        .and_then(|v| v.as_str())
+                        .filter(|t| !t.is_empty())
+                })
+                .take(2)
+                .collect();
+            if labels.is_empty() {
+                format!(" | 피복 {}개", a.len())
+            } else if a.len() > 2 {
+                format!(" | 피복 {}개({}, …)", a.len(), labels.join(", "))
+            } else {
+                format!(" | 피복 {}개({})", a.len(), labels.join(", "))
+            }
+        })
+        .unwrap_or_default();
     sanitize_dialog_text(
-        &format!("선택됨: {hid} | {spec_lbl} × {cnt}심 (외피 Ø{od:.1}mm) | {strip_str} | 길이 {len:.1}mm (절단 {cut:.1}mm)"),
+        &format!("선택됨: {hid} | {spec_lbl} × {cnt}심 (외피 Ø{od:.1}mm) | {strip_str}{sleeve_str} | 길이 {len:.1}mm (절단 {cut:.1}mm)"),
         260,
     )
 }
@@ -11411,19 +11477,19 @@ pub(crate) fn build_harness_dropdown_choices(
     let mut keys: Vec<(String, &Value)> = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
     for (k, v) in map {
-        if k.len() <= max_const_len && seen_keys.insert(k.clone()) {
+        if k.chars().count() <= max_const_len && seen_keys.insert(k.clone()) {
             keys.push((k.clone(), v));
         }
     }
     if let Some(ex) = extra {
         for (k, v) in ex {
-            if k.len() <= max_const_len && seen_keys.insert(k.clone()) {
+            if k.chars().count() <= max_const_len && seen_keys.insert(k.clone()) {
                 keys.push((k.clone(), v));
             }
         }
     }
     let manual = manual_id.trim();
-    if keys.is_empty() && manual.is_empty() {
+    if keys.is_empty() && (manual.is_empty() || manual.chars().count() > max_const_len) {
         return Vec::new();
     }
     keys.sort_by(|a, b| natural_id_sort_key(&a.0).cmp(&natural_id_sort_key(&b.0)));
@@ -11464,7 +11530,11 @@ pub(crate) fn build_harness_dropdown_choices(
             out.push(json!({ "const": hid, "title": title }));
         }
     }
-    if !manual.is_empty() && manual.len() <= max_const_len && !seen_consts.contains(manual) && out.len() < 256 {
+    if !manual.is_empty()
+        && manual.chars().count() <= max_const_len
+        && !seen_consts.contains(manual)
+        && out.len() < 256
+    {
         let title = sanitize_dialog_text(&format!("{manual} (직접 지정)"), 120);
         out.push(json!({ "const": manual, "title": title }));
     }
@@ -11481,7 +11551,7 @@ pub(crate) fn build_port_dropdown_choices(
     let mut items: Vec<(String, String)> = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
     for (k, v) in ports {
-        if k.len() <= max_const_len && seen_keys.insert(k.clone()) {
+        if k.chars().count() <= max_const_len && seen_keys.insert(k.clone()) {
             let fam = v
                 .get("hardware_family")
                 .or_else(|| v.get("shell_size"))
@@ -11503,7 +11573,7 @@ pub(crate) fn build_port_dropdown_choices(
     }
     if let Some(gs) = guides {
         for (k, v) in gs {
-            if k.len() <= max_const_len && seen_keys.insert(k.clone()) {
+            if k.chars().count() <= max_const_len && seen_keys.insert(k.clone()) {
                 let body = v.get("body_name").and_then(|x| x.as_str()).unwrap_or("");
                 let raw = if body.is_empty() {
                     format!("{k} · 클립 가이드")
@@ -11515,7 +11585,7 @@ pub(crate) fn build_port_dropdown_choices(
         }
     }
     let manual = manual_id.trim();
-    if items.is_empty() && manual.is_empty() {
+    if items.is_empty() && (manual.is_empty() || manual.chars().count() > max_const_len) {
         return Vec::new();
     }
     items.sort_by(|a, b| natural_id_sort_key(&a.0).cmp(&natural_id_sort_key(&b.0)));
@@ -11533,7 +11603,11 @@ pub(crate) fn build_port_dropdown_choices(
             out.push(json!({ "const": cid, "title": title }));
         }
     }
-    if !manual.is_empty() && manual.len() <= max_const_len && !seen_consts.contains(manual) && out.len() < 256 {
+    if !manual.is_empty()
+        && manual.chars().count() <= max_const_len
+        && !seen_consts.contains(manual)
+        && out.len() < 256
+    {
         let title = sanitize_dialog_text(&format!("{manual} (직접 지정)"), 120);
         out.push(json!({ "const": manual, "title": title }));
     }
@@ -11553,7 +11627,7 @@ pub(crate) fn merge_field_choices(
         if let Some(obj) = patch.get(field).and_then(|v| v.as_object()) {
             for k in ["value", "default"] {
                 if let Some(s) = obj.get(k).and_then(|v| v.as_str()) {
-                    if s.len() <= max_const_len {
+                    if s.chars().count() <= max_const_len {
                         needed.push(s.to_string());
                     }
                 }
@@ -11574,6 +11648,22 @@ pub(crate) fn merge_field_choices(
         }
     }
     if let Some(obj) = patch.get_mut(field).and_then(|v| v.as_object_mut()) {
+        for k in ["value", "default"] {
+            let keep = obj
+                .get(k)
+                .and_then(|v| v.as_str())
+                .map(|s| {
+                    s.chars().count() <= max_const_len
+                        && (choices.is_empty()
+                            || choices
+                                .iter()
+                                .any(|c| c.get("const").and_then(|v| v.as_str()) == Some(s)))
+                })
+                .unwrap_or(false);
+            if obj.contains_key(k) && !keep {
+                obj.remove(k);
+            }
+        }
         obj.insert("choices".to_string(), Value::Array(choices));
     } else {
         patch.insert(field.to_string(), json!({ "choices": choices }));
@@ -11672,21 +11762,26 @@ pub(crate) fn update_harness_dialog_fields(
     if let Some((hid, rec)) = resolved_std {
         let summary = format_harness_summary(&hid, &rec);
         patch.insert("selected_info".to_string(), json!({ "value": summary }));
-        patch.insert("harness_id".to_string(), json!({ "value": hid }));
+        if hid.chars().count() <= 120 {
+            patch.insert("harness_id".to_string(), json!({ "value": hid }));
+        }
 
         if entry == "edit-harness" {
-            // v1.3.2: 다른 하네스를 선택했거나 폼을 처음 열었을 때는
-            // 기존 저장값 전체를 "default" + "value"로 즉시 복원합니다.
+            // v1.6.0: SolidCraft 0.77.0 fresh-sandbox 대응을 위해 `selected_info` 접두사 기반의
+            // 무상태(stateless) 초기/전환 감지를 우선 사용하고, 단위 테스트 등 `selected_info` 부재 시에만
+            // `LAST_EDIT_HID` 인프로세스 폴백을 사용합니다.
             thread_local! {
                 static LAST_EDIT_HID: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
             }
+            let sel_info = vals.get("selected_info").and_then(|v| v.as_str()).map(str::trim);
+            let expected_prefix = format!("선택됨: {hid} ");
             let switched_hid = LAST_EDIT_HID.with(|cell| {
                 let mut cur = cell.borrow_mut();
-                if *cur != hid {
-                    *cur = hid.clone();
-                    true
-                } else {
-                    false
+                let prev_same = *cur == hid;
+                *cur = hid.clone();
+                match sel_info {
+                    Some(si) => !si.starts_with(&expected_prefix),
+                    None => !prev_same,
                 }
             });
             should_force_load_edit_values = switched_hid || vals.get("wire_family").is_none();
@@ -11704,8 +11799,13 @@ pub(crate) fn update_harness_dialog_fields(
                 }
             }
             if let Some(ws) = rec.get("wire_spec").and_then(|v| v.as_str()) {
-                if crate::specs::find_wire_resolved(ws).is_some() {
-                    resolved_rec_wire_spec = Some(ws.to_string());
+                if let Some(rw) = crate::specs::find_wire_resolved(ws) {
+                    resolved_rec_wire_spec = Some(rw.id);
+                }
+            }
+            if let Some(cws) = rec.get("custom_wire_spec_id").and_then(|v| v.as_str()).map(str::trim) {
+                if !cws.is_empty() && cws.chars().count() <= 48 && !cws.chars().any(|c| c.is_control()) {
+                    set_saved(&mut patch, "custom_wire_spec_id", json!(cws));
                 }
             }
             if let Some(wc) = rec.get("wire_count").and_then(|v| v.as_u64()) {
@@ -11769,8 +11869,8 @@ pub(crate) fn update_harness_dialog_fields(
                 }
             }
             if let Some(jc) = rec.get("jacket_color").and_then(|v| v.as_str()) {
-                if !jc.is_empty() {
-                    set_saved(&mut patch, "jacket_color", json!(jc));
+                if let Some(norm_jc) = normalize_swatch_color(jc) {
+                    set_saved(&mut patch, "jacket_color", json!(norm_jc));
                 }
             }
             if let Some(ac) = rec.get("assign_colors").and_then(|v| v.as_bool()) {
@@ -11823,8 +11923,8 @@ pub(crate) fn update_harness_dialog_fields(
                 }
             }
             if let Some(tl_tgt) = rec.get("target_length_mm").and_then(|v| v.as_f64()) {
-                if tl_tgt.is_finite() && tl_tgt >= 0.0 {
-                    set_saved(&mut patch, "target_length_mm", json!(tl_tgt.clamp(0.0, 20000.0)));
+                if tl_tgt.is_finite() && tl_tgt >= 1.0 {
+                    set_saved(&mut patch, "target_length_mm", json!(tl_tgt.clamp(1.0, 10000.0)));
                 }
             }
             if let Some(cl) = rec.get("add_clamps").and_then(|v| v.as_bool()) {
@@ -11846,9 +11946,15 @@ pub(crate) fn update_harness_dialog_fields(
                 }
             }
             if let Some(sd) = rec.get("sag_dir_mode").and_then(|v| v.as_str()) {
-                if matches!(sd, "nz" | "pz" | "ny" | "py") {
+                if matches!(
+                    sd,
+                    "nz" | "pz" | "px" | "nx" | "py" | "ny" | "ref_pick" | "ref_pick_flip"
+                ) {
                     set_saved(&mut patch, "sag_dir_mode", json!(sd));
                 }
+            }
+            if let Some(oc_flag) = rec.get("own_component").and_then(|v| v.as_bool()) {
+                set_saved(&mut patch, "own_component", json!(oc_flag));
             }
             if let Some(hh) = rec.get("hide_helper_sketches").and_then(|v| v.as_bool()) {
                 set_saved(&mut patch, "hide_helper_sketches", json!(hh));
@@ -11884,7 +11990,9 @@ pub(crate) fn update_harness_dialog_fields(
     } else if let Some((hid, rec)) = resolved_pol {
         let summary = format_polarity_summary(&hid, &rec);
         patch.insert("selected_info".to_string(), json!({ "value": summary }));
-        patch.insert("harness_id".to_string(), json!({ "value": hid }));
+        if hid.chars().count() <= 120 {
+            patch.insert("harness_id".to_string(), json!({ "value": hid }));
+        }
     } else if !target_harness.is_empty() {
         let clicked = target_harness[0]
             .get("body")
@@ -12582,11 +12690,32 @@ fn delete_harness_entry(p: &DeleteHarnessParams) -> Result<String, PluginError> 
     .to_string())
 }
 
+fn normalize_swatch_color(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some("auto"),
+        "black" | "bk" | "#232830" | "#000000" => Some("black"),
+        "gray" | "grey" | "gy" | "#7a828c" | "#808080" => Some("gray"),
+        "white" | "wh" | "#f1f3f4" | "#ffffff" => Some("white"),
+        "red" | "rd" | "#d93025" | "#ff0000" => Some("red"),
+        "orange" | "og" | "#f97316" => Some("orange"),
+        "yellow" | "yl" | "#f4b400" | "#ffff00" => Some("yellow"),
+        "green" | "gn" | "#1e8e3e" | "#008000" | "#00ff00" => Some("green"),
+        "blue" | "bl" | "#1a73e8" | "#0000ff" => Some("blue"),
+        "purple" | "violet" | "pu" | "#8430ce" | "#800080" => Some("purple"),
+        "brown" | "br" | "#795548" => Some("brown"),
+        "pink" | "pk" | "#e91e63" => Some("pink"),
+        "sky" | "sb" | "#03a9f4" => Some("sky"),
+        _ => None,
+    }
+}
+
 fn sag_dir_vector(mode: &str) -> [f64; 3] {
     match mode {
         "pz" => [0.0, 0.0, 1.0],
-        "ny" => [0.0, -1.0, 0.0],
+        "px" => [1.0, 0.0, 0.0],
+        "nx" => [-1.0, 0.0, 0.0],
         "py" => [0.0, 1.0, 0.0],
+        "ny" => [0.0, -1.0, 0.0],
         _ => [0.0, 0.0, -1.0],
     }
 }
@@ -13498,6 +13627,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "all_bodies": built.all_bodies,
         "sizing_mode": p.sizing_mode,
         "wire_spec": p.wire_spec,
+        "custom_wire_spec_id": p.custom_wire_spec_id.trim(),
         "wire_count": p.wire_count,
         "custom_od_mm": p.custom_od_mm,
         "bundle_od_mm": bundle_od,

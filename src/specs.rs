@@ -354,6 +354,8 @@ pub fn wire_family_for_spec(spec_id: &str) -> String {
     "KIV".to_string()
 }
 
+const MAX_LISTED_CHOICES: usize = 256;
+
 /// 선택한 전선 종류(`family`)에 해당하는 선 굵기(`wire_spec`) 동적 드롭다운 목록을 생성합니다.
 /// 현재 `current_spec`이 새 종류에 없으면 단면적(`area_sq`)이 가장 비슷한 굵기를 자동 추천해 반환합니다.
 pub fn build_wire_spec_choices_for_family(
@@ -366,26 +368,31 @@ pub fn build_wire_spec_choices_for_family(
     if family == "Custom" {
         let custom = load_custom_wire_specs();
         if !custom.is_empty() {
-            let mut choices: Vec<Value> = Vec::with_capacity(custom.len());
+            let mut choices: Vec<Value> = Vec::with_capacity(custom.len().min(MAX_LISTED_CHOICES));
+            let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut cur_in_list = false;
             let mut best_id: Option<(String, f64)> = None;
             for c in &custom {
-                if c.id.len() > 64 {
+                let cid = c.id.trim();
+                if cid.is_empty() || cid.chars().count() > 64 || !seen_ids.insert(cid.to_string()) {
                     continue;
                 }
-                if c.id == cur_trim {
+                if choices.len() >= MAX_LISTED_CHOICES {
+                    break;
+                }
+                if cid == cur_trim {
                     cur_in_list = true;
                 }
                 let diff = (c.area_sq - cur_area).abs();
                 if best_id.as_ref().map(|(_, bd)| diff < *bd).unwrap_or(true) {
-                    best_id = Some((c.id.clone(), diff));
+                    best_id = Some((cid.to_string(), diff));
                 }
                 let sh = if c.shielded { " · 차폐" } else { "" };
                 let title = sanitize_dialog_text(
                     &format!("{} (Ø{:.1}mm · {:.0}A{sh})", c.label, c.od_mm, c.ampacity_a),
                     120,
                 );
-                choices.push(json!({ "const": c.id, "title": title }));
+                choices.push(json!({ "const": cid, "title": title }));
             }
             if !choices.is_empty() {
                 let auto_val = if cur_in_list {
@@ -464,12 +471,33 @@ pub fn apply_wire_family_dialog_patch_ex(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let sel_info_waiting = vals
+        .get("selected_info")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .map(|s| s.is_empty() || s == "선택 대기...")
+        .unwrap_or(false);
+    let is_initial_or_switched = force_load_record
+        || raw_family.is_none()
+        || (sel_info_waiting
+            && raw_family == Some("KIV")
+            && matches!(raw_spec, None | Some("kiv_1.5sq")));
+
     // 레코드(edit-harness/branch-harness)에서 규격을 불러올 때:
-    // - 하네스를 처음 선택/변경했으면(force_load_record) 무조건 레코드의 실제 종류·굵기로 value 즉시 동기화!
+    // - 하네스를 처음 선택/변경했으면(is_initial_or_switched) 무조건 레코드의 실제 종류·굵기로 value 즉시 동기화!
     // - 이미 선택된 하네스에서 사용자가 wire_family 드롭다운을 직접 바꾼 경우에만 raw_family 우선.
-    let effective_family = if let Some(fam) = raw_family.filter(|_| !force_load_record) {
+    let canonical_record_spec = record_spec
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw_rs| {
+            find_wire_resolved(raw_rs)
+                .map(|w| w.id)
+                .unwrap_or_else(|| raw_rs.to_string())
+        });
+
+    let effective_family = if let Some(fam) = raw_family.filter(|_| !is_initial_or_switched) {
         fam.to_string()
-    } else if let Some(rs) = record_spec.filter(|s| !s.is_empty()) {
+    } else if let Some(ref rs) = canonical_record_spec {
         wire_family_for_spec(rs)
     } else if let Some(sp) = raw_spec {
         wire_family_for_spec(sp)
@@ -477,9 +505,10 @@ pub fn apply_wire_family_dialog_patch_ex(
         "KIV".to_string()
     };
 
-    if let Some(rs) = record_spec.filter(|s| !s.is_empty()) {
+    if let Some(ref rs_owned) = canonical_record_spec {
+        let rs = rs_owned.as_str();
         let rec_fam = wire_family_for_spec(rs);
-        if force_load_record || raw_family.is_none() {
+        if is_initial_or_switched {
             patch.insert(
                 "wire_family".to_string(),
                 json!({ "default": rec_fam, "value": rec_fam }),
@@ -487,12 +516,12 @@ pub fn apply_wire_family_dialog_patch_ex(
         } else {
             patch.insert("wire_family".to_string(), json!({ "default": rec_fam }));
         }
-        let active_fam = if force_load_record {
+        let active_fam = if is_initial_or_switched {
             rec_fam.as_str()
         } else {
             raw_family.unwrap_or(rec_fam.as_str())
         };
-        let cur_spec = if force_load_record {
+        let cur_spec = if is_initial_or_switched {
             rs
         } else {
             raw_spec.unwrap_or(rs)
@@ -501,33 +530,54 @@ pub fn apply_wire_family_dialog_patch_ex(
         let target_default = if choices.iter().any(|c| c.get("const").and_then(|v| v.as_str()) == Some(rs)) {
             rs.to_string()
         } else {
-            auto_val.clone().unwrap_or_else(|| {
-                choices
-                    .first()
-                    .and_then(|c| c.get("const"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("kiv_1.5sq")
-                    .to_string()
-            })
+            auto_val
+                .clone()
+                .filter(|av| {
+                    choices
+                        .iter()
+                        .any(|c| c.get("const").and_then(|v| v.as_str()) == Some(av.as_str()))
+                })
+                .unwrap_or_else(|| {
+                    choices
+                        .first()
+                        .and_then(|c| c.get("const"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("kiv_1.5sq")
+                        .to_string()
+                })
         };
         if !choices.iter().any(|c| c.get("const").and_then(|v| v.as_str()) == Some(target_default.as_str()))
-            && choices.len() < 256
+            && choices.len() < MAX_LISTED_CHOICES
+            && !target_default.is_empty()
+            && target_default.chars().count() <= 64
         {
             choices.push(json!({ "const": target_default, "title": target_default }));
         }
+        let default_in_choices = choices
+            .iter()
+            .any(|c| c.get("const").and_then(|v| v.as_str()) == Some(target_default.as_str()));
         let mut obj = patch
             .get("wire_spec")
             .and_then(|v| v.as_object())
             .cloned()
             .unwrap_or_default();
-        obj.insert("choices".to_string(), Value::Array(choices));
-        obj.insert("default".to_string(), json!(target_default));
-        if force_load_record || raw_family.is_none() {
-            obj.insert("value".to_string(), json!(target_default));
-        } else if let Some(av) = auto_val {
-            // 사용자가 wire_family를 명시적으로 다른 종류로 바꿨을 때 value 즉시 동기화
-            if raw_family.is_some() && raw_family != Some(rec_fam.as_str()) {
-                obj.insert("value".to_string(), json!(av));
+        obj.insert("choices".to_string(), Value::Array(choices.clone()));
+        if default_in_choices && target_default.chars().count() <= 64 {
+            obj.insert("default".to_string(), json!(target_default));
+            if is_initial_or_switched {
+                obj.insert("value".to_string(), json!(target_default));
+            }
+        }
+        if !is_initial_or_switched {
+            if let Some(av) = auto_val {
+                if av.chars().count() <= 64
+                    && choices
+                        .iter()
+                        .any(|c| c.get("const").and_then(|v| v.as_str()) == Some(av.as_str()))
+                {
+                    // 사용자가 wire_family를 바꿨거나 현재 wire_spec이 선택된 종류에 속하지 않으면 value 즉시 동기화
+                    obj.insert("value".to_string(), json!(av));
+                }
             }
         }
         patch.insert("wire_spec".to_string(), Value::Object(obj));
@@ -544,9 +594,15 @@ pub fn apply_wire_family_dialog_patch_ex(
         .and_then(|v| v.as_object())
         .cloned()
         .unwrap_or_default();
-    obj.insert("choices".to_string(), Value::Array(choices));
+    obj.insert("choices".to_string(), Value::Array(choices.clone()));
     if let Some(av) = auto_val {
-        obj.insert("value".to_string(), json!(av));
+        if av.chars().count() <= 64
+            && choices
+                .iter()
+                .any(|c| c.get("const").and_then(|v| v.as_str()) == Some(av.as_str()))
+        {
+            obj.insert("value".to_string(), json!(av));
+        }
     }
     patch.insert("wire_spec".to_string(), Value::Object(obj));
 }

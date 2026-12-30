@@ -1214,7 +1214,7 @@ fn build_sleeve_dropdown_choices(rec: &Value) -> Vec<Value> {
         "title": auto_title
     }));
     if let Some(arr) = arr {
-        for (i, sl) in arr.iter().enumerate() {
+        for (i, sl) in arr.iter().enumerate().take(255) {
             let lbl = sl.get("label").and_then(|v| v.as_str()).unwrap_or("피복");
             let s0 = sl.get("start_pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let s1 = sl.get("end_pct").and_then(|v| v.as_f64()).unwrap_or(100.0);
@@ -1572,6 +1572,115 @@ fn remove_sleeve_entries(
     Ok((rm_set.len(), feats_deleted, if removed_bodies.is_empty() { del_bodies } else { removed_bodies }))
 }
 
+fn enforce_choices_and_value_bounds(
+    patch: &mut serde_json::Map<String, Value>,
+    field: &str,
+    max_chars: usize,
+) {
+    let Some(obj) = patch.get_mut(field).and_then(|v| v.as_object_mut()) else {
+        return;
+    };
+    for k in ["value", "default"] {
+        if obj
+            .get(k)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.chars().count() > max_chars)
+        {
+            obj.remove(k);
+        }
+    }
+    let val_entries: Vec<(&'static str, String)> = ["value", "default"]
+        .into_iter()
+        .filter_map(|k| obj.get(k).and_then(|v| v.as_str()).map(|s| (k, s.to_string())))
+        .collect();
+    let mut to_remove: Vec<&'static str> = Vec::new();
+    if let Some(arr) = obj.get_mut("choices").and_then(|v| v.as_array_mut()) {
+        arr.retain(|c| {
+            c.get("const")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.chars().count() <= max_chars)
+        });
+        arr.truncate(256);
+        if !arr.is_empty() {
+            for (k, val_str) in val_entries {
+                let exists = arr
+                    .iter()
+                    .any(|c| c.get("const").and_then(|v| v.as_str()) == Some(val_str.as_str()));
+                if !exists {
+                    if arr.len() < 256 {
+                        let title = if val_str.is_empty() {
+                            "(뷰포트 클릭 / 자동 선택)".to_string()
+                        } else {
+                            sanitize_dialog_text(&format!("{val_str} (선택됨)"), 120)
+                        };
+                        arr.push(json!({ "const": val_str, "title": title }));
+                    } else {
+                        to_remove.push(k);
+                    }
+                }
+            }
+        }
+    }
+    for k in to_remove {
+        obj.remove(k);
+    }
+}
+
+fn is_valid_sleeve_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "heat_shrink"
+            | "braided_mesh"
+            | "corrugated_loom"
+            | "panel_grommet"
+            | "spot_tape_pitch"
+            | "ties_only"
+            | "tape_wrap"
+            | "marker_white"
+            | "spiral_wrap"
+    )
+}
+
+fn normalize_swatch_color(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some("auto"),
+        "black" | "bk" => Some("black"),
+        "gray" | "grey" | "gy" => Some("gray"),
+        "white" | "wh" => Some("white"),
+        "red" | "rd" => Some("red"),
+        "orange" | "og" => Some("orange"),
+        "yellow" | "yl" => Some("yellow"),
+        "green" | "gn" => Some("green"),
+        "blue" | "bl" => Some("blue"),
+        "purple" | "violet" | "pu" => Some("purple"),
+        "brown" | "br" => Some("brown"),
+        "pink" | "pk" => Some("pink"),
+        "sky" | "sb" => Some("sky"),
+        _ => None,
+    }
+}
+
+fn is_valid_tie_layout_mode(mode: &str) -> bool {
+    matches!(mode, "pitch" | "count")
+}
+
+fn is_valid_corrugated_spec(spec: &str) -> bool {
+    matches!(
+        spec,
+        "auto"
+            | "col_7"
+            | "col_10"
+            | "col_13"
+            | "col_15"
+            | "ks_16"
+            | "ks_22"
+            | "ks_28"
+            | "ks_36"
+            | "ks_42"
+            | "manual"
+    )
+}
+
 pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, PluginError> {
     use std::cell::RefCell;
     thread_local! {
@@ -1625,7 +1734,9 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
         let clicked_sl = find_clicked_sleeve_index(&target_harness, &rec);
         let sl_summary = format_sleeves_list_short(&rec);
 
-        patch.insert("harness_id".to_string(), json!({ "value": hid }));
+        if hid.chars().count() <= 120 {
+            patch.insert("harness_id".to_string(), json!({ "value": hid }));
+        }
 
         let sl_choices = build_sleeve_dropdown_choices(&rec);
         let sl_valid = sl_choices
@@ -1635,7 +1746,8 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
         if !sleeve_target_raw.is_empty() && !sl_valid {
             set_both(&mut patch, "sleeve_target", json!(""));
         }
-        crate::harness_mod::merge_field_choices(&mut patch, "sleeve_target", sl_choices, 60);
+        crate::harness_mod::merge_field_choices(&mut patch, "sleeve_target", sl_choices, 120);
+        enforce_choices_and_value_bounds(&mut patch, "sleeve_target", 120);
 
         let eff_idx_opt = if !sleeves.is_empty() {
             Some(resolve_sleeve_target_idx(
@@ -1650,10 +1762,15 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
         };
 
         if let Some(cidx) = clicked_sl {
-            patch.insert("sleeve_index".to_string(), json!({ "default": (cidx + 1) as u64 }));
+            patch.insert(
+                "sleeve_index".to_string(),
+                json!({ "default": ((cidx + 1) as u64).clamp(1, 20) }),
+            );
         }
 
-        // v1.3.6: 교체 모드에서 하네스 또는 대상 피복이 바뀔 때마다 색상·종류·간격·타이 옵션 전체를 자동 복원!
+        // v1.6.0: fresh-sandbox에서는 vals.get("selected_info")로 현재 선택된 (hid, 피복 #) 여부를 무상태 판별하고,
+        // selected_info가 생략된 단위 테스트(test_v150 / test_v136)에서만 thread_local! 폴백 사용.
+        let sel_info_opt = vals.get("selected_info").and_then(|v| v.as_str());
         if action == "replace" {
             if let Some(tidx) = eff_idx_opt {
                 let sl_rec_opt = sleeves.get(tidx);
@@ -1669,36 +1786,58 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
                     })
                     .unwrap_or_default();
                 let load_sig = format!("{hid}#{tidx}:{sig_meta}");
-                let need_load = LAST_SLEEVE_LOAD_SIG.with(|c| {
-                    let prev = c.borrow().clone();
-                    if prev != load_sig {
-                        *c.borrow_mut() = load_sig.clone();
-                        true
-                    } else {
-                        false
-                    }
-                });
+                let need_load = if let Some(sel_info) = sel_info_opt {
+                    let expected_prefix = format!("{hid} | 피복 #{} ", tidx + 1);
+                    let is_new_or_switched = !sel_info.starts_with(&expected_prefix);
+                    LAST_SLEEVE_LOAD_SIG.with(|c| *c.borrow_mut() = load_sig.clone());
+                    is_new_or_switched
+                } else {
+                    LAST_SLEEVE_LOAD_SIG.with(|c| {
+                        let prev = c.borrow().clone();
+                        if prev != load_sig {
+                            *c.borrow_mut() = load_sig.clone();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                };
                 if need_load {
                     if let Some(sl) = sleeves.get(tidx) {
                         if let Some(k) = sl.get("kind").and_then(|v| v.as_str()) {
-                            if !k.starts_with("shared_") {
+                            if !k.starts_with("shared_") && is_valid_sleeve_kind(k) {
                                 set_both(&mut patch, "sleeve_kind", json!(k));
                             }
                         }
-                        let col = sl.get("color").and_then(|v| v.as_str()).unwrap_or("auto");
-                        set_both(&mut patch, "sleeve_color", json!(col));
-                        if let Some(s0) = sl.get("start_pct").and_then(|v| v.as_f64()) {
+                        if let Some(norm_col) = sl
+                            .get("color")
+                            .and_then(|v| v.as_str())
+                            .and_then(normalize_swatch_color)
+                        {
+                            set_both(&mut patch, "sleeve_color", json!(norm_col));
+                        }
+                        if let Some(s0) = sl.get("start_pct").and_then(|v| v.as_f64()).filter(|v| v.is_finite()) {
                             set_both(&mut patch, "start_pct", json!(s0.clamp(0.0, 99.0)));
                         }
-                        if let Some(s1) = sl.get("end_pct").and_then(|v| v.as_f64()) {
+                        if let Some(s1) = sl.get("end_pct").and_then(|v| v.as_f64()).filter(|v| v.is_finite()) {
                             set_both(&mut patch, "end_pct", json!(s1.clamp(1.0, 100.0)));
                         }
-                        if let Some(w) = sl.get("wall_thickness_mm").or_else(|| sl.get("wall_mm")).and_then(|v| v.as_f64()) {
+                        if let Some(w) = sl
+                            .get("wall_thickness_mm")
+                            .or_else(|| sl.get("wall_mm"))
+                            .and_then(|v| v.as_f64())
+                            .filter(|v| v.is_finite())
+                        {
                             set_both(&mut patch, "wall_thickness_mm", json!(w.clamp(0.1, 10.0)));
                         }
-                        let lm = sl.get("tie_layout_mode").and_then(|v| v.as_str()).unwrap_or("pitch");
+                        let lm_raw = sl.get("tie_layout_mode").and_then(|v| v.as_str()).unwrap_or("pitch");
+                        let lm = if is_valid_tie_layout_mode(lm_raw) { lm_raw } else { "pitch" };
                         set_both(&mut patch, "tie_layout_mode", json!(lm));
-                        let pitch = sl.get("add_ties_pitch_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let pitch = sl
+                            .get("add_ties_pitch_mm")
+                            .and_then(|v| v.as_f64())
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(0.0);
                         set_both(&mut patch, "add_ties_pitch_mm", json!(pitch.clamp(0.0, 500.0)));
                         let tc = sl.get("tie_count").and_then(|v| v.as_u64()).unwrap_or(0);
                         if tc > 0 {
@@ -1713,19 +1852,41 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
                                     && (pitch >= 5.0 || (lm == "count" && tc > 0))
                             });
                         set_both(&mut patch, "include_ties_on_sleeve", json!(inc_ties));
-                        let tw = sl.get("tie_width_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let tw = sl
+                            .get("tie_width_mm")
+                            .and_then(|v| v.as_f64())
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(0.0);
                         set_both(&mut patch, "tie_width_mm", json!(tw.clamp(0.0, 50.0)));
-                        let tt = sl.get("tie_thickness_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let tt = sl
+                            .get("tie_thickness_mm")
+                            .and_then(|v| v.as_f64())
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(0.0);
                         set_both(&mut patch, "tie_thickness_mm", json!(tt.clamp(0.0, 10.0)));
                         let ah = sl.get("add_tie_head").and_then(|v| v.as_bool()).unwrap_or(true);
                         set_both(&mut patch, "add_tie_head", json!(ah));
-                        let ha = sl.get("tie_head_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let ha = sl
+                            .get("tie_head_angle_deg")
+                            .and_then(|v| v.as_f64())
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(0.0);
                         set_both(&mut patch, "tie_head_angle_deg", json!(ha.clamp(0.0, 360.0)));
-                        let cs = sl.get("corrugated_spec").and_then(|v| v.as_str()).unwrap_or("auto");
-                        set_both(&mut patch, "corrugated_spec", json!(cs));
-                        let cod = sl.get("corrugated_od_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let cs_raw = sl.get("corrugated_spec").and_then(|v| v.as_str()).unwrap_or("auto");
+                        if is_valid_corrugated_spec(cs_raw) {
+                            set_both(&mut patch, "corrugated_spec", json!(cs_raw));
+                        }
+                        let cod = sl
+                            .get("corrugated_od_mm")
+                            .and_then(|v| v.as_f64())
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(0.0);
                         set_both(&mut patch, "corrugated_od_mm", json!(cod.clamp(0.0, 200.0)));
-                        let cp = sl.get("corrugated_pitch_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let cp = sl
+                            .get("corrugated_pitch_mm")
+                            .and_then(|v| v.as_f64())
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(0.0);
                         set_both(&mut patch, "corrugated_pitch_mm", json!(cp.clamp(0.0, 50.0)));
                         LAST_SLEEVE_KIND.with(|ck| *ck.borrow_mut() = k_str.to_string());
                     }
@@ -1855,7 +2016,8 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
             set_both(&mut patch, "sleeve_target", json!(""));
         }
         let empty_sl = vec![json!({ "const": "", "title": "(대상 하네스 미선택)" })];
-        crate::harness_mod::merge_field_choices(&mut patch, "sleeve_target", empty_sl, 60);
+        crate::harness_mod::merge_field_choices(&mut patch, "sleeve_target", empty_sl, 120);
+        enforce_choices_and_value_bounds(&mut patch, "sleeve_target", 120);
         let hint = match action {
             "replace" | "delete" => format!("수정·삭제할 피복(또는 해당 전선)을 뷰포트에서 클릭하세요 (저장됨 {}개)", map.len()),
             "delete_all" => format!("피복을 모두 지울 전선을 뷰포트에서 클릭하세요 (저장됨 {}개)", map.len()),
@@ -1868,6 +2030,7 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
     }
     let h_choices = crate::harness_mod::build_harness_dropdown_choices(&map, None, manual_id, 120);
     crate::harness_mod::merge_field_choices(&mut patch, "harness_id", h_choices, 120);
+    enforce_choices_and_value_bounds(&mut patch, "harness_id", 120);
     Ok(Value::Object(patch).to_string())
 }
 
@@ -2887,6 +3050,7 @@ pub(crate) fn update_branch_dialog_fields(values_str: &str) -> Result<String, Pl
     patch.insert("vg_shell_size".to_string(), json!({ "visible": is_vg }));
     patch.insert("strip_end".to_string(), json!({ "visible": wc_val >= 2 }));
     let mut rec_wire_spec: Option<String> = None;
+    let mut resolved_parent_hid: Option<String> = None;
     if let Some((hid, rec)) = resolve_harness_selection(&parent_sel, manual_id, &map) {
         let len = rec.get("measured_length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let wc = rec.get("wire_count").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
@@ -2894,9 +3058,12 @@ pub(crate) fn update_branch_dialog_fields(values_str: &str) -> Result<String, Pl
         let rem = wc.saturating_sub(used);
         let (next_tag, _) = CORE_PALETTE[(used as usize) % CORE_PALETTE.len()];
         let wspec = rec.get("wire_spec").and_then(|v| v.as_str()).unwrap_or("");
-        patch.insert("parent_harness_id".to_string(), json!({ "value": hid }));
-        if !wspec.is_empty() && find_wire_resolved(wspec).is_some() {
-            rec_wire_spec = Some(wspec.to_string());
+        if hid.chars().count() <= 80 {
+            patch.insert("parent_harness_id".to_string(), json!({ "value": hid }));
+        }
+        resolved_parent_hid = Some(hid.clone());
+        if let Some(w) = (!wspec.is_empty()).then(|| find_wire_resolved(wspec)).flatten() {
+            rec_wire_spec = Some(w.id);
         }
         let info = match attach_mode {
             "end_continue" => format!(
@@ -2926,7 +3093,21 @@ pub(crate) fn update_branch_dialog_fields(values_str: &str) -> Result<String, Pl
     }
     let p_choices = crate::harness_mod::build_harness_dropdown_choices(&map, None, manual_id, 80);
     crate::harness_mod::merge_field_choices(&mut patch, "parent_harness_id", p_choices, 80);
-    crate::specs::apply_wire_family_dialog_patch(&mut patch, &vals, rec_wire_spec.as_deref());
+    enforce_choices_and_value_bounds(&mut patch, "parent_harness_id", 80);
+    let sel_info = vals.get("selected_info").and_then(|v| v.as_str()).unwrap_or("");
+    let force_load_record = if let (Some(hid), true) = (resolved_parent_hid.as_deref(), rec_wire_spec.is_some()) {
+        let p_space = format!("부모: {hid} ");
+        let p_paren = format!("부모: {hid}(");
+        !(sel_info.starts_with(&p_space) || sel_info.starts_with(&p_paren))
+    } else {
+        false
+    };
+    crate::specs::apply_wire_family_dialog_patch_ex(
+        &mut patch,
+        &vals,
+        rec_wire_spec.as_deref(),
+        force_load_record,
+    );
     Ok(Value::Object(patch).to_string())
 }
 
@@ -4273,10 +4454,14 @@ pub(crate) fn update_port_route_dialog_fields(values_str: &str) -> Result<String
     let t_res = resolve_connector_port(&t_pick, t_man, &ports);
 
     if let Some((ref id, _)) = f_res {
-        patch.insert("from_port_id".to_string(), json!({ "value": id }));
+        if id.chars().count() <= 80 {
+            patch.insert("from_port_id".to_string(), json!({ "value": id }));
+        }
     }
     if let Some((ref id, _)) = t_res {
-        patch.insert("to_port_id".to_string(), json!({ "value": id }));
+        if id.chars().count() <= 80 {
+            patch.insert("to_port_id".to_string(), json!({ "value": id }));
+        }
     }
     let mut ids: Vec<String> = ports.keys().cloned().collect();
     ids.sort();
@@ -4294,6 +4479,8 @@ pub(crate) fn update_port_route_dialog_fields(values_str: &str) -> Result<String
     let t_choices = crate::harness_mod::build_port_dropdown_choices(&ports, None, t_man, 80);
     crate::harness_mod::merge_field_choices(&mut patch, "from_port_id", f_choices, 80);
     crate::harness_mod::merge_field_choices(&mut patch, "to_port_id", t_choices, 80);
+    enforce_choices_and_value_bounds(&mut patch, "from_port_id", 80);
+    enforce_choices_and_value_bounds(&mut patch, "to_port_id", 80);
     crate::specs::apply_wire_family_dialog_patch(&mut patch, &vals, None);
     Ok(Value::Object(patch).to_string())
 }

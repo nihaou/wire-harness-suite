@@ -1645,6 +1645,85 @@ fn collect_non_vg_bodies(rec: &Value) -> Vec<String> {
     out
 }
 
+fn join_harness_ids_bounded(ids: &[String], max_chars: usize) -> Option<String> {
+    let mut out = String::new();
+    let mut out_chars = 0usize;
+    for id in ids {
+        let id_chars = id.chars().count();
+        if id_chars == 0 {
+            continue;
+        }
+        if out.is_empty() {
+            if id_chars > max_chars {
+                return None;
+            }
+            out.push_str(id);
+            out_chars = id_chars;
+        } else if out_chars + 2 + id_chars <= max_chars {
+            out.push_str(", ");
+            out.push_str(id);
+            out_chars += 2 + id_chars;
+        } else {
+            break;
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn enforce_choices_and_value_bounds(
+    patch: &mut serde_json::Map<String, Value>,
+    field: &str,
+    max_chars: usize,
+) {
+    let Some(obj) = patch.get_mut(field).and_then(|v| v.as_object_mut()) else {
+        return;
+    };
+    for k in ["value", "default"] {
+        if obj
+            .get(k)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.chars().count() > max_chars)
+        {
+            obj.remove(k);
+        }
+    }
+    let val_entries: Vec<(&'static str, String)> = ["value", "default"]
+        .into_iter()
+        .filter_map(|k| obj.get(k).and_then(|v| v.as_str()).map(|s| (k, s.to_string())))
+        .collect();
+    let mut to_remove: Vec<&'static str> = Vec::new();
+    if let Some(arr) = obj.get_mut("choices").and_then(|v| v.as_array_mut()) {
+        arr.retain(|c| {
+            c.get("const")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.chars().count() <= max_chars)
+        });
+        arr.truncate(256);
+        if !arr.is_empty() {
+            for (k, val_str) in val_entries {
+                let exists = arr
+                    .iter()
+                    .any(|c| c.get("const").and_then(|v| v.as_str()) == Some(val_str.as_str()));
+                if !exists {
+                    if arr.len() < 256 {
+                        let title = if val_str.is_empty() {
+                            "(뷰포트 클릭 / 자동 선택)".to_string()
+                        } else {
+                            sanitize_dialog_text(&format!("{val_str} (선택됨)"), 120)
+                        };
+                        arr.push(json!({ "const": val_str, "title": title }));
+                    } else {
+                        to_remove.push(k);
+                    }
+                }
+            }
+        }
+    }
+    for k in to_remove {
+        obj.remove(k);
+    }
+}
+
 pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String, PluginError> {
     let vals: Value = serde_json::from_str(values_str).unwrap_or_else(|_| json!({}));
     let target_harness: Vec<Value> = vals
@@ -1657,8 +1736,8 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
         .get("action")
         .and_then(|v| v.as_str())
         .unwrap_or("add_and_move");
-    let pt_num = vals.get("point_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let seg_num = vals.get("segment_index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let pt_num = (vals.get("point_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize).clamp(0, 50);
+    let seg_num = (vals.get("segment_index").and_then(|v| v.as_u64()).unwrap_or(0) as u32).clamp(0, 50);
 
     let map = load_harness_records();
     let mut patch = serde_json::Map::new();
@@ -1710,6 +1789,7 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
     let finalize = |mut p: serde_json::Map<String, Value>| -> Result<String, PluginError> {
         let choices = crate::harness_mod::build_harness_dropdown_choices(&map, None, manual_id, 120);
         crate::harness_mod::merge_field_choices(&mut p, "harness_id", choices, 120);
+        enforce_choices_and_value_bounds(&mut p, "harness_id", 120);
         Ok(Value::Object(p).to_string())
     };
 
@@ -1725,9 +1805,14 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
             )
         };
         patch.insert("selected_info".to_string(), json!({ "value": sanitize_dialog_text(&msg, 260) }));
+        let wp_raw = if pending_drag.is_empty() {
+            "대기 스케치 없음".to_string()
+        } else {
+            pending_drag.join(", ")
+        };
         patch.insert(
             "waypoints_summary".to_string(),
-            json!({ "value": if pending_drag.is_empty() { "대기 스케치 없음".to_string() } else { pending_drag.join(", ") } }),
+            json!({ "value": sanitize_dialog_text(&wp_raw, 300) }),
         );
         return finalize(patch);
     }
@@ -1735,8 +1820,8 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
     let multi = resolve_multiple_harnesses(&target_harness, manual_id, &map);
     if matches!(action, "merge_bundles" | "bunch_wires" | "dress_shared_run") {
         let ids: Vec<String> = multi.iter().map(|(id, _)| id.clone()).collect();
-        if !ids.is_empty() {
-            patch.insert("harness_id".to_string(), json!({ "value": ids.join(", ") }));
+        if let Some(bounded_ids) = join_harness_ids_bounded(&ids, 120) {
+            patch.insert("harness_id".to_string(), json!({ "value": bounded_ids }));
         }
         let desc = match action {
             "bunch_wires" => "나란히 병렬 정렬(교차 없음)",
@@ -1749,12 +1834,22 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
             format!("① 뷰포트에서 대상 배선을 2개 이상 선택(Ctrl+클릭)하세요 (현재 {}개 선택)", ids.len())
         };
         patch.insert("selected_info".to_string(), json!({ "value": sanitize_dialog_text(&msg, 260) }));
-        patch.insert("waypoints_summary".to_string(), json!({ "value": if ids.is_empty() { "2개 이상 선택 필요".to_string() } else { ids.join(", ") } }));
+        let wp_raw = if ids.is_empty() {
+            "2개 이상 선택 필요".to_string()
+        } else {
+            ids.join(", ")
+        };
+        patch.insert(
+            "waypoints_summary".to_string(),
+            json!({ "value": sanitize_dialog_text(&wp_raw, 300) }),
+        );
         return finalize(patch);
     }
     if multi.len() > 1 && matches!(action, "show_edit_sketch" | "sync_from_sketch") {
         let ids: Vec<String> = multi.iter().map(|(id, _)| id.clone()).collect();
-        patch.insert("harness_id".to_string(), json!({ "value": ids.join(", ") }));
+        if let Some(bounded_ids) = join_harness_ids_bounded(&ids, 120) {
+            patch.insert("harness_id".to_string(), json!({ "value": bounded_ids }));
+        }
         patch.insert(
             "selected_info".to_string(),
             json!({
@@ -1766,7 +1861,7 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
         );
         patch.insert(
             "waypoints_summary".to_string(),
-            json!({ "value": format!("선택 대상: {}", ids.join(", ")) }),
+            json!({ "value": sanitize_dialog_text(&format!("선택 대상: {}", ids.join(", ")), 300) }),
         );
         return finalize(patch);
     }
@@ -1825,14 +1920,16 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
             "reset_route" => format!("{hid}({n}점{tree_tag}) | 양단 커넥터·단자는 유지하고 중간 경유점만 초기화 → [확인]"),
             _ => format!("{}({n}점{tree_tag})", format_harness_summary(&hid, &rec)),
         };
-        patch.insert("harness_id".to_string(), json!({ "value": hid }));
+        if hid.chars().count() <= 120 {
+            patch.insert("harness_id".to_string(), json!({ "value": hid }));
+        }
         patch.insert(
             "selected_info".to_string(),
             json!({ "value": sanitize_dialog_text(&detail, 260) }),
         );
         patch.insert(
             "waypoints_summary".to_string(),
-            json!({ "value": format_waypoints_summary(&pts) }),
+            json!({ "value": sanitize_dialog_text(&format_waypoints_summary(&pts), 300) }),
         );
         if n >= 2 {
             let pt_list: Vec<String> = pts
