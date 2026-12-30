@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.3.1, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.3.2, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.3.1");
+        assert_eq!(manifest["version"], "1.3.2");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -8819,5 +8819,99 @@ mod tests {
             },
         );
         res.expect("v1.3.0 avoid_only restoration + sparse M-move edit test must pass");
+    }
+
+    #[test]
+    fn test_v132_auto_popup_on_sketch_change_and_edit_harness_full_restore() {
+        let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({
+            "document": {
+                "harnesses": {
+                    "H_R77": {
+                        "harness_id": "H_R77",
+                        "route_kind": "control_spline_3d",
+                        "wire_spec": "silicone_awg14",
+                        "wire_count": 3,
+                        "sizing_mode": "wire",
+                        "jacket_color": "blue",
+                        "obstacle_mode": "avoid_only",
+                        "obstacle_clearance_mm": 4.0,
+                        "raw_guide_waypoints": [[0.0, 0.0, 10.0], [50.0, 0.0, 10.0], [100.0, 0.0, 10.0]],
+                        "spline_points": [[0.0, 0.0, 10.0], [50.0, 0.0, 10.0], [100.0, 0.0, 10.0]],
+                        "edit_sketch": 777
+                    }
+                }
+            }
+        })));
+        let sr = saved_doc.clone();
+        let moved_pts: Rc<RefCell<Vec<[f64; 3]>>> = Rc::new(RefCell::new(vec![
+            [0.0, 0.0, 10.0],
+            [50.0, 22.0, 25.0],
+            [100.0, 0.0, 10.0],
+        ]));
+        let mp = moved_pts.clone();
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, _| match cmd {
+                "storage.get" => Ok(sr.borrow().to_string()),
+                "sketch.inspect" => {
+                    let pts: Vec<Value> = mp.borrow().iter().map(|p| json!([p[0], p[1], p[2]])).collect();
+                    Ok(json!({ "wires": [{ "id": "w1", "control": { "points": pts } }] }).to_string())
+                }
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || {
+                // 1) design.changed -> sync-harness-panel detects moved edit_sketch & auto-opens edit-route-points ONCE
+                let s1: Value = serde_json::from_str(&execute_entry("sync-harness-panel", "{}")?).unwrap();
+                assert_eq!(s1["auto_opened_apply"], json!(true));
+                let opened1 = host::take_mock_forms_opened();
+                assert_eq!(opened1.len(), 1);
+                assert_eq!(opened1[0].0, "edit-route-points");
+                assert!(opened1[0].1.contains("sync_all_sketches"));
+
+                // Repeat identical design.changed -> debounced (no duplicate popup spam!)
+                let s2: Value = serde_json::from_str(&execute_entry("sync-harness-panel", "{}")?).unwrap();
+                assert_eq!(s2["auto_opened_apply"], json!(false));
+                assert!(host::take_mock_forms_opened().is_empty());
+
+                // 2) edit-harness opening H_R77 with STALE dialog default wire_family="KIV"
+                //    MUST restore actual saved Silicone / silicone_awg14 / 3-core / blue / avoid_only immediately as "value"!
+                let patch1: Value = serde_json::from_str(&update_dialog_fields(
+                    "edit-harness",
+                    &json!({
+                        "harness_id": "H_R77",
+                        "wire_family": "KIV",
+                        "wire_spec": "kiv_1.5sq"
+                    }).to_string(),
+                )?).unwrap();
+                assert_eq!(patch1["wire_family"]["value"], json!("Silicone"));
+                assert_eq!(patch1["wire_spec"]["value"], json!("silicone_awg14"));
+                assert_eq!(patch1["wire_count"]["value"], json!(3));
+                assert_eq!(patch1["jacket_color"]["value"], json!("blue"));
+                assert_eq!(patch1["obstacle_mode"]["value"], json!("avoid_only"));
+                assert_eq!(patch1["obstacle_clearance_mm"]["value"], json!(4.0));
+                assert!(
+                    patch1["wire_spec"]["choices"].as_array().unwrap().iter().any(|c| c["const"] == json!("silicone_awg14")),
+                    "wire_spec choices must be populated from saved Silicone family!"
+                );
+
+                // 3) Subsequently switching wire_family -> Robot on the SAME harness respects user's choice!
+                let patch2: Value = serde_json::from_str(&update_dialog_fields(
+                    "edit-harness",
+                    &json!({
+                        "harness_id": "H_R77",
+                        "wire_family": "Robot",
+                        "wire_spec": "silicone_awg14"
+                    }).to_string(),
+                )?).unwrap();
+                assert!(
+                    patch2["wire_spec"]["choices"].as_array().unwrap().iter().all(|c| {
+                        c["const"].as_str().unwrap_or("").starts_with("robot_")
+                    }),
+                    "explicitly switching wire_family must filter choices to Robot"
+                );
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("v1.3.2 auto-popup + edit-harness full saved-value restore test must pass");
     }
 }

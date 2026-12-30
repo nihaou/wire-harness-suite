@@ -11094,15 +11094,39 @@ pub(crate) fn update_harness_dialog_fields(
     };
 
     let mut resolved_rec_wire_spec: Option<String> = None;
+    let mut should_force_load_edit_values = false;
     if let Some((hid, rec)) = resolved_std {
         let summary = format_harness_summary(&hid, &rec);
         patch.insert("selected_info".to_string(), json!({ "value": summary }));
         patch.insert("harness_id".to_string(), json!({ "value": hid }));
 
         if entry == "edit-harness" {
+            // v1.3.2: 다른 하네스를 선택했거나 폼을 처음 열었을 때는
+            // 기존 저장값 전체를 "default" + "value"로 즉시 복원합니다.
+            thread_local! {
+                static LAST_EDIT_HID: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+            }
+            let switched_hid = LAST_EDIT_HID.with(|cell| {
+                let mut cur = cell.borrow_mut();
+                if *cur != hid {
+                    *cur = hid.clone();
+                    true
+                } else {
+                    false
+                }
+            });
+            should_force_load_edit_values = switched_hid || vals.get("wire_family").is_none();
+            let set_saved = |p: &mut serde_json::Map<String, Value>, k: &str, v: Value| {
+                if should_force_load_edit_values {
+                    p.insert(k.to_string(), json!({ "default": v, "value": v }));
+                } else {
+                    p.insert(k.to_string(), json!({ "default": v }));
+                }
+            };
+
             if let Some(sm) = rec.get("sizing_mode").and_then(|v| v.as_str()) {
                 if matches!(sm, "wire" | "custom") {
-                    patch.insert("sizing_mode".to_string(), json!({ "default": sm }));
+                    set_saved(&mut patch, "sizing_mode", json!(sm));
                 }
             }
             if let Some(ws) = rec.get("wire_spec").and_then(|v| v.as_str()) {
@@ -11112,78 +11136,78 @@ pub(crate) fn update_harness_dialog_fields(
             }
             if let Some(wc) = rec.get("wire_count").and_then(|v| v.as_u64()) {
                 let wc_c = wc.clamp(1, 200);
-                patch.insert("wire_count".to_string(), json!({ "default": wc_c }));
+                set_saved(&mut patch, "wire_count", json!(wc_c));
             }
             if let Some(cod) = rec.get("custom_od_mm").and_then(|v| v.as_f64()) {
                 if cod.is_finite() {
-                    patch.insert("custom_od_mm".to_string(), json!({ "default": cod.clamp(0.5, 200.0) }));
+                    set_saved(&mut patch, "custom_od_mm", json!(cod.clamp(0.5, 200.0)));
                 }
             }
             if let Some(duty) = rec.get("routing_duty").and_then(|v| v.as_str()) {
                 if matches!(duty, "fixed" | "flexible" | "radius_mm" | "custom") {
-                    patch.insert("routing_duty".to_string(), json!({ "default": duty }));
+                    set_saved(&mut patch, "routing_duty", json!(duty));
                 }
             }
             if let Some(bmo) = rec.get("bend_mult_override").and_then(|v| v.as_f64()) {
                 if bmo.is_finite() && bmo >= 1.0 {
-                    patch.insert("bend_mult_override".to_string(), json!({ "default": bmo.clamp(1.0, 30.0) }));
+                    set_saved(&mut patch, "bend_mult_override", json!(bmo.clamp(1.0, 30.0)));
                 }
             }
             if let Some(brm) = rec.get("bend_radius_mm").and_then(|v| v.as_f64()) {
                 if brm.is_finite() && brm >= 2.0 {
-                    patch.insert("bend_radius_mm".to_string(), json!({ "default": brm.clamp(2.0, 500.0) }));
+                    set_saved(&mut patch, "bend_radius_mm", json!(brm.clamp(2.0, 500.0)));
                 }
             }
             if let Some(hs) = rec.get("harness_style").and_then(|v| v.as_str()) {
                 if matches!(hs, "solid" | "tube") {
-                    patch.insert("harness_style".to_string(), json!({ "default": hs }));
+                    set_saved(&mut patch, "harness_style", json!(hs));
                 }
             }
             if let Some(tw) = rec.get("tube_wall_mm").and_then(|v| v.as_f64()) {
                 if tw.is_finite() {
-                    patch.insert("tube_wall_mm".to_string(), json!({ "default": tw.clamp(0.2, 20.0) }));
+                    set_saved(&mut patch, "tube_wall_mm", json!(tw.clamp(0.2, 20.0)));
                 }
             }
             if let Some(sj) = rec.get("strip_jacket").and_then(|v| v.as_bool()) {
-                patch.insert("strip_jacket".to_string(), json!({ "default": sj }));
+                set_saved(&mut patch, "strip_jacket", json!(sj));
             }
             if let Some(asl) = rec.get("auto_strip_length").and_then(|v| v.as_bool()) {
-                patch.insert("auto_strip_length".to_string(), json!({ "default": asl }));
+                set_saved(&mut patch, "auto_strip_length", json!(asl));
             }
             if let Some(ss) = rec.get("strip_start_mm").and_then(|v| v.as_f64()) {
                 if ss.is_finite() {
-                    patch.insert("strip_start_mm".to_string(), json!({ "default": ss.clamp(0.0, 500.0) }));
+                    set_saved(&mut patch, "strip_start_mm", json!(ss.clamp(0.0, 500.0)));
                 }
             }
             if let Some(se) = rec.get("strip_end_mm").and_then(|v| v.as_f64()) {
                 if se.is_finite() {
-                    patch.insert("strip_end_mm".to_string(), json!({ "default": se.clamp(0.0, 500.0) }));
+                    set_saved(&mut patch, "strip_end_mm", json!(se.clamp(0.0, 500.0)));
                 }
             }
             if let Some(jw) = rec.get("jacket_wall_mm").and_then(|v| v.as_f64()) {
                 if jw.is_finite() {
-                    patch.insert("jacket_wall_mm".to_string(), json!({ "default": jw.clamp(0.2, 15.0) }));
+                    set_saved(&mut patch, "jacket_wall_mm", json!(jw.clamp(0.2, 15.0)));
                 }
             }
             if let Some(sp) = rec.get("strip_spread_mm").and_then(|v| v.as_f64()) {
                 if sp.is_finite() {
-                    patch.insert("strip_spread_mm".to_string(), json!({ "default": sp.clamp(0.0, 50.0) }));
+                    set_saved(&mut patch, "strip_spread_mm", json!(sp.clamp(0.0, 50.0)));
                 }
             }
             if let Some(jc) = rec.get("jacket_color").and_then(|v| v.as_str()) {
                 if !jc.is_empty() {
-                    patch.insert("jacket_color".to_string(), json!({ "default": jc }));
+                    set_saved(&mut patch, "jacket_color", json!(jc));
                 }
             }
             if let Some(ac) = rec.get("assign_colors").and_then(|v| v.as_bool()) {
-                patch.insert("assign_colors".to_string(), json!({ "default": ac }));
+                set_saved(&mut patch, "assign_colors", json!(ac));
             }
             if let Some(tf) = rec.get("terminal_finish").and_then(|v| v.as_str()) {
                 if matches!(
                     tf,
                     "none" | "ferrule" | "pin_terminal" | "ring_terminal" | "fork_terminal" | "bare_copper" | "crimp_sleeve" | "vg95234_straight" | "vg95234_angle90"
                 ) {
-                    patch.insert("terminal_finish".to_string(), json!({ "default": tf }));
+                    set_saved(&mut patch, "terminal_finish", json!(tf));
                 }
             }
             if let Some(te) = rec.get("terminal_end_finish").and_then(|v| v.as_str()) {
@@ -11191,95 +11215,95 @@ pub(crate) fn update_harness_dialog_fields(
                     te,
                     "same" | "none" | "ferrule" | "pin_terminal" | "ring_terminal" | "fork_terminal" | "bare_copper" | "crimp_sleeve" | "vg95234_straight" | "vg95234_angle90"
                 ) {
-                    patch.insert("terminal_end_finish".to_string(), json!({ "default": te }));
+                    set_saved(&mut patch, "terminal_end_finish", json!(te));
                 }
             }
             if let Some(bs) = rec.get("ring_bolt_size").and_then(|v| v.as_str()) {
                 if matches!(bs, "auto" | "M3" | "M4" | "M5" | "M6" | "M8" | "M10" | "M12" | "M16") {
-                    patch.insert("ring_bolt_size".to_string(), json!({ "default": bs }));
+                    set_saved(&mut patch, "ring_bolt_size", json!(bs));
                 }
             }
             if let Some(to) = rec.get("terminal_orient").and_then(|v| v.as_str()) {
                 if matches!(to, "auto" | "rotate90") {
-                    patch.insert("terminal_orient".to_string(), json!({ "default": to }));
+                    set_saved(&mut patch, "terminal_orient", json!(to));
                 }
             }
             if let Some(ta) = rec.get("terminal_anchor").and_then(|v| v.as_str()) {
                 if matches!(ta, "bolt_center" | "wire_tip") {
-                    patch.insert("terminal_anchor".to_string(), json!({ "default": ta }));
+                    set_saved(&mut patch, "terminal_anchor", json!(ta));
                 }
             }
             if let Some(tl) = rec.get("terminal_length_mm").and_then(|v| v.as_f64()) {
                 if tl.is_finite() {
-                    patch.insert("terminal_length_mm".to_string(), json!({ "default": tl.clamp(2.0, 50.0) }));
+                    set_saved(&mut patch, "terminal_length_mm", json!(tl.clamp(2.0, 50.0)));
                 }
             }
             if let Some(ts) = rec.get("terminal_straight_mm").and_then(|v| v.as_f64()) {
                 if ts.is_finite() {
-                    patch.insert("terminal_straight_mm".to_string(), json!({ "default": ts.clamp(0.0, 50.0) }));
+                    set_saved(&mut patch, "terminal_straight_mm", json!(ts.clamp(0.0, 50.0)));
                 }
             }
             if let Some(es) = rec.get("end_slack_mm").and_then(|v| v.as_f64()) {
                 if es.is_finite() {
-                    patch.insert("end_slack_mm".to_string(), json!({ "default": es.clamp(0.0, 500.0) }));
+                    set_saved(&mut patch, "end_slack_mm", json!(es.clamp(0.0, 500.0)));
                 }
             }
             if let Some(bf) = rec.get("bend_factor").and_then(|v| v.as_f64()) {
                 if bf.is_finite() {
-                    patch.insert("bend_factor".to_string(), json!({ "default": bf.clamp(1.0, 20.0) }));
+                    set_saved(&mut patch, "bend_factor", json!(bf.clamp(1.0, 20.0)));
                 }
             }
             if let Some(cl) = rec.get("add_clamps").and_then(|v| v.as_bool()) {
-                patch.insert("add_clamps".to_string(), json!({ "default": cl }));
+                set_saved(&mut patch, "add_clamps", json!(cl));
             }
             if let Some(cm) = rec.get("clamp_mode").and_then(|v| v.as_str()) {
                 if matches!(cm, "ends" | "ends_and_mid" | "pitch") {
-                    patch.insert("clamp_mode".to_string(), json!({ "default": cm }));
+                    set_saved(&mut patch, "clamp_mode", json!(cm));
                 }
             }
             if let Some(cw) = rec.get("clamp_width_mm").and_then(|v| v.as_f64()) {
                 if cw.is_finite() {
-                    patch.insert("clamp_width_mm".to_string(), json!({ "default": cw.clamp(2.0, 100.0) }));
+                    set_saved(&mut patch, "clamp_width_mm", json!(cw.clamp(2.0, 100.0)));
                 }
             }
             if let Some(ct) = rec.get("clamp_thickness_mm").and_then(|v| v.as_f64()) {
                 if ct.is_finite() {
-                    patch.insert("clamp_thickness_mm".to_string(), json!({ "default": ct.clamp(0.5, 30.0) }));
+                    set_saved(&mut patch, "clamp_thickness_mm", json!(ct.clamp(0.5, 30.0)));
                 }
             }
             if let Some(sd) = rec.get("sag_dir_mode").and_then(|v| v.as_str()) {
                 if matches!(sd, "nz" | "pz" | "ny" | "py") {
-                    patch.insert("sag_dir_mode".to_string(), json!({ "default": sd }));
+                    set_saved(&mut patch, "sag_dir_mode", json!(sd));
                 }
             }
             if let Some(hh) = rec.get("hide_helper_sketches").and_then(|v| v.as_bool()) {
-                patch.insert("hide_helper_sketches".to_string(), json!({ "default": hh }));
+                set_saved(&mut patch, "hide_helper_sketches", json!(hh));
             }
             if let Some(gb) = rec.get("group_bodies").and_then(|v| v.as_bool()) {
-                patch.insert("group_bodies".to_string(), json!({ "default": gb }));
+                set_saved(&mut patch, "group_bodies", json!(gb));
             }
             if let Some(gt) = rec.get("group_timeline").and_then(|v| v.as_bool()) {
-                patch.insert("group_timeline".to_string(), json!({ "default": gt }));
+                set_saved(&mut patch, "group_timeline", json!(gt));
             }
             if let Some(ms) = rec.get("add_marker_sleeves").and_then(|v| v.as_bool()) {
-                patch.insert("add_marker_sleeves".to_string(), json!({ "default": ms }));
+                set_saved(&mut patch, "add_marker_sleeves", json!(ms));
             }
             if let Some(ao) = rec.get("avoid_obstacles").and_then(|v| v.as_bool()) {
-                patch.insert("avoid_obstacles".to_string(), json!({ "default": ao }));
+                set_saved(&mut patch, "avoid_obstacles", json!(ao));
             }
             if let Some(om) = rec.get("obstacle_mode").and_then(|v| v.as_str()) {
                 if matches!(om, "gravity_flush" | "avoid_only") {
-                    patch.insert("obstacle_mode".to_string(), json!({ "default": om }));
+                    set_saved(&mut patch, "obstacle_mode", json!(om));
                 }
             }
             if let Some(gd) = rec.get("gravity_dir").and_then(|v| v.as_str()) {
                 if matches!(gd, "nz" | "pz" | "ny" | "py" | "nx" | "px") {
-                    patch.insert("gravity_dir".to_string(), json!({ "default": gd }));
+                    set_saved(&mut patch, "gravity_dir", json!(gd));
                 }
             }
             if let Some(oc) = rec.get("obstacle_clearance_mm").and_then(|v| v.as_f64()) {
                 if oc.is_finite() {
-                    patch.insert("obstacle_clearance_mm".to_string(), json!({ "default": oc.clamp(0.0, 30.0) }));
+                    set_saved(&mut patch, "obstacle_clearance_mm", json!(oc.clamp(0.0, 30.0)));
                 }
             }
         }
@@ -11322,10 +11346,11 @@ pub(crate) fn update_harness_dialog_fields(
     let choices = build_harness_dropdown_choices(&map, extra_map, manual_id, 120);
     merge_field_choices(&mut patch, "harness_id", choices, 120);
     if entry == "edit-harness" {
-        crate::specs::apply_wire_family_dialog_patch(
+        crate::specs::apply_wire_family_dialog_patch_ex(
             &mut patch,
             &vals,
             resolved_rec_wire_spec.as_deref(),
+            should_force_load_edit_values,
         );
     }
 

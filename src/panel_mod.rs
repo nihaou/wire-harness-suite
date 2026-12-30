@@ -1181,10 +1181,75 @@ pub fn execute_panel_entry(entry: &str, params: &str) -> Result<String, PluginEr
             // Read-only design.changed listener: NEVER write user-storage or call edit commands.
             let sel = resolve_target_selection(&[], &rows);
             let _ = push_panel_data(&rows, &sel);
+
+            // v1.3.2: 편집 스케치 제어점이 실제로 변경된 경우(디바운스 1회) 실행/반영 창 자동 팝업
+            thread_local! {
+                static LAST_AUTO_POPUP_SIG: RefCell<String> = const { RefCell::new(String::new()) };
+            }
+            let mut popup_candidate: Option<(String, String)> = None;
+            let mut any_edit_sk = false;
+            for r in &rows {
+                let Some(sk) = r.raw_rec.get("edit_sketch").filter(|v| !v.is_null()) else {
+                    continue;
+                };
+                any_edit_sk = true;
+                if let Ok((cur_pts, _)) = crate::route_edit_mod::extract_sketch_3d_points_and_kind(sk) {
+                    let base_pts: Vec<[f64; 3]> = r
+                        .raw_rec
+                        .get("raw_guide_waypoints")
+                        .or_else(|| r.raw_rec.get("base_waypoints"))
+                        .or_else(|| r.raw_rec.get("spline_points"))
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(crate::harness_mod::parse_vec3)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let moved = cur_pts.len() != base_pts.len()
+                        || cur_pts.iter().zip(base_pts.iter()).any(|(a, b)| {
+                            crate::harness_mod::dist3(*a, *b) > 0.15
+                        });
+                    if moved {
+                        let sig_parts: Vec<String> = cur_pts
+                            .iter()
+                            .map(|p| format!("{:.1},{:.1},{:.1}", p[0], p[1], p[2]))
+                            .collect();
+                        let sig = format!("{}:{}", r.id, sig_parts.join("|"));
+                        popup_candidate = Some((r.id.clone(), sig));
+                        break;
+                    }
+                }
+            }
+            let mut auto_opened = false;
+            if !any_edit_sk {
+                LAST_AUTO_POPUP_SIG.with(|c| c.borrow_mut().clear());
+            } else if let Some((hid, sig)) = popup_candidate {
+                let should_fire = LAST_AUTO_POPUP_SIG.with(|c| {
+                    let mut last = c.borrow_mut();
+                    if *last != sig {
+                        *last = sig;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if should_fire {
+                    let payload = json!({
+                        "harness_id": hid,
+                        "action": "sync_all_sketches"
+                    })
+                    .to_string();
+                    if host::forms_open("edit-route-points", &payload).is_ok() {
+                        auto_opened = true;
+                    }
+                }
+            }
             Ok(json!({
                 "ok": true,
                 "panel": PANEL_ID,
                 "count": rows.len(),
+                "auto_opened_apply": auto_opened,
             })
             .to_string())
         }

@@ -437,10 +437,21 @@ pub fn build_wire_spec_choices_for_family(
 
 /// `dialog@0.1` 훅 공통 헬퍼: `wire_family` 선택에 맞춰 `wire_spec` 동적 굵기 목록(`choices`)을 갱신하고,
 /// 종류를 변경했을 때 가장 가까운 단면적 굵기로 자동 전환해 SolidCraft 0.76 선택 제약을 100% 보장합니다.
+/// v1.3.2: `edit-harness`에서 다른 하네스를 새로 선택했을 때(`force_load_record == true`)
+/// 다이얼로그의 기존 기본값("KIV")을 무시하고 저장된 레코드의 실제 전선 종류/굵기를 `"value"`로 즉시 복원합니다.
 pub fn apply_wire_family_dialog_patch(
     patch: &mut serde_json::Map<String, Value>,
     vals: &Value,
     record_spec: Option<&str>,
+) {
+    apply_wire_family_dialog_patch_ex(patch, vals, record_spec, false);
+}
+
+pub fn apply_wire_family_dialog_patch_ex(
+    patch: &mut serde_json::Map<String, Value>,
+    vals: &Value,
+    record_spec: Option<&str>,
+    force_load_record: bool,
 ) {
     let raw_family = vals
         .get("wire_family")
@@ -453,8 +464,10 @@ pub fn apply_wire_family_dialog_patch(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    // 레코드(edit-harness/branch-harness)에서 규격을 처음 불러올 때: 레코드 기준 종류/굵기를 기본값으로 제안
-    let effective_family = if let Some(fam) = raw_family {
+    // 레코드(edit-harness/branch-harness)에서 규격을 불러올 때:
+    // - 하네스를 처음 선택/변경했으면(force_load_record) 무조건 레코드의 실제 종류·굵기로 value 즉시 동기화!
+    // - 이미 선택된 하네스에서 사용자가 wire_family 드롭다운을 직접 바꾼 경우에만 raw_family 우선.
+    let effective_family = if let Some(fam) = raw_family.filter(|_| !force_load_record) {
         fam.to_string()
     } else if let Some(rs) = record_spec.filter(|s| !s.is_empty()) {
         wire_family_for_spec(rs)
@@ -466,11 +479,25 @@ pub fn apply_wire_family_dialog_patch(
 
     if let Some(rs) = record_spec.filter(|s| !s.is_empty()) {
         let rec_fam = wire_family_for_spec(rs);
-        patch.insert("wire_family".to_string(), json!({ "default": rec_fam }));
-        let active_fam = raw_family.unwrap_or(rec_fam.as_str());
-        let cur_spec = raw_spec.unwrap_or(rs);
+        if force_load_record || raw_family.is_none() {
+            patch.insert(
+                "wire_family".to_string(),
+                json!({ "default": rec_fam, "value": rec_fam }),
+            );
+        } else {
+            patch.insert("wire_family".to_string(), json!({ "default": rec_fam }));
+        }
+        let active_fam = if force_load_record {
+            rec_fam.as_str()
+        } else {
+            raw_family.unwrap_or(rec_fam.as_str())
+        };
+        let cur_spec = if force_load_record {
+            rs
+        } else {
+            raw_spec.unwrap_or(rs)
+        };
         let (mut choices, auto_val) = build_wire_spec_choices_for_family(active_fam, cur_spec);
-        // record의 default가 choices 안에 없으면 안전하게 포함
         let target_default = if choices.iter().any(|c| c.get("const").and_then(|v| v.as_str()) == Some(rs)) {
             rs.to_string()
         } else {
@@ -495,7 +522,9 @@ pub fn apply_wire_family_dialog_patch(
             .unwrap_or_default();
         obj.insert("choices".to_string(), Value::Array(choices));
         obj.insert("default".to_string(), json!(target_default));
-        if let Some(av) = auto_val {
+        if force_load_record || raw_family.is_none() {
+            obj.insert("value".to_string(), json!(target_default));
+        } else if let Some(av) = auto_val {
             // 사용자가 wire_family를 명시적으로 다른 종류로 바꿨을 때 value 즉시 동기화
             if raw_family.is_some() && raw_family != Some(rec_fam.as_str()) {
                 obj.insert("value".to_string(), json!(av));

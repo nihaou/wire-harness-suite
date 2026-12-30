@@ -1358,7 +1358,7 @@ fn resolve_picked_point_with_clearance(
 }
 
 /// 3D 스케치에서 경유점 목록과 실제 곡선 종류(`control_spline_3d` / `polyline_fillet` / `auto_spline_3d`)를 함께 읽습니다.
-fn extract_sketch_3d_points_and_kind(sk: &Value) -> Result<(Vec<[f64; 3]>, &'static str), PluginError> {
+pub(crate) fn extract_sketch_3d_points_and_kind(sk: &Value) -> Result<(Vec<[f64; 3]>, &'static str), PluginError> {
     let insp = run_cmd("sketch.inspect", json!({ "sketch": sk }))?;
 
     if let Some(wires) = insp.get("wires").and_then(|v| v.as_array()) {
