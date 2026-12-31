@@ -7469,6 +7469,10 @@ pub(crate) fn drape_cable_with_gravity(
         }
     }
 
+    // v1.10.2: 6단계 B-스플라인 평가 보정 이후에 다시 한 번 SMLib 자가교차/역폴딩 정화!
+    // (수정 모드·VG95234·수직 핀단자·내장 커넥터에서 Bad NonMonotonic CPts 원천 차단)
+    sanitize_control_points_for_smlib_pipe(&mut ctrl, bundle_od * 0.5, prot_s, prot_e);
+
     let checked_bodies: Vec<String> = obstacle_bodies
         .into_iter()
         .filter(|b| !mesh_skip.contains(b))
