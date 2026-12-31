@@ -407,6 +407,32 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
             }
         }
 
+        // 1-B) v1.18.0: 커넥터 ↔ 전선 단면적 / 심수(2극 극성) 호환성 검사
+        {
+            let s_fin_drc = rec.get("terminal_finish").and_then(|v| v.as_str()).unwrap_or("none");
+            let e_fin_raw = rec.get("terminal_end_finish").and_then(|v| v.as_str()).unwrap_or("same");
+            let wc_drc = rec.get("wire_count").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            let core_od_drc = rec.get("single_core_od_mm").and_then(|v| v.as_f64()).unwrap_or(od);
+            let area_drc = crate::specs::estimate_area_sq(wire_spec, core_od_drc);
+            if let Some((lo, hi, conflict, fixed_c, _)) =
+                crate::specs::effective_connector_wire_range(s_fin_drc, e_fin_raw)
+            {
+                if conflict {
+                    if h_status == "PASS" { h_status = "WARN"; }
+                    issues.push(format!("양단 커넥터 허용 선 굵기 범위 충돌 ({lo:.2}~{hi:.2}SQ 합집합)"));
+                } else if area_drc < lo - 1e-4 || area_drc > hi + 1e-4 {
+                    if h_status == "PASS" { h_status = "WARN"; }
+                    issues.push(format!("커넥터 선 굵기 부적합: {area_drc:.2}SQ (허용 {lo:.2}~{hi:.2}SQ)"));
+                }
+                if let Some(fc) = fixed_c {
+                    if wc_drc != fc {
+                        if h_status == "PASS" { h_status = "WARN"; }
+                        issues.push(format!("극성 전원 커넥터 심수 불일치: 현재 {wc_drc}C (권장 {fc}C)"));
+                    }
+                }
+            }
+        }
+
         // 2) 3D 간섭 & 최소 이격 거리 검사 (`inspect.clearance`)
         let mut overlap_count = 0usize;
         let mut near_count = 0usize;

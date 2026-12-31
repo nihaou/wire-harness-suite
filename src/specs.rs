@@ -442,6 +442,338 @@ pub fn build_wire_spec_choices_for_family(
     (choices, auto_val)
 }
 
+/// v1.18.0: 커넥터별 데이터시트 권장 전선 단면적(SQ), 고정 심수(2극 극성), 정격 전류(A) 반환
+/// 반환: `(min_area_sq, max_area_sq, fixed_wire_count, max_current_a)`
+pub fn connector_wire_range(finish: &str) -> Option<(f64, f64, Option<u32>, f64)> {
+    match finish {
+        "conn_xt30" => Some((0.30, 1.65, Some(2), 30.0)),
+        "conn_xt60" => Some((1.25, 4.20, Some(2), 60.0)),
+        "conn_xt90" => Some((3.50, 10.50, Some(2), 90.0)),
+        "conn_anderson" => Some((1.25, 10.50, Some(2), 45.0)),
+        "conn_jst" => Some((0.08, 0.60, None, 3.0)),
+        "conn_molex" => Some((0.18, 1.65, None, 9.0)),
+        "conn_dsub" => Some((0.08, 0.60, None, 5.0)),
+        "conn_microd" => Some((0.08, 0.40, None, 3.0)),
+        "conn_m12" => Some((0.12, 1.65, None, 4.0)),
+        "conn_superseal" => Some((0.30, 2.70, None, 14.0)),
+        "conn_mil38999" => Some((0.12, 4.20, None, 23.0)),
+        "conn_mil26482" => Some((0.12, 4.20, None, 23.0)),
+        "conn_mil5015" => Some((0.70, 38.0, None, 46.0)),
+        "vg95234_straight" | "vg95234_angle90" => Some((0.45, 55.0, None, 60.0)),
+        _ => None,
+    }
+}
+
+/// v1.18.0: 양단 커넥터 조합의 통합 전선 단면적 허용 범위 계산
+/// - 두 단 모두 커넥터면 **교집합**을 반환하고, 교집합이 없으면 **합집합 + conflict=true**로 폴백합니다.
+/// - 반환: `(min_area, max_area, conflict, fixed_wire_count, min_rated_amp)`
+pub fn effective_connector_wire_range(
+    start_finish: &str,
+    end_finish: &str,
+) -> Option<(f64, f64, bool, Option<u32>, Option<f64>)> {
+    let eff_end = resolve_effective_end_finish(start_finish, end_finish);
+    let r_s = connector_wire_range(start_finish);
+    let r_e = connector_wire_range(eff_end);
+    match (r_s, r_e) {
+        (None, None) => None,
+        (Some((lo, hi, fc, amp)), None) | (None, Some((lo, hi, fc, amp))) => {
+            Some((lo, hi, false, fc, Some(amp)))
+        }
+        (Some((lo_s, hi_s, fc_s, amp_s)), Some((lo_e, hi_e, fc_e, amp_e))) => {
+            let i_lo = lo_s.max(lo_e);
+            let i_hi = hi_s.min(hi_e);
+            let fc = fc_s.or(fc_e);
+            let min_amp = amp_s.min(amp_e);
+            if i_lo <= i_hi + 1e-6 {
+                Some((i_lo, i_hi, false, fc, Some(min_amp)))
+            } else {
+                Some((lo_s.min(lo_e), hi_s.max(hi_e), true, fc, Some(min_amp)))
+            }
+        }
+    }
+}
+
+/// v1.18.0: 전선 단면적(SQ)에 맞는 압착단자 권장 기본 볼트 규격과 허용 볼트 목록 반환
+pub fn recommended_bolt_codes_for_area(area_sq: f64) -> (&'static str, &'static [&'static str]) {
+    if area_sq <= 2.65 {
+        ("M4", &["M3", "M4", "M5", "M6"])
+    } else if area_sq <= 6.6 {
+        ("M5", &["M4", "M5", "M6", "M8"])
+    } else if area_sq <= 16.8 {
+        ("M6", &["M5", "M6", "M8", "M10"])
+    } else if area_sq <= 42.5 {
+        ("M8", &["M6", "M8", "M10", "M12"])
+    } else if area_sq <= 72.0 {
+        ("M10", &["M8", "M10", "M12", "M16"])
+    } else if area_sq <= 155.0 {
+        ("M12", &["M8", "M10", "M12", "M16"])
+    } else {
+        ("M16", &["M10", "M12", "M16"])
+    }
+}
+
+fn jor_color_name_ko(hex: Option<&str>) -> &'static str {
+    match hex {
+        Some("#d93025") => "적색",
+        Some("#1a73e8") => "청색",
+        Some("#f4b400") => "황색",
+        _ => "나동관",
+    }
+}
+
+/// v1.18.0: `ring_bolt_size` 드롭다운을 실시간 동적 목록으로 갱신 — 전선 굵기에 맞는 JOR/JOY 형번·권장 볼트·절연 색상 표시
+pub fn apply_terminal_bolt_dialog_patch(
+    patch: &mut serde_json::Map<String, Value>,
+    vals: &Value,
+    area_sq: f64,
+    core_od_mm: f64,
+    start_finish: &str,
+    end_finish: &str,
+) {
+    let eff_end = resolve_effective_end_finish(start_finish, end_finish);
+    let is_fork = start_finish == "fork_terminal" || eff_end == "fork_terminal";
+    let (def_bolt, allowed) = recommended_bolt_codes_for_area(area_sq);
+    let auto_spec = resolve_jor_ring_spec(area_sq, core_od_mm, "auto", is_fork);
+    let auto_col = jor_color_name_ko(auto_spec.insulated_collar_color);
+
+    let mut choices: Vec<Value> = Vec::with_capacity(allowed.len() + 1);
+    choices.push(json!({
+        "const": "auto",
+        "title": sanitize_dialog_text(
+            &format!("자동 추천 · {} ({} · {auto_col})", auto_spec.model_code, auto_spec.bolt_label),
+            120
+        )
+    }));
+    for &b in allowed {
+        let sp = resolve_jor_ring_spec(area_sq, core_od_mm, b, is_fork);
+        let col = jor_color_name_ko(sp.insulated_collar_color);
+        let rec = if b == def_bolt { " ★권장" } else { "" };
+        choices.push(json!({
+            "const": b,
+            "title": sanitize_dialog_text(
+                &format!("{b} · {}{rec} ({col})", sp.model_code),
+                120
+            )
+        }));
+    }
+
+    let cur_bolt = vals
+        .get("ring_bolt_size")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("auto");
+    let mut obj = serde_json::Map::new();
+    obj.insert("choices".to_string(), Value::Array(choices));
+    if cur_bolt != "auto" && !allowed.contains(&cur_bolt) {
+        obj.insert("value".to_string(), json!("auto"));
+    }
+    patch.insert("ring_bolt_size".to_string(), Value::Object(obj));
+}
+
+/// v1.18.0: 선택된 전선 종류 + 양단 커넥터 허용 단면적 교집합에 맞춰 `wire_spec` 드롭다운을 실시간 필터링합니다.
+/// - 해당 종류 내에 허용 범위에 맞는 규격이 하나도 없으면 빈 목록 방지를 위해 전체 종류 규격으로 폴백(`fallback_unfiltered = true`).
+pub fn build_wire_spec_choices_for_family_and_connectors(
+    family: &str,
+    current_spec: &str,
+    start_finish: &str,
+    end_finish: &str,
+) -> (Vec<Value>, Option<String>, bool, bool) {
+    let range_opt = effective_connector_wire_range(start_finish, end_finish);
+    let Some((min_a, max_a, conflict, _, _)) = range_opt else {
+        let (ch, av) = build_wire_spec_choices_for_family(family, current_spec);
+        return (ch, av, false, false);
+    };
+
+    let cur_trim = current_spec.trim();
+    let cur_area = find_wire_resolved(cur_trim).map(|w| w.area_sq).unwrap_or(1.5);
+    let eff_family = if WIRE_TABLE.iter().any(|w| w.cable_family == family) {
+        family
+    } else if family == "Custom" {
+        "Custom"
+    } else {
+        "KIV"
+    };
+
+    let mut choices: Vec<Value> = Vec::new();
+    let mut cur_in_list = false;
+    let mut best_id: Option<(String, f64)> = None;
+
+    if eff_family == "Custom" {
+        for c in load_custom_wire_specs() {
+            if c.area_sq < min_a - 1e-6 || c.area_sq > max_a + 1e-6 {
+                continue;
+            }
+            let cid = c.id.trim();
+            if cid.is_empty() || cid.chars().count() > 64 || choices.len() >= MAX_LISTED_CHOICES {
+                continue;
+            }
+            if cid == cur_trim {
+                cur_in_list = true;
+            }
+            let diff = (c.area_sq - cur_area).abs();
+            if best_id.as_ref().map(|(_, bd)| diff < *bd).unwrap_or(true) {
+                best_id = Some((cid.to_string(), diff));
+            }
+            let sh = if c.shielded { " · 차폐" } else { "" };
+            choices.push(json!({
+                "const": cid,
+                "title": sanitize_dialog_text(&format!("{} (Ø{:.1}mm · {:.0}A{sh})", c.label, c.od_mm, c.ampacity_a), 120)
+            }));
+        }
+    } else {
+        for w in WIRE_TABLE.iter().filter(|w| w.cable_family == eff_family) {
+            if w.area_sq < min_a - 1e-6 || w.area_sq > max_a + 1e-6 {
+                continue;
+            }
+            if w.id == cur_trim {
+                cur_in_list = true;
+            }
+            let diff = (w.area_sq - cur_area).abs();
+            if best_id.as_ref().map(|(_, bd)| diff < *bd).unwrap_or(true) {
+                best_id = Some((w.id.to_string(), diff));
+            }
+            let sh = if w.shielded { " · 차폐" } else { "" };
+            choices.push(json!({
+                "const": w.id,
+                "title": sanitize_dialog_text(
+                    &format!("{} · Ø{:.1}mm ({:.2}mm² · {:.0}A{sh})", w.label, w.od_mm, w.area_sq, w.ampacity_a),
+                    120
+                )
+            }));
+        }
+    }
+
+    if choices.is_empty() {
+        let (ch, av) = build_wire_spec_choices_for_family(family, current_spec);
+        return (ch, av, conflict, true);
+    }
+
+    let auto_val = if cur_in_list {
+        None
+    } else {
+        best_id.map(|(id, _)| id)
+    };
+    (choices, auto_val, conflict, false)
+}
+
+/// v1.18.0: 상태창(`preview_length_info`)용 실시간 단자 추천·커넥터 정격·호환성 요약 생성
+pub fn build_smart_sizing_summary(
+    wire_spec: &str,
+    wire_count: u32,
+    bundle_od_mm: f64,
+    core_od_mm: f64,
+    start_finish: &str,
+    end_finish: &str,
+    ring_bolt_size: &str,
+    start_gender: &str,
+    end_gender: &str,
+) -> Option<String> {
+    let eff_end = resolve_effective_end_finish(start_finish, end_finish);
+    let area_sq = estimate_area_sq(wire_spec, core_od_mm);
+    let mut parts: Vec<String> = Vec::new();
+
+    // 1) 압착단자 추천 형번
+    if matches!(start_finish, "ring_terminal" | "fork_terminal")
+        || matches!(eff_end, "ring_terminal" | "fork_terminal")
+    {
+        let is_fork = start_finish == "fork_terminal" || eff_end == "fork_terminal";
+        let sp = resolve_jor_ring_spec(area_sq, core_od_mm, ring_bolt_size, is_fork);
+        parts.push(format!("단자 {}", sp.model_code));
+    } else if start_finish == "pin_terminal" || eff_end == "pin_terminal" {
+        let sp = resolve_jop_pin_spec(area_sq, core_od_mm);
+        parts.push(format!("단자 {}", sp.model_code));
+    } else if start_finish == "ferrule" || eff_end == "ferrule" {
+        parts.push(format!("페룰 {:.2}SQ", area_sq));
+    }
+
+    // 2) MIL-DTL 표준 품번 / VG95234 쉘
+    if let Some(code) = format_military_part_code(start_finish, start_gender, bundle_od_mm, wire_count) {
+        parts.push(code);
+    } else if is_vg95234_finish(start_finish) {
+        parts.push(format!("VG-{}", auto_vg95234_shell_for_od(bundle_od_mm)));
+    }
+    if eff_end != start_finish {
+        if let Some(code) = format_military_part_code(eff_end, end_gender, bundle_od_mm, wire_count) {
+            parts.push(code);
+        } else if is_vg95234_finish(eff_end) {
+            parts.push(format!("VG-{}", auto_vg95234_shell_for_od(bundle_od_mm)));
+        }
+    }
+
+    // 3) 커넥터 허용 단면적 / 정격 전류 / 충돌 경고
+    if let Some((lo, hi, conflict, fixed_c, min_amp)) = effective_connector_wire_range(start_finish, end_finish) {
+        let amp_txt = min_amp.map(|a| format!("·{a:.0}A")).unwrap_or_default();
+        if conflict {
+            parts.push(format!("⚠양단 커넥터 굵기 충돌({lo:.2}~{hi:.2}SQ{amp_txt})"));
+        } else if area_sq < lo - 1e-4 || area_sq > hi + 1e-4 {
+            parts.push(format!("⚠굵기범위 {lo:.2}~{hi:.2}SQ 권장{amp_txt}"));
+        } else {
+            parts.push(format!("권장 {lo:.2}~{hi:.2}SQ{amp_txt}"));
+        }
+        if let Some(fc) = fixed_c {
+            if wire_count != fc {
+                parts.push(format!("⚠{fc}심 권장"));
+            }
+        }
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" | "))
+    }
+}
+
+/// v1.18.0: `dialog@0.1` 훅 — `wire_family` + 양단 커넥터 허용 범위를 함께 반영해 `wire_spec` 동적 목록을 갱신합니다.
+pub fn apply_wire_family_dialog_patch_with_connectors(
+    patch: &mut serde_json::Map<String, Value>,
+    vals: &Value,
+    record_spec: Option<&str>,
+    force_load_record: bool,
+) -> (bool, bool) {
+    apply_wire_family_dialog_patch_ex(patch, vals, record_spec, force_load_record);
+    let s_fin = vals.get("terminal_finish").and_then(|v| v.as_str()).unwrap_or("none");
+    let e_fin = vals.get("terminal_end_finish").and_then(|v| v.as_str()).unwrap_or("same");
+    if effective_connector_wire_range(s_fin, e_fin).is_none() {
+        return (false, false);
+    }
+    let fam = patch
+        .get("wire_family")
+        .and_then(|v| v.get("value").or_else(|| v.get("default")))
+        .and_then(|v| v.as_str())
+        .or_else(|| vals.get("wire_family").and_then(|v| v.as_str()))
+        .unwrap_or("KIV")
+        .to_string();
+    let cur_spec = patch
+        .get("wire_spec")
+        .and_then(|v| v.get("value").or_else(|| v.get("default")))
+        .and_then(|v| v.as_str())
+        .or_else(|| vals.get("wire_spec").and_then(|v| v.as_str()))
+        .unwrap_or("kiv_1.5sq")
+        .to_string();
+    let (choices, auto_val, conflict, fallback_unfiltered) =
+        build_wire_spec_choices_for_family_and_connectors(&fam, &cur_spec, s_fin, e_fin);
+    if choices.is_empty() {
+        return (conflict, fallback_unfiltered);
+    }
+    let mut obj = patch
+        .get("wire_spec")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    obj.insert("choices".to_string(), Value::Array(choices.clone()));
+    if let Some(av) = auto_val {
+        if av.chars().count() <= 64
+            && choices.iter().any(|c| c.get("const").and_then(|v| v.as_str()) == Some(av.as_str()))
+        {
+            obj.insert("value".to_string(), json!(av));
+            obj.insert("default".to_string(), json!(av));
+        }
+    }
+    patch.insert("wire_spec".to_string(), Value::Object(obj));
+    (conflict, fallback_unfiltered)
+}
+
 /// `dialog@0.1` 훅 공통 헬퍼: `wire_family` 선택에 맞춰 `wire_spec` 동적 굵기 목록(`choices`)을 갱신하고,
 /// 종류를 변경했을 때 가장 가까운 단면적 굵기로 자동 전환해 SolidCraft 0.76 선택 제약을 100% 보장합니다.
 /// v1.3.2: `edit-harness`에서 다른 하네스를 새로 선택했을 때(`force_load_record == true`)

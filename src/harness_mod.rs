@@ -12616,7 +12616,50 @@ pub(crate) fn update_harness_dialog_fields(
 
     if matches!(entry, "auto-spline-harness" | "route-harness" | "connect-points") {
         let mut patch = serde_json::Map::new();
-        crate::specs::apply_wire_family_dialog_patch(&mut patch, &vals, None);
+        let (conn_conflict, _conn_fallback) =
+            crate::specs::apply_wire_family_dialog_patch_with_connectors(&mut patch, &vals, None, false);
+        let s_fin_hk = vals.get("terminal_finish").and_then(|v| v.as_str()).unwrap_or("none");
+        let e_fin_hk = vals.get("terminal_end_finish").and_then(|v| v.as_str()).unwrap_or("same");
+        let eff_e_fin_hk = resolve_effective_end_finish(s_fin_hk, e_fin_hk);
+        let eff_spec_hk = patch
+            .get("wire_spec")
+            .and_then(|v| v.get("value").or_else(|| v.get("default")))
+            .and_then(|v| v.as_str())
+            .or_else(|| vals.get("wire_spec").and_then(|v| v.as_str()))
+            .unwrap_or("kiv_1.5sq")
+            .to_string();
+        let eff_core_od_hk = find_wire_resolved(&eff_spec_hk).map(|w| w.od_mm).unwrap_or(2.8);
+        let eff_area_hk = estimate_area_sq(&eff_spec_hk, eff_core_od_hk);
+        let cur_bolt_hk = vals.get("ring_bolt_size").and_then(|v| v.as_str()).unwrap_or("auto");
+        let s_gender_hk = vals.get("start_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
+        let e_gender_hk = vals.get("end_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
+        let mut eff_wc_hk = vals.get("wire_count").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+        if matches!(entry, "auto-spline-harness" | "route-harness") {
+            if let Some((_, _, _, Some(fc), _)) =
+                crate::specs::effective_connector_wire_range(s_fin_hk, e_fin_hk)
+            {
+                if eff_wc_hk != fc {
+                    patch.insert("wire_count".to_string(), json!({ "value": fc }));
+                    eff_wc_hk = fc;
+                }
+            }
+            crate::specs::apply_terminal_bolt_dialog_patch(
+                &mut patch,
+                &vals,
+                eff_area_hk,
+                eff_core_od_hk,
+                s_fin_hk,
+                e_fin_hk,
+            );
+        }
+        let eff_bundle_od_hk = {
+            let has_mil = crate::specs::is_military_connector_finish(s_fin_hk)
+                || crate::specs::is_military_connector_finish(eff_e_fin_hk);
+            let strip_on = vals.get("strip_jacket").and_then(|v| v.as_bool()).unwrap_or(false);
+            let wall_mm = vals.get("jacket_wall_mm").and_then(|v| v.as_f64()).unwrap_or(0.8).clamp(0.2, 15.0);
+            let base = calc_bundle_od(eff_core_od_hk, eff_wc_hk.max(1));
+            if strip_on || has_mil { base + 2.0 * wall_mm } else { base }
+        };
         if entry == "auto-spline-harness" {
             let tgt_len = vals.get("target_length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let slack = vals.get("end_slack_mm").and_then(|v| v.as_f64()).unwrap_or(50.0).max(0.0);
@@ -12635,7 +12678,7 @@ pub(crate) fn update_harness_dialog_fields(
                         .collect()
                 })
                 .unwrap_or_default();
-            let info = if wp_pts.len() >= 2 {
+            let len_info = if wp_pts.len() >= 2 {
                 let raw_sum: f64 = wp_pts.windows(2).map(|w| dist3(w[0], w[1])).sum();
                 if tgt_len > 0.5 {
                     let cut = tgt_len + 2.0 * slack;
@@ -12646,16 +12689,32 @@ pub(crate) fn update_harness_dialog_fields(
                     }
                 } else {
                     let cut = raw_sum + 2.0 * slack;
-                    format!("직선합 {raw_sum:.1}mm (자동) · 절단 ~{cut:.1}mm(+여유 {:.0}×2)", slack)
+                    format!("직선합 {raw_sum:.1}mm · 절단 ~{cut:.1}mm")
                 }
             } else if tgt_len > 0.5 {
-                format!("목표 {tgt_len:.1}mm 지정됨 (지점 2개 이상 선택 시 자동 맞춤)")
+                format!("목표 {tgt_len:.1}mm 지정됨")
             } else {
-                "지점 2개 이상 선택 시 실시간 선 길이 표시".to_string()
+                "지점 2개+ 선택 시 길이 표시".to_string()
+            };
+            let sizing_info = crate::specs::build_smart_sizing_summary(
+                &eff_spec_hk,
+                eff_wc_hk,
+                eff_bundle_od_hk,
+                eff_core_od_hk,
+                s_fin_hk,
+                e_fin_hk,
+                cur_bolt_hk,
+                s_gender_hk,
+                e_gender_hk,
+            );
+            let combined = match sizing_info {
+                Some(si) if conn_conflict => format!("{si} | {len_info}"),
+                Some(si) => format!("{len_info} | {si}"),
+                None => len_info,
             };
             patch.insert(
                 "preview_length_info".to_string(),
-                json!({ "value": sanitize_dialog_text(&info, 220) }),
+                json!({ "value": sanitize_dialog_text(&combined, 220) }),
             );
         }
         return Ok(Value::Object(patch).to_string());
@@ -13010,11 +13069,43 @@ pub(crate) fn update_harness_dialog_fields(
     let choices = build_harness_dropdown_choices(&map, extra_map, manual_id, 120);
     merge_field_choices(&mut patch, "harness_id", choices, 120);
     if entry == "edit-harness" {
-        crate::specs::apply_wire_family_dialog_patch_ex(
+        let _ = crate::specs::apply_wire_family_dialog_patch_with_connectors(
             &mut patch,
             &vals,
             resolved_rec_wire_spec.as_deref(),
             should_force_load_edit_values,
+        );
+        let s_fin_ed = patch
+            .get("terminal_finish")
+            .and_then(|v| v.get("value").or_else(|| v.get("default")))
+            .and_then(|v| v.as_str())
+            .or_else(|| vals.get("terminal_finish").and_then(|v| v.as_str()))
+            .unwrap_or("none")
+            .to_string();
+        let e_fin_ed = patch
+            .get("terminal_end_finish")
+            .and_then(|v| v.get("value").or_else(|| v.get("default")))
+            .and_then(|v| v.as_str())
+            .or_else(|| vals.get("terminal_end_finish").and_then(|v| v.as_str()))
+            .unwrap_or("same")
+            .to_string();
+        let spec_ed = patch
+            .get("wire_spec")
+            .and_then(|v| v.get("value").or_else(|| v.get("default")))
+            .and_then(|v| v.as_str())
+            .or_else(|| resolved_rec_wire_spec.as_deref())
+            .or_else(|| vals.get("wire_spec").and_then(|v| v.as_str()))
+            .unwrap_or("kiv_1.5sq")
+            .to_string();
+        let core_od_ed = find_wire_resolved(&spec_ed).map(|w| w.od_mm).unwrap_or(2.8);
+        let area_ed = estimate_area_sq(&spec_ed, core_od_ed);
+        crate::specs::apply_terminal_bolt_dialog_patch(
+            &mut patch,
+            &vals,
+            area_ed,
+            core_od_ed,
+            &s_fin_ed,
+            &e_fin_ed,
         );
     }
 

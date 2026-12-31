@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.17.0, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.18.0, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.17.0");
+        assert_eq!(manifest["version"], "1.18.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -15193,5 +15193,108 @@ mod tests {
         let xbl = xt_bodies.borrow();
         assert!(xbl.iter().any(|b| b.ends_with("_Pos_Red")) && xbl.iter().any(|b| b.ends_with("_Neg_Blk")));
         assert!(!xbl.iter().any(|b| b.contains("_Sk")), "no center grey pipe leftover: {xbl:?}");
+    }
+
+    #[test]
+    fn test_v1180_smart_connector_wire_and_terminal_sizing() {
+        // 1) Connector wire range intersection & conflict detection
+        let (lo, hi, conflict, fc, amp) =
+            crate::specs::effective_connector_wire_range("conn_xt60", "conn_mil38999").unwrap();
+        assert!(!conflict, "XT60 and MIL-38999 should intersect");
+        assert!((lo - 1.25).abs() < 1e-6 && (hi - 4.20).abs() < 1e-6, "range={lo}..{hi}");
+        assert_eq!(fc, Some(2));
+        assert_eq!(amp, Some(23.0));
+
+        let (_, _, conflict2, _, _) =
+            crate::specs::effective_connector_wire_range("conn_xt90", "conn_jst").unwrap();
+        assert!(conflict2, "XT90 and JST have disjoint wire ranges -> conflict=true");
+
+        // 2) wire_spec choices filtered strictly to connector range
+        let (ch_xt90, auto_v, conf, fb) =
+            crate::specs::build_wire_spec_choices_for_family_and_connectors(
+                "KIV",
+                "kiv_0.5sq",
+                "conn_xt90",
+                "conn_xt90",
+            );
+        assert!(!conf && !fb);
+        assert!(!ch_xt90.is_empty());
+        for c in &ch_xt90 {
+            let cid = c["const"].as_str().unwrap();
+            let ws = crate::specs::find_wire_resolved(cid).unwrap();
+            assert!(
+                ws.area_sq >= 3.5 && ws.area_sq <= 10.5,
+                "XT90 filtered choice {cid} out of range: {}",
+                ws.area_sq
+            );
+        }
+        assert!(auto_v.is_some(), "0.5sq should auto-snap to nearest valid XT90 wire");
+
+        // 3) ring_bolt_size live hook schema & recommendations
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        assert_eq!(manifest["$defs"]["D"]["x-solidcraft-choices"], "hook");
+
+        let mut p_small = serde_json::Map::new();
+        crate::specs::apply_terminal_bolt_dialog_patch(
+            &mut p_small,
+            &json!({ "ring_bolt_size": "M16" }),
+            1.5,
+            2.8,
+            "ring_terminal",
+            "ring_terminal",
+        );
+        let small_ch = p_small["ring_bolt_size"]["choices"].as_array().unwrap();
+        assert!(small_ch.iter().any(|c| c["const"] == "M4" && c["title"].as_str().unwrap().contains("JOR 1.25-4")));
+        assert!(!small_ch.iter().any(|c| c["const"] == "M16"), "M16 must be excluded for 1.5SQ");
+        assert_eq!(p_small["ring_bolt_size"]["value"], "auto", "invalid M16 must reset to auto");
+
+        // 4) Dialog hook auto-sets wire_count=2 on XT60, filters wire_spec, populates preview_length_info
+        let raw_hook = update_dialog_fields(
+            "auto-spline-harness",
+            &json!({
+                "wire_family": "KIV",
+                "wire_spec": "kiv_0.5sq",
+                "wire_count": 1,
+                "terminal_finish": "conn_xt60",
+                "terminal_end_finish": "same"
+            })
+            .to_string(),
+        )
+        .expect("dialog hook must succeed");
+        let hook_v: Value = serde_json::from_str(&raw_hook).unwrap();
+        assert_eq!(hook_v["wire_count"]["value"], 2, "XT60 must auto-set wire_count to 2");
+        assert!(hook_v["wire_spec"]["value"].is_string(), "0.5SQ must auto-snap to valid XT60 wire");
+        let info_txt = hook_v["preview_length_info"]["value"].as_str().unwrap_or("");
+        assert!(info_txt.contains("60A"), "status readout should include rated current: {info_txt}");
+
+        // 5) DRC flags connector wire gauge / wire count mismatch
+        let (drc_r, _) = host::with_mock_host(
+            |cmd, _| match cmd {
+                "storage.get" => Ok(json!({
+                    "document": {
+                        "harnesses": {
+                            "H_R1": {
+                                "harness_id": "H_R1",
+                                "wire_spec": "kiv_0.5sq",
+                                "wire_count": 1,
+                                "bundle_od_mm": 2.2,
+                                "single_core_od_mm": 2.2,
+                                "terminal_finish": "conn_xt90",
+                                "terminal_end_finish": "conn_xt90",
+                                "base_waypoints": [[0,0,0],[100,0,0]],
+                                "all_bodies": []
+                            }
+                        }
+                    }
+                })
+                .to_string()),
+                "document.inspect" => Ok(json!({ "bodies": [], "timeline": [] }).to_string()),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || execute_entry("check-harness-drc", &json!({ "harness_id": "H_R1", "check_interference": false, "check_bend_radius": false }).to_string()),
+        );
+        let drc_out: Value = serde_json::from_str(&drc_r.expect("DRC must succeed")).unwrap();
+        let drc_s = drc_out.to_string();
+        assert!(drc_s.contains("부적합") && drc_s.contains("심수 불일치"), "DRC must warn on XT90 0.5SQ 1C: {drc_s}");
     }
 }
