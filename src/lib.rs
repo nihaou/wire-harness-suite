@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.6.2, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.7.0, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.6.2");
+        assert_eq!(manifest["version"], "1.7.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -13279,5 +13279,194 @@ mod tests {
             },
         );
         res.expect("vg95234_mod must handle only->64-char port IDs cleanly without violating schema maxLength");
+    }
+
+    #[test]
+    fn test_v170_ignore_gravity_mode_and_drc_glow_emissive() {
+        // 1) plugin.json exposes ignore_gravity in $defs/om
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let om_opts = manifest["$defs"]["om"]["oneOf"].as_array().unwrap();
+        assert!(
+            om_opts.iter().any(|o| o["const"] == json!("ignore_gravity")),
+            "$defs/om must include ignore_gravity option"
+        );
+
+        // 2) edit-harness dialog_hook restores obstacle_mode="ignore_gravity" cleanly
+        let doc_ig = json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "bundle_od_mm": 3.0,
+                        "measured_length_mm": 100.0,
+                        "obstacle_mode": "ignore_gravity",
+                        "route_kind": "auto_spline_3d",
+                        "points": [[0.0, 0.0, 20.0], [50.0, 0.0, 20.0], [100.0, 0.0, 20.0]]
+                    }
+                }
+            }
+        });
+        let (dh_res, _) = host::with_mock_host(
+            move |cmd, _| match cmd {
+                "storage.get" => Ok(doc_ig.to_string()),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || {
+                let raw = update_dialog_fields(
+                    "edit-harness",
+                    &json!({ "harness_id": "H_R1", "selected_info": "선택 대기..." }).to_string(),
+                )?;
+                let p: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(p["obstacle_mode"]["value"], json!("ignore_gravity"));
+                assert_eq!(p["obstacle_mode"]["default"], json!("ignore_gravity"));
+                Ok::<(), PluginError>(())
+            },
+        );
+        dh_res.expect("edit-harness dialog_hook must restore ignore_gravity");
+
+        // 3) auto-spline-harness with obstacle_mode="ignore_gravity" skips both gravity drape and obstacle avoidance
+        let dist_calls = Rc::new(RefCell::new(0usize));
+        let dc = dist_calls.clone();
+        let next_id = Rc::new(RefCell::new(9000u64));
+        let nid = next_id.clone();
+        let (as_res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(json!({ "document": { "harnesses": {} } }).to_string()),
+                    "storage.patch" => Ok(json!({ "ok": true }).to_string()),
+                    "inspect.distance_to_body" => {
+                        *dc.borrow_mut() += 1;
+                        Ok(json!({ "distance_mm": 0.0, "closest": [50.0, 0.0, 20.0] }).to_string())
+                    }
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d" | "sketch.line3d" | "sketch.circle.center" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" => {
+                        let fid = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        let bn = v["body_name"].as_str().unwrap_or("pipe");
+                        Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
+                    }
+                    "inspect.measure" => Ok(json!({ "length": 100.0 }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": ["Floor"], "timeline": [], "sketches": [] }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "type": "point", "point": [0.0, 0.0, 20.0] },
+                            { "type": "point", "point": [50.0, 0.0, 20.0] },
+                            { "type": "point", "point": [100.0, 0.0, 20.0] }
+                        ],
+                        "obstacle_targets": [{ "type": "body", "body": "Floor" }],
+                        "avoid_obstacles": true,
+                        "obstacle_mode": "ignore_gravity",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "terminal_finish": "none"
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        let as_out: Value = serde_json::from_str(&as_res.expect("ignore_gravity route must succeed")).unwrap();
+        assert_eq!(as_out["obstacle_mode"], json!("ignore_gravity"));
+        assert_eq!(*dist_calls.borrow(), 0, "ignore_gravity MUST NOT call inspect.distance_to_body");
+
+        // 4) check-harness-drc applies 0.78.0 emissive Glow on NG markers & wire body, and falls back cleanly on older hosts
+        let run_drc_case = |reject_emissive: bool| -> (Value, Vec<Value>) {
+            let appearances = Rc::new(RefCell::new(Vec::<Value>::new()));
+            let ap = appearances.clone();
+            let doc_drc = json!({
+                "document": {
+                    "harnesses": {
+                        "H_R1": {
+                            "harness_id": "H_R1",
+                            "wire_spec": "kiv_1.5sq",
+                            "wire_count": 1,
+                            "bundle_od_mm": 6.0,
+                            "jacket_body": "Harness_R1_Jacket",
+                            "body": "Harness_R1_Jacket",
+                            "all_bodies": ["Harness_R1_Jacket"],
+                            "measured_length_mm": 40.0,
+                            "route_kind": "auto_spline_3d",
+                            "points": [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 0.0, 2.0], [0.0, 0.0, 2.0]]
+                        }
+                    }
+                }
+            });
+            let (r, _) = host::with_mock_host(
+                move |cmd, args| {
+                    let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                    match cmd {
+                        "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                        "storage.get" => Ok(doc_drc.to_string()),
+                        "storage.patch" => Ok(json!({ "ok": true }).to_string()),
+                        "document.inspect" => Ok(json!({ "bodies": ["Harness_R1_Jacket", "Obstacle"], "timeline": [], "sketches": [] }).to_string()),
+                        "inspect.clearance" => Ok(json!({
+                            "overlaps": [{ "a": "Harness_R1_Jacket", "b": "Obstacle", "volume_mm3": 12.5, "center": [10.0, 0.0, 0.0] }],
+                            "near": []
+                        }).to_string()),
+                        "solid.sphere" => Ok(json!({ "feature": 555, "created_bodies": [v["body_name"]] }).to_string()),
+                        "appearance.assign" => {
+                            if reject_emissive && v.get("emissive").is_some() {
+                                return Err(PluginError::CommandFailed(CommandFailure {
+                                    command: "appearance.assign".to_string(),
+                                    reason: "unknown field `emissive`".to_string(),
+                                }));
+                            }
+                            ap.borrow_mut().push(v);
+                            Ok(json!({ "ok": true }).to_string())
+                        }
+                        _ => Ok(json!({ "ok": true }).to_string()),
+                    }
+                },
+                || {
+                    execute_entry(
+                        "check-harness-drc",
+                        &json!({
+                            "harness_id": "H_R1",
+                            "check_all_harnesses": false,
+                            "show_violation_markers": true
+                        })
+                        .to_string(),
+                    )
+                },
+            );
+            let out: Value = serde_json::from_str(&r.expect("DRC must succeed")).unwrap();
+            let captured = appearances.borrow().clone();
+            (out, captured)
+        };
+
+        let (out_glow, ap_glow) = run_drc_case(false);
+        assert_eq!(out_glow["overall_status"], json!("NG"));
+        assert_eq!(out_glow["reports"][0]["drc_glow_applied"], json!(true));
+        assert!(
+            ap_glow.iter().any(|a| a.get("emissive").is_some() && a["emissive"]["strength"] == json!(1200.0)),
+            "NG DRC marker must use 0.78.0 emissive glow strength 1200.0: {ap_glow:?}"
+        );
+        assert!(
+            ap_glow.iter().any(|a| a.get("emissive").is_some() && a["bodies"] == json!(["Harness_R1_Jacket"])),
+            "NG DRC wire body must receive 0.78.0 emissive glow: {ap_glow:?}"
+        );
+
+        let (out_fb, ap_fb) = run_drc_case(true);
+        assert_eq!(out_fb["overall_status"], json!("NG"));
+        assert_eq!(out_fb["reports"][0]["drc_glow_applied"], json!(false));
+        assert!(
+            ap_fb.iter().any(|a| a.get("emissive").is_none() && a["bodies"] == json!(["Harness_R1_Jacket"])),
+            "older host rejecting emissive must cleanly fall back to plain color: {ap_fb:?}"
+        );
     }
 }

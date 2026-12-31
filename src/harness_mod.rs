@@ -8393,10 +8393,17 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         }
     }
 
-    // v1.2.5: 선택 장애물(`obstacle_targets`) 우선 + 중력 자연 안착(`gravity_flush`) / 단순 우회(`avoid_only`)
+    // v1.2.5: 선택 장애물(`obstacle_targets`) 우선 + 중력 자연 안착(`gravity_flush`) / 단순 우회(`avoid_only`) / 중력·회피 무시(`ignore_gravity`)
     let empty_exclude: HashSet<&str> = HashSet::new();
     let selected_obstacles = extract_obstacle_body_names(&p.obstacle_targets, &empty_exclude);
-    let obstacle_avoid_active = !selected_obstacles.is_empty() || p.avoid_obstacles;
+    let obstacle_avoid_active =
+        p.obstacle_mode != "ignore_gravity" && (!selected_obstacles.is_empty() || p.avoid_obstacles);
+    if p.obstacle_mode == "ignore_gravity" && p.create_pipe {
+        log_msg(
+            Level::Info,
+            "[Harness-Route] 중력·회피 무시 모드: 입력된 라인/경유점 그대로 생성합니다.",
+        );
+    }
     let mut obstacles_avoided_hits = 0usize;
     let mut obstacles_checked_bodies = 0usize;
     let mut active_obstacle_bodies: Vec<String> = selected_obstacles.clone();
@@ -11972,7 +11979,7 @@ pub(crate) fn update_harness_dialog_fields(
                 set_saved(&mut patch, "avoid_obstacles", json!(ao));
             }
             if let Some(om) = rec.get("obstacle_mode").and_then(|v| v.as_str()) {
-                if matches!(om, "gravity_flush" | "avoid_only") {
+                if matches!(om, "gravity_flush" | "avoid_only" | "ignore_gravity") {
                     set_saved(&mut patch, "obstacle_mode", json!(om));
                 }
             }
@@ -13157,7 +13164,18 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
             }
         }
     }
-    let edit_obstacle_active = !edit_selected_obstacles.is_empty() || p.avoid_obstacles;
+    let edit_obstacle_active =
+        p.obstacle_mode != "ignore_gravity" && (!edit_selected_obstacles.is_empty() || p.avoid_obstacles);
+    if p.obstacle_mode == "ignore_gravity" && old_obs_mode != "ignore_gravity" && !rerounded_for_bend {
+        pts = base_pts.clone();
+        is_control_spline = pts.len() >= 3;
+    }
+    if p.obstacle_mode == "ignore_gravity" && !is_polyline_route {
+        log_msg(
+            Level::Info,
+            "[Harness-Route] 중력·회피 무시 모드: 입력된 원본 라인/경유점 그대로 갱신합니다.",
+        );
+    }
     let mut edit_obstacles_checked = 0usize;
     let mut edit_obstacles_avoided = 0usize;
     let mut edit_obstacle_bodies_used = edit_selected_obstacles.clone();

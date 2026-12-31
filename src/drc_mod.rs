@@ -195,7 +195,40 @@ pub(crate) fn update_drc_dialog_fields(values_str: &str) -> Result<String, Plugi
     Ok(Value::Object(patch).to_string())
 }
 
-fn spawn_drc_marker(pt: [f64; 3], radius: f64, name: &str, color_hex: &str) -> Option<(String, Option<u64>)> {
+/// SolidCraft 0.78.0+ 발광(Glow / emissive, #40816) 외관 적용 헬퍼.
+/// 구버전 호스트가 `emissive` 파라미터를 거부하면 기본 단색 `color`로 자동 폴백합니다.
+fn assign_drc_glow_appearance(bodies: &[&str], color_hex: &str, glow_strength: f64) -> bool {
+    if bodies.is_empty() {
+        return false;
+    }
+    if glow_strength > 0.0 {
+        if run_cmd(
+            "appearance.assign",
+            json!({
+                "bodies": bodies,
+                "color": color_hex,
+                "emissive": {
+                    "color": color_hex,
+                    "strength": glow_strength
+                }
+            }),
+        )
+        .is_ok()
+        {
+            return true;
+        }
+    }
+    let _ = run_cmd("appearance.assign", json!({ "bodies": bodies, "color": color_hex }));
+    false
+}
+
+fn spawn_drc_marker(
+    pt: [f64; 3],
+    radius: f64,
+    name: &str,
+    color_hex: &str,
+    glow_strength: f64,
+) -> Option<(String, Option<u64>, bool)> {
     let res = run_cmd(
         "solid.sphere",
         json!({
@@ -215,8 +248,8 @@ fn spawn_drc_marker(pt: [f64; 3], radius: f64, name: &str, color_hex: &str) -> O
         .unwrap_or(name)
         .to_string();
     let fid = res.get("feature").and_then(|v| v.as_u64());
-    let _ = run_cmd("appearance.assign", json!({ "bodies": [&actual], "color": color_hex }));
-    Some((actual, fid))
+    let glow_ok = assign_drc_glow_appearance(&[&actual], color_hex, glow_strength);
+    Some((actual, fid, glow_ok))
 }
 
 pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
@@ -334,7 +367,7 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                         h_status = "NG";
                         issues.push(format!("자가교차 위험 곡률: R={min_r:.1}mm < 최소허용 {:.1}mm", od * 0.5));
                         if p.show_violation_markers && marker_bodies.len() < 16 {
-                            if let Some((m, mf)) = spawn_drc_marker(wpt, (od * 0.6).max(2.0), &format!("DRC_{hid}_BendNG"), "#d93025") {
+                            if let Some((m, mf, _)) = spawn_drc_marker(wpt, (od * 0.6).max(2.0), &format!("DRC_{hid}_BendNG"), "#d93025", 1200.0) {
                                 marker_bodies.push(m.clone());
                                 h_marker_bodies.push(m);
                                 if let Some(fid) = mf { h_marker_feats.push(fid); }
@@ -346,7 +379,7 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                         }
                         issues.push(format!("최소 굽힘반경 미달: R={min_r:.1}mm < 기준 R_min={req_r_mm:.1}mm"));
                         if p.show_violation_markers && marker_bodies.len() < 16 {
-                            if let Some((m, mf)) = spawn_drc_marker(wpt, (od * 0.55).max(1.8), &format!("DRC_{hid}_BendWarn"), "#f4b400") {
+                            if let Some((m, mf, _)) = spawn_drc_marker(wpt, (od * 0.55).max(1.8), &format!("DRC_{hid}_BendWarn"), "#f4b400", 600.0) {
                                 marker_bodies.push(m.clone());
                                 h_marker_bodies.push(m);
                                 if let Some(fid) = mf { h_marker_feats.push(fid); }
@@ -405,7 +438,7 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                             issues.push(format!("3D 간섭 충돌: {a} ↔ {b} ({vol:.2} mm³)"));
                             if idx < 4 && p.show_violation_markers && marker_bodies.len() < 16 {
                                 if let Some(cpt) = ov.get("center").and_then(parse_vec3) {
-                                    if let Some((m, mf)) = spawn_drc_marker(cpt, (od * 0.65).max(2.2), &format!("DRC_{hid}_Clash{}", idx + 1), "#d93025") {
+                                    if let Some((m, mf, _)) = spawn_drc_marker(cpt, (od * 0.65).max(2.2), &format!("DRC_{hid}_Clash{}", idx + 1), "#d93025", 1200.0) {
                                         marker_bodies.push(m.clone());
                                         h_marker_bodies.push(m);
                                         if let Some(fid) = mf { h_marker_feats.push(fid); }
@@ -431,7 +464,7 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                                 if idx < 3 && p.show_violation_markers && marker_bodies.len() < 16 {
                                     if let (Some(fa), Some(fb)) = (nr.get("from").and_then(parse_vec3), nr.get("to").and_then(parse_vec3)) {
                                         let mid = [0.5 * (fa[0] + fb[0]), 0.5 * (fa[1] + fb[1]), 0.5 * (fa[2] + fb[2])];
-                                        if let Some((m, mf)) = spawn_drc_marker(mid, (od * 0.5).max(1.8), &format!("DRC_{hid}_Clr{}", idx + 1), "#f4b400") {
+                                        if let Some((m, mf, _)) = spawn_drc_marker(mid, (od * 0.5).max(1.8), &format!("DRC_{hid}_Clr{}", idx + 1), "#f4b400", 600.0) {
                                             marker_bodies.push(m.clone());
                                             h_marker_bodies.push(m);
                                             if let Some(fid) = mf { h_marker_feats.push(fid); }
@@ -587,7 +620,7 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                                     "midpoint": mid_pt
                                 }));
                                 if p.show_violation_markers && marker_bodies.len() < 16 {
-                                    if let Some((m, mf)) = spawn_drc_marker(mid_pt, (od * 0.55).max(2.0), &format!("DRC_{hid}_EMI_{oid}"), "#8e24aa") {
+                                    if let Some((m, mf, _)) = spawn_drc_marker(mid_pt, (od * 0.55).max(2.0), &format!("DRC_{hid}_EMI_{oid}"), "#8e24aa", 800.0) {
                                         marker_bodies.push(m.clone());
                                         h_marker_bodies.push(m);
                                         if let Some(fid) = mf { h_marker_feats.push(fid); }
@@ -600,6 +633,22 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
             }
         }
 
+        let mut glow_wire_applied = false;
+        if p.show_violation_markers && matches!(h_status, "NG" | "WARN") {
+            let wire_body_opt = rec
+                .get("jacket_body")
+                .or_else(|| rec.get("body"))
+                .and_then(|v| v.as_str());
+            if let Some(wb) = wire_body_opt.filter(|s| !s.is_empty()) {
+                let (glow_col, glow_str) = if h_status == "NG" {
+                    ("#d93025", 900.0)
+                } else {
+                    ("#f4b400", 400.0)
+                };
+                glow_wire_applied = assign_drc_glow_appearance(&[wb], glow_col, glow_str);
+            }
+        }
+
         if h_status == "NG" {
             total_ng += 1;
         } else if h_status == "WARN" {
@@ -609,6 +658,7 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
         let drc_summary = json!({
             "harness_id": hid,
             "status": h_status,
+            "drc_glow_applied": glow_wire_applied,
             "req_r_mm": (req_r_mm * 100.0).round() / 100.0,
             "min_bend_r_mm": min_bend_r_mm,
             "worst_bend_point": worst_bend_pt,
