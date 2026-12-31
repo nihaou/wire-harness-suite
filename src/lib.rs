@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.7.4, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.7.5, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.7.4");
+        assert_eq!(manifest["version"], "1.7.5");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -13847,5 +13847,106 @@ mod tests {
         let out_off = run_drc(false);
         let req_off = out_off["reports"][0]["req_r_mm"].as_f64().unwrap();
         assert!(req_off < 20.0, "when apply_sleeve_bend_radius=false, DRC must keep bare wire req_r_mm (<20mm), got {req_off}");
+    }
+
+    #[test]
+    fn test_v175_sleeve_delete_restores_original_cable_height() {
+        let saved_patches: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
+        let sp = saved_patches.clone();
+        let rebuilt_zs: Rc<RefCell<Vec<f64>>> = Rc::new(RefCell::new(Vec::new()));
+        let rz = rebuilt_zs.clone();
+        let next_id = Rc::new(RefCell::new(9980u64));
+        let nid = next_id.clone();
+
+        let doc = json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "run_id": 1,
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "bundle_od_mm": 3.0,
+                        "jacket_body": "Harness_R1_Jacket_L2",
+                        "body": "Harness_R1_Jacket_L2",
+                        "all_bodies": ["Harness_R1_Jacket_L2", "H_R1_Loom_R2"],
+                        "owned_features": [10, 20],
+                        "owned_sketches": [9],
+                        "route_kind": "auto_spline_3d",
+                        "obstacle_mode": "gravity_flush",
+                        "gravity_dir": "nz",
+                        "orig_cable_points": [[0.0, 0.0, 11.5], [50.0, 0.0, 11.5], [100.0, 0.0, 11.5]],
+                        "cable_points": [[0.0, 0.0, 11.5], [50.0, 0.0, 15.35], [100.0, 0.0, 11.5]],
+                        "spline_points": [[0.0, 0.0, 11.5], [50.0, 0.0, 15.35], [100.0, 0.0, 11.5]],
+                        "sleeves": [
+                            {
+                                "kind": "corrugated_loom",
+                                "label": "주름관(콜게이트)",
+                                "floor_lift_mm": 3.85,
+                                "bodies": ["H_R1_Loom_R2"],
+                                "features": [20],
+                                "sketches": []
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let (r, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(doc.to_string()),
+                    "storage.patch" => {
+                        sp.borrow_mut().push(v["patch"].clone());
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "document.inspect" => Ok(json!({ "bodies": ["Harness_R1_Jacket_L2", "H_R1_Loom_R2"], "timeline": [], "sketches": [] }).to_string()),
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d" | "sketch.line3d" => {
+                        if let Some(arr) = v["points"].as_array() {
+                            for pt in arr {
+                                if let Some(z) = pt.get(2).and_then(|x| x.as_f64()) {
+                                    rz.borrow_mut().push(z);
+                                }
+                            }
+                        }
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" => {
+                        let fid = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        let bn = v["body_name"].as_str().unwrap_or("pipe");
+                        Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "add-sleeve-cover",
+                    &json!({
+                        "action": "delete",
+                        "harness_id": "H_R1",
+                        "sleeve_index": 1
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        assert!(r.is_ok(), "sleeve delete must succeed and restore cable height: {r:?}");
+        let zs = rebuilt_zs.borrow();
+        assert!(!zs.is_empty() && zs.iter().all(|&z| (z - 11.5).abs() < 0.05), "cable MUST be restored to original z=11.5mm, got {zs:?}");
+        let rec = saved_patches
+            .borrow()
+            .iter()
+            .find_map(|p| p.pointer("/harnesses/H_R1").cloned())
+            .expect("updated H_R1 record must be saved");
+        assert!(rec.get("orig_cable_points").is_none(), "orig_cable_points must be cleared after restore");
+        assert!((rec["cable_points"][1][2].as_f64().unwrap() - 11.5).abs() < 0.05);
     }
 }

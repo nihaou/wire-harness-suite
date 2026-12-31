@@ -1532,12 +1532,28 @@ fn remove_sleeve_entries(
 
     let del_bset: HashSet<&str> = del_bodies.iter().map(String::as_str).collect();
     let del_fset: HashSet<u64> = del_feats.iter().copied().collect();
+    let removed_had_lift = sleeves
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| rm_set.contains(i))
+        .any(|(_, s)| {
+            s.get("floor_lift_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                > 0.05
+        });
     let remaining_sleeves: Vec<Value> = sleeves
         .into_iter()
         .enumerate()
         .filter(|(i, _)| !rm_set.contains(i))
         .map(|(_, v)| v)
         .collect();
+    let remaining_has_lift = remaining_sleeves.iter().any(|s| {
+        s.get("floor_lift_mm")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            > 0.05
+    });
     let remaining_bodies: Vec<String> = all_bodies
         .into_iter()
         .filter(|b| !del_bset.contains(b.as_str()))
@@ -1571,6 +1587,40 @@ fn remove_sleeve_entries(
     rec["all_bodies"] = json!(remaining_bodies);
     rec["owned_features"] = json!(remaining_feats);
     rec["owned_sketches"] = json!(remaining_sks);
+    // v1.7.5: 주름관/두꺼운 피복 삭제로 상승 보정 피복이 모두 제거되면 부모 케이블을 원본 바닥 밀착 높이로 자동 복원
+    if !in_preview && removed_had_lift && !remaining_has_lift {
+        let orig_pts: Vec<[f64; 3]> = rec
+            .get("orig_cable_points")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(parse_vec3).collect())
+            .unwrap_or_default();
+        if orig_pts.len() >= 2 {
+            let route_kind = rec
+                .get("route_kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto_spline_3d")
+                .to_string();
+            let base_od = rec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(8.0);
+            let run_id = next_harness_run_id();
+            if rebuild_coaxial_parent_jacket_in_place(
+                hid,
+                rec,
+                &orig_pts,
+                &route_kind,
+                base_od,
+                run_id,
+                true,
+            ) {
+                if let Some(obj) = rec.as_object_mut() {
+                    obj.remove("orig_cable_points");
+                }
+                log_msg(
+                    Level::Info,
+                    &format!("[Harness-Sleeve] {hid} 피복 삭제 후 원본 케이블 높이로 복원 완료 (바닥 밀착)"),
+                );
+            }
+        }
+    }
     if !in_preview {
         save_harness_record_checked(hid, rec.clone(), in_preview)?;
     }
