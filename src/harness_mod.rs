@@ -5056,11 +5056,12 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                 let p_res = run_cmd(
                     "solid.pipe",
                     json!({
-                        "path": { "sketch": sk_ref, "curves": curves },
+                        "path_sketch": sk_ref,
+                        "path": curves,
                         "diameter": mm_expr(wire_od),
                         "operation": "new",
                         "body_name": bname,
-                        "name": bname
+                        "name": format!("{bname} Pipe")
                     }),
                 )?;
                 if let Some(fid) = p_res.get("feature").and_then(|v| v.as_u64()) {
@@ -6082,6 +6083,7 @@ fn is_harness_or_helper_body_name(name: &str) -> bool {
     name.starts_with("Harness_")
         || name.starts_with("WH_")
         || name.starts_with("VG95234_")
+        || name.starts_with("VG_")
         || name.starts_with("Flat_")
         || name.starts_with("H_R")
 }

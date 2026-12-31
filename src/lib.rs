@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.14.0, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.14.1, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.14.0");
+        assert_eq!(manifest["version"], "1.14.1");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -14752,6 +14752,9 @@ mod tests {
                     "solid.pipe" | "solid.extrude" => {
                         let id = { let mut n = nid.borrow_mut(); *n += 1; *n };
                         let bn = v["body_name"].as_str().unwrap_or("pipe").to_string();
+                        if cmd == "solid.pipe" {
+                            assert!(v.get("path_sketch").is_some(), "solid.pipe must pass path_sketch: {v}");
+                        }
                         cb.borrow_mut().push(bn.clone());
                         Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
                     }
