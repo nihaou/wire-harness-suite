@@ -14294,7 +14294,9 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                     Level::Warn,
                     "[Harness-Edit] SMLib 자가교차/꺾임 감지 → 제어점 부드럽게 완화 후 자동 재시도합니다.",
                 );
-                let sk_name2 = format!("Harness3D_R{run_id}_{tag}_EditFix");
+                let retry_run_id = next_harness_run_id();
+                run_id = retry_run_id;
+                let sk_name2 = format!("Harness3D_R{retry_run_id}_{tag}_EditFix");
                 let sk_res2 = run_cmd("sketch.create3d", json!({ "name": sk_name2 }))?;
                 let mut sk_ref2 = extract_scalar_sketch_ref(&sk_res2).unwrap_or_else(|| json!(sk_name2));
                 let pts_json2: Vec<Value> = pts.iter().map(|pt| json!([pt[0], pt[1], pt[2]])).collect();
@@ -14309,7 +14311,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                 sk_ref = sk_ref2.clone();
                 path_sketch = sk_ref2.clone();
                 let sk_label2 = value_to_label(&sk_ref2);
-                let req_body2 = format!("Harness_R{run_id}_{tag}_Sk{sk_label2}");
+                let req_body2 = format!("Harness_R{retry_run_id}_{tag}_Sk{sk_label2}");
                 build_nonstripped_cable_with_terminals_kind(
                     Some(PipePath::Sketch {
                         sketch: &sk_ref2,
@@ -14322,7 +14324,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                     if saved_auto_bend { req_r_mm } else { 0.0 },
                     true,
                     &req_body2,
-                    run_id,
+                    retry_run_id,
                     &tag,
                     bundle_od,
                     single_core_od,
@@ -14420,12 +14422,13 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
             vg.owned_sketches.clone(),
             json!(vg.shell_size),
         ),
-        None => (
+        None if is_vg95234_finish(&p.terminal_finish) => (
             vg_keep.start_bodies.clone(),
             vg_keep.start_features.clone(),
             vg_keep.start_sketches.clone(),
             old_rec.get("vg95234_start_shell").cloned().unwrap_or(Value::Null),
         ),
+        None => (Vec::new(), Vec::new(), Vec::new(), Value::Null),
     };
     let (final_vg_e_bodies, final_vg_e_feats, final_vg_e_sks, final_vg_e_shell) = match &rebuilt_vg_e {
         Some(vg) => (
@@ -14434,12 +14437,13 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
             vg.owned_sketches.clone(),
             json!(vg.shell_size),
         ),
-        None => (
+        None if is_vg95234_finish(new_e_fin_eff) => (
             vg_keep.end_bodies.clone(),
             vg_keep.end_features.clone(),
             vg_keep.end_sketches.clone(),
             old_rec.get("vg95234_end_shell").cloned().unwrap_or(Value::Null),
         ),
+        None => (Vec::new(), Vec::new(), Vec::new(), Value::Null),
     };
     for vb in final_vg_s_bodies.iter().chain(final_vg_e_bodies.iter()) {
         if !built.all_bodies.contains(vb) {

@@ -1,6 +1,6 @@
 [package]
 name = "wire-harness-suite"
-version = "1.10.4"
+version = "1.10.5"
 edition = "2021"
 description = "SolidCraft Unified Wire Harness, Polarity & VG95234 Connector Ports Suite"
 
