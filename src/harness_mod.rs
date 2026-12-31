@@ -503,10 +503,24 @@ struct EditHarnessParams {
     start_mount_face: Vec<Value>,
     #[serde(default)]
     start_term_offset_mm: f64,
+    #[serde(default = "default_auto")]
+    start_term_orient: String,
+    #[serde(default)]
+    start_term_angle_deg: f64,
+    #[serde(default)]
+    start_flip_face: bool,
     #[serde(default)]
     end_mount_face: Vec<Value>,
     #[serde(default)]
     end_term_offset_mm: f64,
+    #[serde(default = "default_auto")]
+    end_term_orient: String,
+    #[serde(default)]
+    end_term_angle_deg: f64,
+    #[serde(default)]
+    end_flip_face: bool,
+    #[serde(default = "default_true")]
+    auto_bend_radius: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -12374,6 +12388,27 @@ pub(crate) fn update_harness_dialog_fields(
                     set_saved(&mut patch, "end_term_offset_mm", json!(eo.clamp(-2000.0, 2000.0)));
                 }
             }
+            if let Some(s) = rec.get("start_term_orient").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                set_saved(&mut patch, "start_term_orient", json!(s));
+            }
+            if let Some(a) = rec.get("start_term_angle_deg").and_then(|v| v.as_f64()).filter(|v| v.is_finite()) {
+                set_saved(&mut patch, "start_term_angle_deg", json!(a));
+            }
+            if let Some(fl) = rec.get("start_flip_face").and_then(|v| v.as_bool()) {
+                set_saved(&mut patch, "start_flip_face", json!(fl));
+            }
+            if let Some(s) = rec.get("end_term_orient").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                set_saved(&mut patch, "end_term_orient", json!(s));
+            }
+            if let Some(a) = rec.get("end_term_angle_deg").and_then(|v| v.as_f64()).filter(|v| v.is_finite()) {
+                set_saved(&mut patch, "end_term_angle_deg", json!(a));
+            }
+            if let Some(fl) = rec.get("end_flip_face").and_then(|v| v.as_bool()) {
+                set_saved(&mut patch, "end_flip_face", json!(fl));
+            }
+            if let Some(ab) = rec.get("auto_bend_radius").and_then(|v| v.as_bool()) {
+                set_saved(&mut patch, "auto_bend_radius", json!(ab));
+            }
         }
     } else if let Some((hid, rec)) = resolved_pol {
         let summary = format_polarity_summary(&hid, &rec);
@@ -13283,8 +13318,22 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         old_e_off_mm
     };
 
-    let saved_start_exit_pre = old_rec.get("start_exit_dir").and_then(parse_vec3).and_then(vec_norm);
-    let saved_end_exit_pre = old_rec.get("end_exit_dir").and_then(parse_vec3).and_then(vec_norm);
+    let old_s_angle_deg = old_rec.get("start_term_angle_deg").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).unwrap_or(0.0);
+    let old_e_angle_deg = old_rec.get("end_term_angle_deg").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).unwrap_or(0.0);
+    let old_s_flip = old_rec.get("start_flip_face").and_then(|v| v.as_bool()).unwrap_or(false);
+    let old_e_flip = old_rec.get("end_flip_face").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut saved_start_exit_pre = old_rec.get("start_exit_dir").and_then(parse_vec3).and_then(vec_norm);
+    let mut saved_end_exit_pre = old_rec.get("end_exit_dir").and_then(parse_vec3).and_then(vec_norm);
+    if (p.start_term_angle_deg - old_s_angle_deg).abs() > 1e-4 {
+        if let (Some(ex), Some(nf)) = (saved_start_exit_pre, old_rec.get("start_face_normal").and_then(parse_vec3).and_then(vec_norm)) {
+            saved_start_exit_pre = vec_norm(rotate_vec_around_unit_axis(ex, nf, p.start_term_angle_deg - old_s_angle_deg));
+        }
+    }
+    if (p.end_term_angle_deg - old_e_angle_deg).abs() > 1e-4 {
+        if let (Some(ex), Some(nf)) = (saved_end_exit_pre, old_rec.get("end_face_normal").and_then(parse_vec3).and_then(vec_norm)) {
+            saved_end_exit_pre = vec_norm(rotate_vec_around_unit_axis(ex, nf, p.end_term_angle_deg - old_e_angle_deg));
+        }
+    }
 
     let (new_s_anchor, resolved_s_mount_pt, resolved_s_nf) = recompute_end_mount(
         base_pts[0],
@@ -13323,6 +13372,16 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         new_area_sq,
         &mut edit_ctx,
     );
+    let resolved_s_nf = if p.start_flip_face != old_s_flip {
+        resolved_s_nf.map(|n| vec_scale(n, -1.0))
+    } else {
+        resolved_s_nf
+    };
+    let resolved_e_nf = if p.end_flip_face != old_e_flip {
+        resolved_e_nf.map(|n| vec_scale(n, -1.0))
+    } else {
+        resolved_e_nf
+    };
     let mount_anchor_changed = dist3(base_pts[0], new_s_anchor) > 0.02
         || dist3(base_pts[last_bp_idx], new_e_anchor) > 0.02;
     base_pts[0] = new_s_anchor;
@@ -14191,10 +14250,13 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "end_term_offset_mm": new_e_off_mm,
         "start_exit_dir": saved_start_exit,
         "end_exit_dir": saved_end_exit,
-        "start_term_orient": old_rec.get("start_term_orient").cloned().unwrap_or_else(|| json!("auto")),
-        "end_term_orient": old_rec.get("end_term_orient").cloned().unwrap_or_else(|| json!("auto")),
-        "start_term_angle_deg": old_rec.get("start_term_angle_deg").cloned().unwrap_or_else(|| json!(0.0)),
-        "end_term_angle_deg": old_rec.get("end_term_angle_deg").cloned().unwrap_or_else(|| json!(0.0)),
+        "start_term_orient": p.start_term_orient,
+        "end_term_orient": p.end_term_orient,
+        "start_term_angle_deg": p.start_term_angle_deg,
+        "end_term_angle_deg": p.end_term_angle_deg,
+        "start_flip_face": p.start_flip_face,
+        "end_flip_face": p.end_flip_face,
+        "auto_bend_radius": p.auto_bend_radius,
         "vg95234_start_shell": old_rec.get("vg95234_start_shell").cloned().unwrap_or(Value::Null),
         "vg95234_end_shell": old_rec.get("vg95234_end_shell").cloned().unwrap_or(Value::Null),
         "vg_start_bodies": vg_keep.start_bodies,

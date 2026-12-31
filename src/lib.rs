@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.9.0, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.9.1, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.9.0");
+        assert_eq!(manifest["version"], "1.9.1");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -14441,5 +14441,38 @@ mod tests {
             "crossing center at x=30 must rise cleanly above grey wire top (got z={:.2})",
             pts[2][2]
         );
+    }
+
+    #[test]
+    fn test_v191_clean_section_names_and_edit_harness_full_options() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let entries = manifest["runtime"]["entries"].as_array().unwrap();
+        let auto_e = entries.iter().find(|e| e["name"] == "auto-spline-harness").unwrap();
+        for (_k, v) in auto_e["input_schema"]["properties"].as_object().unwrap() {
+            if let Some(sec) = v.get("x-solidcraft-section").and_then(|s| s.as_str()) {
+                assert!(
+                    !sec.starts_with("1.") && !sec.starts_with("2.") && !sec.starts_with("3.")
+                        && !sec.starts_with("4.") && !sec.starts_with("5.") && !sec.starts_with("6."),
+                    "auto-spline-harness section must not use hard-coded numbers that leave gaps: {sec}"
+                );
+            }
+        }
+        let edit_props = entries
+            .iter()
+            .find(|e| e["name"] == "edit-harness")
+            .unwrap()["input_schema"]["properties"]
+            .as_object()
+            .unwrap();
+        for k in [
+            "start_term_orient",
+            "start_term_angle_deg",
+            "start_flip_face",
+            "end_term_orient",
+            "end_term_angle_deg",
+            "end_flip_face",
+            "auto_bend_radius",
+        ] {
+            assert!(edit_props.contains_key(k), "edit-harness must expose `{k}`");
+        }
     }
 }
