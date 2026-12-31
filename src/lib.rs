@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.7.1, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.7.2, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.7.1");
+        assert_eq!(manifest["version"], "1.7.2");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -13595,5 +13595,109 @@ mod tests {
         // end_mount_point base = 12 - 2 = 10 -> new = 10 + (-3) = 7.0
         let emp_z = rec["end_mount_point"][2].as_f64().unwrap();
         assert!((emp_z - 7.0).abs() < 1e-4, "expected end_mount_point z=7.0, got {emp_z}");
+    }
+
+    #[test]
+    fn test_v172_corrugated_loom_auto_floor_height_lift() {
+        let run_case = |obs_mode: &str, auto_lift: bool| -> (Value, Vec<f64>) {
+            let z_seen: Rc<RefCell<Vec<f64>>> = Rc::new(RefCell::new(Vec::new()));
+            let zs = z_seen.clone();
+            let next_id = Rc::new(RefCell::new(9800u64));
+            let nid = next_id.clone();
+            let doc = json!({
+                "document": {
+                    "harnesses": {
+                        "H_R1": {
+                            "harness_id": "H_R1",
+                            "run_id": 1,
+                            "wire_spec": "kiv_1.5sq",
+                            "wire_count": 1,
+                            "bundle_od_mm": 3.0,
+                            "measured_length_mm": 100.0,
+                            "obstacle_mode": obs_mode,
+                            "gravity_dir": "nz",
+                            "route_kind": "auto_spline_3d",
+                            "points": [[0.0, 0.0, 11.5], [50.0, 0.0, 11.5], [100.0, 0.0, 11.5]],
+                            "cable_points": [[0.0, 0.0, 11.5], [50.0, 0.0, 11.5], [100.0, 0.0, 11.5]],
+                            "sleeves": []
+                        }
+                    }
+                }
+            });
+            let (r, _) = host::with_mock_host(
+                move |cmd, args| {
+                    let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                    match cmd {
+                        "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                        "storage.get" => Ok(doc.to_string()),
+                        "storage.patch" => Ok(json!({ "ok": true }).to_string()),
+                        "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                        "sketch.create3d" | "sketch.create" => {
+                            let id = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                            Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                        }
+                        "sketch.spline3d" | "sketch.line3d" => {
+                            if let Some(arr) = v["points"].as_array() {
+                                for pt in arr {
+                                    if let Some(z) = pt.get(2).and_then(|x| x.as_f64()) {
+                                        zs.borrow_mut().push(z);
+                                    }
+                                }
+                            }
+                            Ok(json!({ "curves": ["w1"] }).to_string())
+                        }
+                        "sketch.circle.center" | "sketch.line" => Ok(json!({ "curves": ["w1"] }).to_string()),
+                        "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                        "solid.pipe" | "solid.revolve" => {
+                            let fid = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                            let bn = v["body_name"].as_str().unwrap_or("b");
+                            Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
+                        }
+                        _ => Ok(json!({ "ok": true }).to_string()),
+                    }
+                },
+                || {
+                    execute_entry(
+                        "add-sleeve-cover",
+                        &json!({
+                            "action": "add",
+                            "harness_id": "H_R1",
+                            "sleeve_kind": "corrugated_loom",
+                            "corrugated_spec": "col_7",
+                            "start_pct": 10.0,
+                            "end_pct": 90.0,
+                            "auto_adjust_floor_height": auto_lift,
+                            "include_ties_on_sleeve": false
+                        })
+                        .to_string(),
+                    )
+                },
+            );
+            let out: Value = serde_json::from_str(&r.expect("corrugated_loom must succeed")).unwrap();
+            let captured = z_seen.borrow().clone();
+            (out, captured)
+        };
+
+        // 1) gravity_flush + auto_adjust_floor_height=true: lift = (10.7 - 3.0) / 2 = 3.85mm -> z = 11.5 + 3.85 = 15.35mm
+        let (out_on, zs_on) = run_case("gravity_flush", true);
+        let lift_on = out_on["floor_lift_mm"].as_f64().unwrap();
+        assert!((lift_on - 3.85).abs() < 0.05, "expected lift ~3.85mm, got {lift_on}");
+        assert!(
+            !zs_on.is_empty() && zs_on.iter().all(|&z| (z - 15.35).abs() < 0.1),
+            "expected lifted z ~15.35mm, got {:?}",
+            &zs_on[..zs_on.len().min(5)]
+        );
+
+        // 2) ignore_gravity: NEVER lifts even when auto_adjust_floor_height=true
+        let (out_ig, zs_ig) = run_case("ignore_gravity", true);
+        assert_eq!(out_ig["floor_lift_mm"], json!(0.0));
+        assert!(
+            !zs_ig.is_empty() && zs_ig.iter().all(|&z| (z - 11.5).abs() < 0.05),
+            "ignore_gravity must keep z=11.5mm"
+        );
+
+        // 3) auto_adjust_floor_height=false: NEVER lifts
+        let (out_off, _) = run_case("gravity_flush", false);
+        assert_eq!(out_off["floor_lift_mm"], json!(0.0));
     }
 }

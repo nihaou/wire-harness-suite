@@ -55,6 +55,9 @@ struct AddSleeveParams {
     /// 파이프형 피복(열수축/편조/주름관/테이프/마커) 적용 시 케이블타이 동시 생성 여부 (기본 false)
     #[serde(default)]
     include_ties_on_sleeve: bool,
+    /// 중력 안착(gravity_flush) 하네스에 주름관·두꺼운 피복 적용 시 바닥 파고듦 방지를 위해 자동 상승 보정 (기본 true)
+    #[serde(default = "default_true_sleeve")]
+    auto_adjust_floor_height: bool,
     /// 타이/스팟테이프 배치 방식: "pitch"(간격 자동) | "count"(개수 직접 지정)
     #[serde(default = "default_tie_layout")]
     tie_layout_mode: String,
@@ -1714,6 +1717,7 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
             "start_pct",
             "end_pct",
             "wall_thickness_mm",
+            "auto_adjust_floor_height",
             "include_ties_on_sleeve",
             "tie_layout_mode",
             "add_ties_pitch_mm",
@@ -2357,7 +2361,7 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
     let s0 = total_len * (lo_pct / 100.0);
     let s1 = total_len * (hi_pct / 100.0);
     let is_full_span = lo_pct <= 0.5 && hi_pct >= 99.5;
-    let (span_pts, use_ctrl_spline) = if is_full_span && route_kind != "polyline_fillet" {
+    let (mut span_pts, use_ctrl_spline) = if is_full_span && route_kind != "polyline_fillet" {
         // 전체 구간(0%~100%)은 실제 전선(CableSk)의 원본 곡선 제어점을 100% 그대로 복제 (0.000mm 완전 동축)
         (pts.clone(), route_kind == "control_spline_3d" && pts.len() >= 3)
     } else {
@@ -2396,6 +2400,44 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
         wall = cwall;
         corr_pitch_eff = cp_eff;
     }
+
+    // v1.7.2: 중력 자연 안착(gravity_flush) 하네스에 주름관/두꺼운 피복 적용 시
+    // 외경 증가분((sleeve_od - base_od) / 2)만큼 -중력 방향으로 자동 상승시켜 바닥 파고듦 방지
+    let obs_mode_rec = rec
+        .get("obstacle_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("avoid_only");
+    let grav_dir_rec = rec
+        .get("gravity_dir")
+        .and_then(|v| v.as_str())
+        .unwrap_or("nz");
+    let floor_lift_mm = if p.auto_adjust_floor_height
+        && obs_mode_rec == "gravity_flush"
+        && is_pipe_sleeve_kind(&p.sleeve_kind)
+        && sleeve_od > base_od + 0.15
+    {
+        let lift = ((sleeve_od - base_od) * 0.5).clamp(0.0, 100.0);
+        let up = match grav_dir_rec {
+            "pz" => [0.0, 0.0, -1.0],
+            "ny" => [0.0, 1.0, 0.0],
+            "py" => [0.0, -1.0, 0.0],
+            "nx" => [1.0, 0.0, 0.0],
+            "px" => [-1.0, 0.0, 0.0],
+            _ => [0.0, 0.0, 1.0],
+        };
+        for pt in &mut span_pts {
+            *pt = vec_add(*pt, vec_scale(up, lift));
+        }
+        log_msg(
+            Level::Info,
+            &format!(
+                "[Harness-Sleeve] 바닥면 자동 높이 보정(+{lift:.2}mm, 방향={grav_dir_rec}): 외경 Ø{sleeve_od:.1}mm vs 심선 Ø{base_od:.1}mm"
+            ),
+        );
+        (lift * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
     let (tag, default_color_hex, label_ko) = sleeve_style(&p.sleeve_kind);
     let color_hex = crate::specs::resolve_swatch_color_hex(&p.sleeve_color).unwrap_or(default_color_hex);
     let run_id = next_harness_run_id();
@@ -2838,7 +2880,9 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             "corrugated_spec": if p.sleeve_kind == "corrugated_loom" { corr_spec_eff.clone() } else { p.corrugated_spec.clone() },
             "corrugated_od_mm": p.corrugated_od_mm,
             "corrugated_pitch_mm": p.corrugated_pitch_mm,
-            "valley_od_mm": pipe_od
+            "valley_od_mm": pipe_od,
+            "floor_lift_mm": floor_lift_mm,
+            "auto_adjust_floor_height": p.auto_adjust_floor_height
         }));
         rec["all_bodies"] = json!(all_bodies);
         rec["owned_features"] = json!(owned_feats);
@@ -2876,6 +2920,7 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
         "sleeve_body": sleeve_body,
         "sleeve_kind": p.sleeve_kind,
         "sleeve_od_mm": sleeve_od,
+        "floor_lift_mm": floor_lift_mm,
         "start_mm": s0,
         "end_mm": s1,
         "length_mm": s1 - s0,
