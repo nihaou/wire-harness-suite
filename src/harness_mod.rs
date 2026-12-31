@@ -6205,6 +6205,27 @@ pub(crate) fn collect_other_harness_body_names(exclude_bodies: &HashSet<&str>) -
                 || bn.starts_with("WH_Marker")
                 || bn.contains("_Marker")
                 || bn.ends_with("_Helper")
+                || bn.contains("_Rib")
+                || bn.contains("_Boot")
+                || bn.contains("_Pin")
+                || bn.contains("_Bore")
+                || bn.contains("_Shroud")
+                || bn.contains("_Nose")
+                || bn.contains("_Flange")
+                || bn.contains("_Latch")
+                || bn.contains("_Seal")
+                || bn.contains("_JOR")
+                || bn.contains("_JOY")
+                || bn.contains("_JOP")
+                || bn.contains("_Brl")
+                || bn.contains("_Ins")
+                || bn.contains("_Hex")
+                || bn.contains("_Knurl")
+                || bn.contains("_Face")
+                || bn.contains("_Cap")
+                || bn.contains("_Shell")
+                || bn.contains("_Hood")
+                || bn.contains("_Gland")
             {
                 continue;
             }
@@ -6212,7 +6233,7 @@ pub(crate) fn collect_other_harness_body_names(exclude_bodies: &HashSet<&str>) -
                 && !out.iter().any(|x| x == bn)
             {
                 out.push(bn.to_string());
-                if out.len() >= 16 {
+                if out.len() >= 6 {
                     break;
                 }
             }

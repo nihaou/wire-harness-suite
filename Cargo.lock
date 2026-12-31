@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "wire-harness-suite"
-version = "1.15.1"
+version = "1.15.2"
 dependencies = [
  "serde",
  "serde_json",
