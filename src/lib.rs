@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.8.2, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.8.3, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.8.2");
+        assert_eq!(manifest["version"], "1.8.3");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -2529,7 +2529,7 @@ mod tests {
                     "solid.pipe" | "solid.extrude" | "solid.revolve" => Ok(json!({ "feature": 860, "created_bodies": [v["body_name"]] }).to_string()),
                     "appearance.assign" => Ok(json!({ "ok": true }).to_string()),
                     "browser.visibility" => Ok(json!({ "visible": false }).to_string()),
-                    "browser.group" | "browser.ungroup" => Ok(json!({ "ok": true }).to_string()),
+                    "browser.group" | "browser.ungroup" | "timeline.group" | "timeline.ungroup" => Ok(json!({ "ok": true }).to_string()),
                     "storage.patch" => Ok(json!({ "ok": true }).to_string()),
                     other => panic!("unexpected cmd in sleeve: {other}"),
                 }
@@ -6146,7 +6146,7 @@ mod tests {
                             Ok(json!({ "feature": 701, "created_bodies": [v["body_name"]] }).to_string())
                         }
                     }
-                    "appearance.assign" | "browser.visibility" | "browser.group" | "browser.ungroup" | "storage.patch" => {
+                    "appearance.assign" | "browser.visibility" | "browser.group" | "browser.ungroup" | "timeline.group" | "timeline.ungroup" | "storage.patch" => {
                         Ok(json!({ "ok": true }).to_string())
                     }
                     other => panic!("unexpected cmd: {other}"),
@@ -6283,7 +6283,7 @@ mod tests {
                         }
                         Ok(json!({ "ok": true }).to_string())
                     }
-                    "solid.remove" | "appearance.assign" | "browser.visibility" | "browser.group" | "browser.ungroup" => Ok(json!({ "ok": true }).to_string()),
+                    "solid.remove" | "appearance.assign" | "browser.visibility" | "browser.group" | "browser.ungroup" | "timeline.group" | "timeline.ungroup" => Ok(json!({ "ok": true }).to_string()),
                     other => panic!("unexpected cmd in v1.0.8 sleeve test: {other}"),
                 }
             },
@@ -14065,6 +14065,8 @@ mod tests {
         let ro = rev_ops.clone();
         let group_calls: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let gc = group_calls.clone();
+        let tl_group_calls: Rc<RefCell<Vec<(String, usize)>>> = Rc::new(RefCell::new(Vec::new()));
+        let tgc = tl_group_calls.clone();
         let next_id = Rc::new(RefCell::new(10500u64));
         let nid = next_id.clone();
         let doc = json!({
@@ -14123,6 +14125,12 @@ mod tests {
                         gc.borrow_mut().push(v["name"].as_str().unwrap_or("").to_string());
                         Ok(json!({ "group": 321 }).to_string())
                     }
+                    "timeline.group" => {
+                        let nm = v["name"].as_str().unwrap_or("").to_string();
+                        let cnt = v["features"].as_array().map(|a| a.len()).unwrap_or(0);
+                        tgc.borrow_mut().push((nm, cnt));
+                        Ok(json!({ "group": 654 }).to_string())
+                    }
                     _ => Ok(json!({ "ok": true }).to_string()),
                 }
             },
@@ -14152,6 +14160,11 @@ mod tests {
             group_calls.borrow().iter().any(|g| g.contains("_Loom_")),
             "v1.8.1 corrugated loom ribs MUST be grouped in 1 browser.group folder, got {:?}",
             group_calls.borrow()
+        );
+        assert!(
+            tl_group_calls.borrow().iter().any(|(g, cnt)| g.contains("H_R1") && *cnt >= 10),
+            "v1.8.3 corrugated loom MUST be grouped in 1 timeline.group folder (피처 트리 + 기록), got {:?}",
+            tl_group_calls.borrow()
         );
     }
 

@@ -1501,9 +1501,12 @@ fn remove_sleeve_entries(
         }
     }
 
-    // v1.8.1: 삭제되는 피복의 브라우저 그룹 폴더(있다면)를 먼저 해제해 잔여 빈 폴더 방지
+    // v1.8.3: 삭제되는 피복의 브라우저/타임라인 그룹 폴더(있다면)를 먼저 해제해 잔여 빈 폴더 방지
     for (i, sl) in sleeves.iter().enumerate() {
         if rm_set.contains(&i) {
+            if let Some(tg) = sl.get("timeline_group").and_then(|v| v.as_u64()) {
+                let _ = run_cmd("timeline.ungroup", json!({ "groups": [tg] }));
+            }
             if let Some(gid) = sl.get("body_group").and_then(|v| v.as_u64()) {
                 let _ = run_cmd("browser.ungroup", json!({ "group": gid }));
             }
@@ -3350,9 +3353,15 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
 
     // 부모 하네스 레코드에 피복 정보·바디·피처 병합 (삭제 및 BOM 자동 연동)
     if !in_preview {
-        // v1.8.1: 리브/타이 등 바디가 4개 이상인 피복(주름관 등)은 browser.group 단일 폴더로 깔끔하게 묶기
+        // v1.8.3: 리브/타이 등 바디가 4개 이상인 피복은 browser.group 단일 폴더로 묶고,
+        //         피처가 2개 이상인 모든 보호피복은 timeline.group으로 피처 트리·기록(타임라인)도 단일 폴더로 묶기
         let sleeve_body_group = if new_bodies.len() >= 4 {
             crate::harness_mod::group_harness_bodies(&sleeve_body, &new_bodies, in_preview)
+        } else {
+            None
+        };
+        let sleeve_timeline_group = if new_feats.len() >= 2 {
+            group_harness_timeline(&format!("{hid} · {label_ko}"), &new_feats, in_preview)
         } else {
             None
         };
@@ -3393,6 +3402,7 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             "color": p.sleeve_color,
             "body": sleeve_body,
             "body_group": sleeve_body_group,
+            "timeline_group": sleeve_timeline_group,
             "bodies": new_bodies,
             "features": new_feats,
             "sketches": new_sketches,

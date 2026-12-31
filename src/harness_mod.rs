@@ -4351,6 +4351,15 @@ fn cleanup_old_harness_ex(
             let _ = run_cmd("timeline.ungroup", json!({ "groups": [old_tgroup] }));
         }
     }
+    if let Some(sleeves) = old_rec.get("sleeves").and_then(|v| v.as_array()) {
+        for sl in sleeves {
+            if let Some(tg) = sl.get("timeline_group").and_then(|v| v.as_u64()) {
+                if existing_timeline_folder_ids.contains(&tg) {
+                    let _ = run_cmd("timeline.ungroup", json!({ "groups": [tg] }));
+                }
+            }
+        }
+    }
 
     let mut deleted_any = false;
     let mut deleted_feature_count = 0usize;
@@ -4372,6 +4381,13 @@ fn cleanup_old_harness_ex(
     // 이전 바디 폴더가 아직 존재하면 안전하게 그룹 해제 (수동 삭제 시 트랜잭션 오염 방지)
     if let Some(old_gid) = old_rec.get("body_group").and_then(|v| v.as_u64()) {
         ungroup_if_exists(old_gid);
+    }
+    if let Some(sleeves) = old_rec.get("sleeves").and_then(|v| v.as_array()) {
+        for sl in sleeves {
+            if let Some(gid) = sl.get("body_group").and_then(|v| v.as_u64()) {
+                ungroup_if_exists(gid);
+            }
+        }
     }
 
     // 3) timeline.delete 이후에도 남아 있는 구 바디(예: 사용자 스케치 위 직접 파이프나 구버전/극성 레코드)만 solid.remove 폴백
