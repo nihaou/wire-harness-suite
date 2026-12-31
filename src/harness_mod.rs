@@ -13434,13 +13434,17 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     } else {
         resolved_e_nf
     };
-    // v1.10.6: 내장 7종 커넥터로 변경 시 이전 링단자 등의 수평 진출 방향을 버리고 부착면 법선(+nf)으로 수직 직립!
-    if crate::specs::is_builtin_connector_finish(&p.terminal_finish) {
+    // v1.11.0: 핀단자·압축페룰·내장 7종 커넥터로 변경 시 이전 수평 방향을 버리고 부착면 법선(+nf)으로 수직 직립!
+    if matches!(p.terminal_finish.as_str(), "pin_terminal" | "ferrule")
+        || crate::specs::is_builtin_connector_finish(&p.terminal_finish)
+    {
         if let Some(nf) = resolved_s_nf.and_then(vec_norm) {
             saved_start_exit_pre = Some(nf);
         }
     }
-    if crate::specs::is_builtin_connector_finish(new_e_fin_eff) {
+    if matches!(new_e_fin_eff, "pin_terminal" | "ferrule")
+        || crate::specs::is_builtin_connector_finish(new_e_fin_eff)
+    {
         if let Some(nf) = resolved_e_nf.and_then(vec_norm) {
             saved_end_exit_pre = Some(nf);
         }
@@ -13537,10 +13541,44 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
             }
         }
     }
-    let mount_anchor_changed = dist3(base_pts[0], new_s_anchor) > 0.02
-        || dist3(base_pts[last_bp_idx], new_e_anchor) > 0.02;
-    base_pts[0] = new_s_anchor;
-    base_pts[last_bp_idx] = new_e_anchor;
+    // v1.11.0: VG95234 → 비-VG(내장 7종 커넥터·핀단자·페룰·링단자) 전환 시,
+    // 높은 vg.port_pt 대신 실제 장착면(resolved_mount_pt) 기준으로 앵커를 재정렬해 공중 루프 원천 차단!
+    let mut base_s_pt = new_s_anchor;
+    let mut base_e_pt = new_e_anchor;
+    if is_vg95234_finish(old_s_fin_raw) && !is_vg95234_finish(&p.terminal_finish) {
+        if let (Some(pm), Some(nf)) = (resolved_s_mount_pt, resolved_s_nf.and_then(vec_norm)) {
+            base_s_pt = if crate::specs::is_builtin_connector_finish(&p.terminal_finish) {
+                let (front_mm, _) = crate::specs::builtin_connector_profile_mm(&p.terminal_finish);
+                vec_add(pm, vec_scale(nf, front_mm))
+            } else if p.terminal_finish == "pin_terminal" {
+                let sp = resolve_jop_pin_spec(new_area_sq, new_term_od);
+                vec_sub(pm, vec_scale(nf, sp.pin_len_f_mm))
+            } else if p.terminal_finish == "ferrule" {
+                vec_sub(pm, vec_scale(nf, p.terminal_length_mm.clamp(2.0, 50.0)))
+            } else {
+                pm
+            };
+        }
+    }
+    if is_vg95234_finish(old_e_fin_eff) && !is_vg95234_finish(new_e_fin_eff) {
+        if let (Some(pm), Some(nf)) = (resolved_e_mount_pt, resolved_e_nf.and_then(vec_norm)) {
+            base_e_pt = if crate::specs::is_builtin_connector_finish(new_e_fin_eff) {
+                let (front_mm, _) = crate::specs::builtin_connector_profile_mm(new_e_fin_eff);
+                vec_add(pm, vec_scale(nf, front_mm))
+            } else if new_e_fin_eff == "pin_terminal" {
+                let sp = resolve_jop_pin_spec(new_area_sq, new_term_od);
+                vec_sub(pm, vec_scale(nf, sp.pin_len_f_mm))
+            } else if new_e_fin_eff == "ferrule" {
+                vec_sub(pm, vec_scale(nf, p.terminal_length_mm.clamp(2.0, 50.0)))
+            } else {
+                pm
+            };
+        }
+    }
+    let mount_anchor_changed = dist3(base_pts[0], base_s_pt) > 0.02
+        || dist3(base_pts[last_bp_idx], base_e_pt) > 0.02;
+    base_pts[0] = base_s_pt;
+    base_pts[last_bp_idx] = base_e_pt;
 
     // v1.10.3: 수정 창(edit-harness)에서 VG95234 부트 방향·각도·면반전·타입을 바꾸면
     // 새 각도로 커넥터를 재생성하고, Create-Then-Delete로 기존 커넥터를 안전하게 교체!

@@ -210,9 +210,9 @@ pub(crate) fn resolve_terminal_axis(
             });
         }
     }
-    if crate::specs::is_builtin_connector_finish(finish) {
+    if matches!(finish, "pin_terminal" | "ferrule") || crate::specs::is_builtin_connector_finish(finish) {
         if let Some(nf) = face_nrm.and_then(vec_norm) {
-            // v1.10.6: 내장 7종 커넥터는 부착면이 있으면 기존 수평 방향과 무관하게 항상 법선(+nf)에 수직 직립!
+            // v1.11.0: 핀단자·압축페룰·내장 7종 커넥터는 부착면이 있으면 기존 수평 방향과 무관하게 항상 법선(+nf)에 수직 직립!
             return vec_scale(nf, -1.0);
         }
     }
@@ -2069,6 +2069,8 @@ struct PlannedLugPlate {
     neck_len: f64,
     neck_half_w: f64,
     thickness: f64,
+    /// v1.11.0: 실제 3D 커넥터 단면 압출용 옵션 (다각형 2D 점들, 색상 HEX)
+    custom_poly: Option<(Vec<[f64; 2]>, &'static str)>,
 }
 
 pub(crate) struct StrippedCoresOutput {
@@ -2204,6 +2206,7 @@ fn plan_jeono_terminal_at_tip(
                 neck_len,
                 neck_half_w,
                 thickness: spec.plate_t_mm,
+                custom_poly: None,
             });
         }
         "pin_terminal" => {
@@ -2254,53 +2257,97 @@ fn plan_jeono_terminal_at_tip(
         | "conn_dsub"
         | "conn_anderson"
         | "conn_superseal" => {
-            // v1.10.0: 내장 7종 커넥터 다단 3D 파라메트릭 바디 (전선 외경 비례, 즉시 생성 & 1:1 미리보기)
+            // v1.11.0: 내장 7종 커넥터 실제 3D 단면 스케치 압출(solid.extrude) + 정밀 축 정렬
+            // (XT60 D형, D-Sub 사다리꼴 플랜지, Molex/JST 사각+걸쇠, 앤더슨 듀얼 사각, Superseal 타원 방수, M12 육각 너트)
             let d = single_core_od_mm.max(1.8);
-            let t_c = eff_t_out;
-            // (접미사, 시작오프셋, 끝오프셋, 외경, 색상HEX)
-            let segs: Vec<(&'static str, f64, f64, f64, &'static str)> = match finish {
-                "conn_m12" => vec![
-                    ("M12_Boot", -18.0, -9.0, (d + 3.8).max(7.2), "#1f2937"),
-                    ("M12_Body", -9.5, -1.5, (d + 7.5).max(12.0), "#b8c0c8"),
-                    ("M12_Nut", -1.5, 3.5, (d + 9.0).max(14.0), "#94a3b8"),
-                    ("M12_Tip", 3.5, 7.5, (d + 6.5).max(10.5), "#111827"),
-                ],
-                "conn_molex" => vec![
-                    ("Molex_Boot", -14.0, -8.5, (d + 2.8).max(5.5), "#9ca3af"),
-                    ("Molex_Hsg", -8.5, 5.5, (d + 6.2).max(10.2), "#e5e7eb"),
-                    ("Molex_Latch", 0.5, 4.5, (d + 7.2).max(11.4), "#d1d5db"),
-                ],
-                "conn_jst" => vec![
-                    ("JST_Hsg", -8.0, 3.0, (d + 4.0).max(6.8), "#f3f4f6"),
-                    ("JST_Col", 2.5, 5.0, (d + 4.8).max(7.6), "#d1d5db"),
-                ],
-                "conn_xt60" => vec![
-                    ("XT60_Cap", -15.0, -8.0, (d + 4.5).max(8.2), "#1f2937"),
-                    ("XT60_Body", -8.0, 6.0, (d + 9.0).max(14.5), "#eab308"),
-                    ("XT60_Pin", 5.5, 8.0, (d + 7.0).max(11.5), "#f59e0b"),
-                ],
-                "conn_dsub" => vec![
-                    ("DSub_Hood", -18.0, -4.0, (d + 8.5).max(13.5), "#1f2937"),
-                    ("DSub_Shell", -4.0, 3.0, (d + 11.5).max(17.5), "#9ca3af"),
-                    ("DSub_Col", 3.0, 5.5, (d + 9.5).max(14.5), "#cbd5e1"),
-                ],
-                "conn_anderson" => vec![
-                    ("And_Red", -13.0, -1.0, (d + 6.0).max(10.5), "#dc2626"),
-                    ("And_Blk", -1.5, 7.5, (d + 6.0).max(10.5), "#1f2937"),
-                    ("And_Tip", 7.0, 9.0, (d + 4.8).max(8.5), "#cbd5e1"),
-                ],
-                "conn_superseal" => vec![
-                    ("SS_Lock", -16.0, -10.5, (d + 3.8).max(7.0), "#ea580c"),
-                    ("SS_Body", -10.5, 4.5, (d + 7.2).max(12.2), "#1f2937"),
-                    ("SS_Seal", 2.0, 5.5, (d + 8.2).max(13.2), "#eab308"),
-                ],
-                _ => Vec::new(),
+            let t_c = eff_t_out; // 전선 -> 커넥터 앞단 팁 방향 단위 벡터
+            let ref_up = if t_c[0].abs() < 0.8 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            let x_ax = vec_norm(vec_cross(ref_up, t_c)).unwrap_or([1.0, 0.0, 0.0]);
+            let y_ax = vec_norm(vec_cross(t_c, x_ax)).unwrap_or([0.0, 1.0, 0.0]);
+
+            let make_rect = |w: f64, h: f64, cy: f64| -> Vec<[f64; 2]> {
+                let hw = w * 0.5;
+                let hh = h * 0.5;
+                vec![[-hw, cy - hh], [hw, cy - hh], [hw, cy + hh], [-hw, cy + hh]]
             };
-            for (suf, s0, s1, seg_od, hex) in segs {
+            let make_chamfer_rect = |w: f64, h: f64, c: f64| -> Vec<[f64; 2]> {
+                let hw = w * 0.5;
+                let hh = h * 0.5;
+                let cc = c.min(hw * 0.45).min(hh * 0.45);
+                vec![
+                    [-hw + cc, -hh], [hw - cc, -hh],
+                    [hw, -hh + cc], [hw, hh - cc],
+                    [hw - cc, hh], [-hw + cc, hh],
+                    [-hw, hh - cc], [-hw, -hh + cc],
+                ]
+            };
+            let make_hex = |r_af: f64| -> Vec<[f64; 2]> {
+                let r = r_af / 0.866_025_4;
+                (0..6).map(|k| {
+                    let a = (k as f64) * std::f64::consts::FRAC_PI_3;
+                    [r * a.cos(), r * a.sin()]
+                }).collect()
+            };
+            let make_xt60_d = |w: f64, h: f64| -> Vec<[f64; 2]> {
+                // 시그니처 XT60 D-프로파일: 왼쪽 사각, 오른쪽 2모서리 큰 챔퍼
+                let hw = w * 0.5;
+                let hh = h * 0.5;
+                let ch = hh * 0.55;
+                vec![
+                    [-hw, -hh], [hw - ch, -hh],
+                    [hw, -hh + ch], [hw, hh - ch],
+                    [hw - ch, hh], [-hw, hh],
+                ]
+            };
+            let make_dsub_trap = |w: f64, h: f64| -> Vec<[f64; 2]> {
+                // 실제 D-Sub 사다리꼴 플랜지 쉘 (좌우 마운팅 귀 느낌 포함)
+                let hw = w * 0.5;
+                let hh = h * 0.5;
+                let wt = hw * 0.78;
+                let wb = hw * 0.66;
+                vec![[-wt, hh], [wt, hh], [hw, 0.0], [wb, -hh], [-wb, -hh], [-hw, 0.0]]
+            };
+            let make_stadium = |w: f64, h: f64| -> Vec<[f64; 2]> {
+                let r = h * 0.5;
+                let straight = (w * 0.5 - r).max(0.4);
+                let mut pts = Vec::with_capacity(18);
+                for k in 0..=8 {
+                    let a = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * (k as f64) / 8.0;
+                    pts.push([straight + r * a.cos(), r * a.sin()]);
+                }
+                for k in 0..=8 {
+                    let a = std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * (k as f64) / 8.0;
+                    pts.push([-straight + r * a.cos(), r * a.sin()]);
+                }
+                pts
+            };
+
+            let mut push_ext = |suf: &str, s0: f64, s1: f64, poly: Vec<[f64; 2]>, hex: &'static str| {
+                let len = (s1 - s0).abs();
+                if len < 0.6 {
+                    return;
+                }
+                let origin = vec_add(p_tip, vec_scale(t_c, s0.min(s1)));
+                planned_lugs.push(PlannedLugPlate {
+                    is_fork: false,
+                    body_name: format!("Harness_R{run_id}_{end_tag}_C{}_{suf}", core_idx + 1),
+                    sketch_name: format!("Harness2D_R{run_id}_{end_tag}_C{}_{suf}Sk", core_idx + 1),
+                    origin,
+                    x_dir: x_ax,
+                    y_dir: y_ax,
+                    outer_r: 5.0,
+                    hole_r: 0.0,
+                    neck_len: 0.0,
+                    neck_half_w: 0.0,
+                    thickness: len,
+                    custom_poly: Some((poly, hex)),
+                });
+            };
+            let push_cyl = |suf: &str, s0: f64, s1: f64, seg_od: f64, hex: &'static str, pw: &mut Vec<PlannedCoreWire>| {
                 let p0 = vec_add(p_tip, vec_scale(t_c, s0));
                 let p1 = vec_add(p_tip, vec_scale(t_c, s1));
-                if dist3(p0, p1) >= 0.8 {
-                    planned_wires.push(PlannedCoreWire {
+                if dist3(p0, p1) >= 0.6 {
+                    pw.push(PlannedCoreWire {
                         is_start,
                         is_terminal: true,
                         is_marker: false,
@@ -2311,6 +2358,51 @@ fn plan_jeono_terminal_at_tip(
                         pts: vec![p0, p1],
                     });
                 }
+            };
+
+            match finish {
+                "conn_m12" => {
+                    push_cyl("M12_Boot", -18.0, -9.0, (d + 3.8).max(7.2), "#1f2937", planned_wires);
+                    push_cyl("M12_Body", -9.5, -1.5, (d + 7.5).max(12.0), "#b8c0c8", planned_wires);
+                    push_ext("M12_Hex", -1.5, 3.8, make_hex((d + 7.8).max(12.6) * 0.5), "#94a3b8");
+                    push_cyl("M12_Tip", 3.8, 7.5, (d + 6.5).max(10.5), "#111827", planned_wires);
+                }
+                "conn_molex" => {
+                    push_cyl("Molex_Boot", -14.0, -8.5, (d + 2.8).max(5.5), "#9ca3af", planned_wires);
+                    push_ext("Molex_Hsg", -8.5, 5.5, make_chamfer_rect((d + 7.2).max(10.8), (d + 5.6).max(8.8), 1.0), "#e5e7eb");
+                    push_ext("Molex_Latch", -3.0, 4.8, make_rect((d + 2.4).max(4.6), 2.2, (d + 5.6).max(8.8) * 0.5 + 0.8), "#d1d5db");
+                }
+                "conn_jst" => {
+                    push_ext("JST_Hsg", -8.0, 3.5, make_rect((d + 5.2).max(8.0), (d + 3.4).max(5.8), 0.0), "#f3f4f6");
+                    push_ext("JST_Flange", 3.0, 5.0, make_rect((d + 6.8).max(9.6), (d + 4.4).max(6.8), 0.0), "#d1d5db");
+                }
+                "conn_xt60" => {
+                    push_ext("XT60_Cap", -15.0, -8.0, make_chamfer_rect((d + 10.0).max(14.0), (d + 5.2).max(7.8), 1.4), "#1f2937");
+                    push_ext("XT60_Body", -8.0, 6.2, make_xt60_d((d + 12.2).max(16.2), (d + 6.0).max(8.8)), "#eab308");
+                    push_ext("XT60_Pin", 6.0, 8.0, make_xt60_d((d + 9.2).max(13.0), (d + 4.5).max(6.8)), "#f59e0b");
+                }
+                "conn_dsub" => {
+                    push_ext("DSub_Hood", -18.0, -4.0, make_chamfer_rect((d + 16.0).max(20.0), (d + 8.0).max(11.5), 1.8), "#1f2937");
+                    push_ext("DSub_Flange", -4.0, -1.5, make_rect((d + 25.0).max(30.8), (d + 9.5).max(12.5), 0.0), "#9ca3af");
+                    push_ext("DSub_Shell", -1.5, 5.5, make_dsub_trap((d + 16.5).max(20.5), (d + 7.5).max(10.5)), "#cbd5e1");
+                }
+                "conn_anderson" => {
+                    let mw = (d + 5.4).max(8.2);
+                    let mh = (d + 5.4).max(8.2);
+                    let mut p_red = make_rect(mw, mh, 0.0);
+                    for p in &mut p_red { p[0] -= mw * 0.5 + 0.25; }
+                    let mut p_blk = make_rect(mw, mh, 0.0);
+                    for p in &mut p_blk { p[0] += mw * 0.5 + 0.25; }
+                    push_ext("And_Red", -13.0, 7.5, p_red, "#dc2626");
+                    push_ext("And_Blk", -13.0, 7.5, p_blk, "#1f2937");
+                    push_ext("And_Tip", 7.2, 9.0, make_rect(mw * 1.9, mh * 0.72, 0.0), "#cbd5e1");
+                }
+                "conn_superseal" => {
+                    push_ext("SS_Lock", -16.0, -10.5, make_stadium((d + 7.8).max(11.2), (d + 4.4).max(6.8)), "#ea580c");
+                    push_ext("SS_Body", -10.5, 4.5, make_stadium((d + 10.2).max(14.0), (d + 6.2).max(8.8)), "#1f2937");
+                    push_ext("SS_Seal", 1.8, 5.5, make_stadium((d + 11.4).max(15.2), (d + 7.2).max(9.8)), "#eab308");
+                }
+                _ => {}
             }
         }
         _ => {}
@@ -2341,8 +2433,19 @@ fn execute_planned_lugs(
         let ri = lug.hole_r.min(ro * 0.78);
         let x_neck = -(ro + lug.neck_len);
         let wn = lug.neck_half_w;
+        let mut draw_color: &'static str = JOR_METAL_COLOR_HEX;
+        let mut custom_seed: Option<[f64; 2]> = None;
         let draw_res = (|| -> Result<(), PluginError> {
-            if lug.is_fork {
+            if let Some((ref cpts, chex)) = lug.custom_poly {
+                draw_color = chex;
+                let pts_v: Vec<Value> = cpts.iter().map(|p| json!([p[0], p[1]])).collect();
+                run_cmd("sketch.line", json!({ "points": pts_v, "closed": true }))?;
+                if !cpts.is_empty() {
+                    let cx: f64 = cpts.iter().map(|p| p[0]).sum::<f64>() / (cpts.len() as f64);
+                    let cy: f64 = cpts.iter().map(|p| p[1]).sum::<f64>() / (cpts.len() as f64);
+                    custom_seed = Some([cx, cy]);
+                }
+            } else if lug.is_fork {
                 let front_x = ro * 1.05;
                 let slot_back = -(ri * 0.90);
                 run_cmd(
@@ -2393,7 +2496,9 @@ fn execute_planned_lugs(
         }
         extra_sketches.push(sk_ref.clone());
 
-        let seed_pt = if lug.is_fork {
+        let seed_pt = if let Some(cs) = custom_seed {
+            cs
+        } else if lug.is_fork {
             [0.5 * (x_neck - ri * 0.90), 0.0]
         } else {
             [0.5 * (ri + ro), 0.0]
@@ -2424,7 +2529,7 @@ fn execute_planned_lugs(
             .to_string();
         terminal_bodies.push(actual.clone());
         term_color_buckets
-            .entry(JOR_METAL_COLOR_HEX)
+            .entry(draw_color)
             .or_default()
             .push(actual);
     }
