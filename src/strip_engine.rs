@@ -4,6 +4,25 @@
 //!   **압착 배럴 바닥면 평탄 정렬(Flush Bottom)** 로 모델링되며, 기본값(`bolt_center`)에서 클릭한 시작·끝점에 볼트 홀 중심이 일치합니다.
 
 use std::collections::BTreeMap;
+use std::cell::RefCell;
+
+thread_local! {
+    static ACTIVE_CONN_GENDERS: RefCell<(String, String)> = const { RefCell::new((String::new(), String::new())) };
+}
+
+/// v1.12.0: 현재 생성/수정 중인 케이블의 시작·끝 커넥터 암수(`"auto"|"male"|"female"`) 설정
+pub(crate) fn set_active_conn_genders(start_g: &str, end_g: &str) {
+    ACTIVE_CONN_GENDERS.with(|cell| {
+        *cell.borrow_mut() = (start_g.to_string(), end_g.to_string());
+    });
+}
+
+fn active_conn_gender(is_start: bool) -> String {
+    ACTIVE_CONN_GENDERS.with(|cell| {
+        let g = cell.borrow();
+        if is_start { g.0.clone() } else { g.1.clone() }
+    })
+}
 use serde_json::{json, Value};
 
 use crate::harness_mod::{
@@ -2409,6 +2428,39 @@ fn plan_jeono_terminal_at_tip(
                     push_ext("SS_Seal", 1.8, 5.5, make_stadium((d + 11.4).max(15.2), (d + 7.2).max(9.8)), "#eab308");
                 }
                 _ => {}
+            }
+            // v1.12.0: 암수(Male/Female) 선택 시 3D 결합면 형상 즉시 구분 (앤더슨 파워폴은 무극성 제외)
+            if finish != "conn_anderson" {
+                let gender = active_conn_gender(is_start);
+                let front_mm = crate::specs::builtin_connector_profile_mm(finish).0;
+                if gender == "male" {
+                    let pin_od = (d * 0.42).clamp(1.2, 2.8);
+                    let pin_off = (d * 0.65).clamp(1.8, 3.6);
+                    for (idx, sgn) in [-1.0_f64, 1.0_f64].into_iter().enumerate() {
+                        let base = vec_add(vec_add(p_tip, vec_scale(t_c, front_mm - 0.5)), vec_scale(x_ax, sgn * pin_off));
+                        let tip = vec_add(base, vec_scale(t_c, 3.2));
+                        planned_wires.push(PlannedCoreWire {
+                            is_start,
+                            is_terminal: true,
+                            is_marker: false,
+                            core_idx,
+                            body_name: format!("Harness_R{run_id}_{end_tag}_C{}_MalePin{}", core_idx + 1, idx + 1),
+                            od_mm: pin_od,
+                            color_hex: Some("#f59e0b"),
+                            pts: vec![base, tip],
+                        });
+                    }
+                } else if gender == "female" {
+                    let sw = (d + 10.5).max(14.0);
+                    let sh = (d + 6.5).max(9.5);
+                    push_ext(
+                        "FemShroud",
+                        front_mm - 0.6,
+                        front_mm + 2.6,
+                        make_chamfer_rect(sw, sh, 1.4),
+                        "#374151",
+                    );
+                }
             }
         }
         _ => {}

@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.11.1, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.12.0, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.11.1");
+        assert_eq!(manifest["version"], "1.12.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -14636,5 +14636,71 @@ mod tests {
         assert!(bodies.iter().any(|b| b.contains("XT60_Cap")), "XT60_Cap missing: {:?}", bodies);
         assert!(bodies.iter().any(|b| b.contains("XT60_Body")), "XT60_Body missing: {:?}", bodies);
         assert!(bodies.iter().any(|b| b.contains("XT60_Pin")), "XT60_Pin missing: {:?}", bodies);
+    }
+
+    #[test]
+    fn test_v1120_male_female_connector_gender_options_and_3d_features() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let entries = manifest["runtime"]["entries"].as_array().unwrap();
+        for ename in ["auto-spline-harness", "edit-harness"] {
+            let props = entries.iter().find(|e| e["name"] == ename).unwrap()["input_schema"]["properties"].as_object().unwrap();
+            assert!(props.contains_key("start_conn_gender"), "{ename} must expose start_conn_gender");
+            assert!(props.contains_key("end_conn_gender"), "{ename} must expose end_conn_gender");
+        }
+
+        let created: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let cb = created.clone();
+        let next_id = Rc::new(RefCell::new(2000u64));
+        let nid = next_id.clone();
+        let (r, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    "storage.get" => Ok(json!({ "document": { "harnesses": {} } }).to_string()),
+                    "storage.patch" => Ok(json!({ "ok": true }).to_string()),
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 0 }).to_string()),
+                    "solid.pipe" | "solid.extrude" => {
+                        let id = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        let bn = v["body_name"].as_str().unwrap_or("pipe").to_string();
+                        cb.borrow_mut().push(bn.clone());
+                        Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "kind": "point", "point": [0.0, 0.0, 10.0] },
+                            { "kind": "point", "point": [90.0, 0.0, 10.0] }
+                        ],
+                        "terminal_finish": "conn_xt90",
+                        "terminal_end_finish": "same",
+                        "start_conn_gender": "male",
+                        "end_conn_gender": "female",
+                        "obstacle_mode": "ignore_gravity",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        r.expect("auto-spline-harness with XT90 male/female must succeed");
+        let bodies = created.borrow();
+        assert!(bodies.iter().any(|b| b.contains("XT90_Body")), "XT90_Body missing: {:?}", bodies);
+        assert!(bodies.iter().any(|b| b.contains("MalePin1")), "MalePin1 missing for male end: {:?}", bodies);
+        assert!(bodies.iter().any(|b| b.contains("FemShroud")), "FemShroud missing for female end: {:?}", bodies);
     }
 }

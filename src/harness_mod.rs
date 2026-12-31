@@ -315,6 +315,8 @@ struct AutoSplineParams {
     start_flip_face: bool,
     #[serde(default = "default_auto")]
     start_term_orient: String,
+    #[serde(default = "default_auto")]
+    start_conn_gender: String,
     #[serde(default)]
     start_term_angle_deg: f64,
     #[serde(default)]
@@ -325,6 +327,8 @@ struct AutoSplineParams {
     end_flip_face: bool,
     #[serde(default = "default_auto")]
     end_term_orient: String,
+    #[serde(default = "default_auto")]
+    end_conn_gender: String,
     #[serde(default)]
     end_term_angle_deg: f64,
     #[serde(default)]
@@ -507,6 +511,8 @@ struct EditHarnessParams {
     start_term_offset_mm: f64,
     #[serde(default = "default_auto")]
     start_term_orient: String,
+    #[serde(default = "default_auto")]
+    start_conn_gender: String,
     #[serde(default)]
     start_term_angle_deg: f64,
     #[serde(default)]
@@ -517,6 +523,8 @@ struct EditHarnessParams {
     end_term_offset_mm: f64,
     #[serde(default = "default_auto")]
     end_term_orient: String,
+    #[serde(default = "default_auto")]
+    end_conn_gender: String,
     #[serde(default)]
     end_term_angle_deg: f64,
     #[serde(default)]
@@ -8998,6 +9006,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
     );
 
     // 1) 발급된 run_id로 3D 스케치 및 스플라인 작성
+    crate::strip_engine::set_active_conn_genders(&p.start_conn_gender, &p.end_conn_gender);
     let sk_name = format!("Harness3D_R{run_id}_{tag}");
     let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_name }))?;
     let mut path_sketch = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
@@ -12453,6 +12462,12 @@ pub(crate) fn update_harness_dialog_fields(
             if let Some(ab) = rec.get("auto_bend_radius").and_then(|v| v.as_bool()) {
                 set_saved(&mut patch, "auto_bend_radius", json!(ab));
             }
+            if let Some(g) = rec.get("start_conn_gender").and_then(|v| v.as_str()).filter(|s| matches!(*s, "auto" | "male" | "female")) {
+                set_saved(&mut patch, "start_conn_gender", json!(g));
+            }
+            if let Some(g) = rec.get("end_conn_gender").and_then(|v| v.as_str()).filter(|s| matches!(*s, "auto" | "male" | "female")) {
+                set_saved(&mut patch, "end_conn_gender", json!(g));
+            }
         }
     } else if let Some((hid, rec)) = resolved_pol {
         let summary = format_polarity_summary(&hid, &rec);
@@ -14222,6 +14237,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         end_core_targets: &[],
         straight_margin_mm: Some(p.terminal_straight_mm),
     };
+    crate::strip_engine::set_active_conn_genders(&p.start_conn_gender, &p.end_conn_gender);
 
     let mut built = if do_strip {
         let kind = if is_polyline_route {
@@ -14703,6 +14719,8 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "end_exit_dir": saved_end_exit,
         "start_term_orient": p.start_term_orient,
         "end_term_orient": p.end_term_orient,
+        "start_conn_gender": p.start_conn_gender,
+        "end_conn_gender": p.end_conn_gender,
         "start_term_angle_deg": p.start_term_angle_deg,
         "end_term_angle_deg": p.end_term_angle_deg,
         "start_flip_face": p.start_flip_face,
