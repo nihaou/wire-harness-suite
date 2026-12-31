@@ -267,7 +267,8 @@ fn build_corrugated_ribs_on_curve(
                 }
             }
             if let (Ok(_), Ok(_)) = (&draw_res, &fin_res) {
-                match run_cmd(
+                // v1.7.7: 리브마다 별도 바디(최대 32개)가 쌓이지 않도록 먼저 본체(label_prefix)에 "join" 통합 시도
+                let join_res = run_cmd(
                     "solid.revolve",
                     json!({
                         "sketch": sk_ref,
@@ -276,20 +277,39 @@ fn build_corrugated_ribs_on_curve(
                         "axis": "y",
                         "angle": "360.0000 deg",
                         "convention": "sketch_normal",
-                        "operation": "new",
-                        "name": rib_body,
-                        "body_name": rib_body
+                        "operation": "join",
+                        "target": label_prefix,
+                        "name": rib_body
                     }),
-                ) {
+                )
+                .or_else(|_| {
+                    run_cmd(
+                        "solid.revolve",
+                        json!({
+                            "sketch": sk_ref,
+                            "profiles": [{ "point": [mid_r, 0.0] }],
+                            "exact_regions": true,
+                            "axis": "y",
+                            "angle": "360.0000 deg",
+                            "convention": "sketch_normal",
+                            "operation": "new",
+                            "name": rib_body,
+                            "body_name": rib_body
+                        }),
+                    )
+                });
+                match join_res {
                     Ok(rev_res) => {
-                        let actual = rev_res
+                        if let Some(created) = rev_res
                             .get("created_bodies")
                             .and_then(|v| v.as_array())
                             .and_then(|a| a.first())
                             .and_then(|v| v.as_str())
-                            .unwrap_or(&rib_body)
-                            .to_string();
-                        bodies.push(actual);
+                        {
+                            if !bodies.iter().any(|b| b == created) {
+                                bodies.push(created.to_string());
+                            }
+                        }
                         if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut feats, sid); }
                         if let Some(fid) = rev_res.get("feature").and_then(|v| v.as_u64()) { push_unique_u64(&mut feats, fid); }
                         push_unique_val(&mut sks, &sk_ref);
@@ -357,22 +377,55 @@ pub(crate) fn build_sleeve_signature_details(
 
     match kind {
         "corrugated_loom" => {
-            if span_samples.len() >= 2 {
-                let (rb, rf, rs, rc) = build_corrugated_ribs_on_curve(
-                    span_samples,
-                    span_cum_s,
-                    span_frames,
-                    span_total,
+            // v1.7.7: 바디 과다 생성(30+개) 방지 및 실제 나선형 주름관 표현을 위해
+            // 먼저 연속 나선 리브(solid.pipe 1회)를 시도하고, 실패 시에만 join 통합 revolve 리브로 폴백합니다.
+            let strand_od = (sleeve_od - pipe_od).clamp(1.2, 4.5);
+            let r_off = (strand_od * 0.25).max(0.2);
+            let helix_pitch = corr_pitch_eff.max(2.2);
+            let helix_body = format!("{sleeve_body}_RibHelix");
+            let helix_sk = format!("{sleeve_body}_RibHelixSk");
+            let helix_ok = if span_total >= 6.0 && span_pts.len() >= 2 {
+                crate::route_edit_mod::build_helical_strand_body(
+                    span_pts,
                     pipe_od,
-                    sleeve_od,
-                    corr_pitch_eff,
+                    helix_pitch,
+                    0.0,
+                    1.0,
+                    r_off,
+                    strand_od,
                     color_hex,
-                    sleeve_body,
-                );
-                rib_cnt = rc;
-                bodies.extend(rb);
-                for f in rf { push_unique_u64(&mut feats, f); }
-                for s in rs { push_unique_val(&mut sks, &s); }
+                    &helix_body,
+                    &helix_sk,
+                )
+            } else {
+                Err(invalid_input("corrugated_loom", "구간이 짧아 revolve 리브로 전환"))
+            };
+            match helix_ok {
+                Ok((hb, hf, hs)) => {
+                    bodies.push(hb);
+                    for f in hf { push_unique_u64(&mut feats, f); }
+                    for s in hs { push_unique_val(&mut sks, &s); }
+                    rib_cnt = 1;
+                }
+                Err(_) => {
+                    if span_samples.len() >= 2 {
+                        let (rb, rf, rs, rc) = build_corrugated_ribs_on_curve(
+                            span_samples,
+                            span_cum_s,
+                            span_frames,
+                            span_total,
+                            pipe_od,
+                            sleeve_od,
+                            corr_pitch_eff,
+                            color_hex,
+                            sleeve_body,
+                        );
+                        rib_cnt = rc;
+                        bodies.extend(rb);
+                        for f in rf { push_unique_u64(&mut feats, f); }
+                        for s in rs { push_unique_val(&mut sks, &s); }
+                    }
+                }
             }
         }
         "braided_mesh" => {

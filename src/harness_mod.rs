@@ -13247,14 +13247,56 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         let draped_edit = if p.obstacle_mode == "gravity_flush" {
             let s_stem = if saved_start_min_stub > 0.5 { saved_start_min_stub.clamp(4.0, 45.0) } else { 0.0 };
             let e_stem = if saved_end_min_stub > 0.5 { saved_end_min_stub.clamp(4.0, 45.0) } else { 0.0 };
+            // v1.7.7: 기존 주름관/두꺼운 피복의 외경·곡률반경을 반영해 하네스 수정 시에도 바닥 밀착 높이·곡률 유지
+            let mut eff_drape_od = bundle_od;
+            let mut eff_drape_req_r = req_r_mm;
+            if let Some(sl_arr) = old_rec.get("sleeves").and_then(|v| v.as_array()) {
+                for sl in sl_arr {
+                    let auto_lift = sl
+                        .get("auto_adjust_floor_height")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    if auto_lift {
+                        if let Some(sod) = sl
+                            .get("sleeve_od_mm")
+                            .or_else(|| sl.get("od_mm"))
+                            .and_then(|v| v.as_f64())
+                            .filter(|v| v.is_finite())
+                        {
+                            eff_drape_od = eff_drape_od.max(sod);
+                        }
+                    }
+                    let apply_r = sl
+                        .get("apply_sleeve_bend_radius")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if apply_r {
+                        if let Some(sr) = sl
+                            .get("sleeve_req_r_mm")
+                            .and_then(|v| v.as_f64())
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                        {
+                            eff_drape_req_r = eff_drape_req_r.max(sr);
+                        }
+                    }
+                }
+            }
+            if eff_drape_od > bundle_od + 0.1 || eff_drape_req_r > req_r_mm + 0.1 {
+                log_msg(
+                    Level::Info,
+                    &format!(
+                        "[Harness-Edit] 기존 피복 외경·곡률반경 반영(Ø{eff_drape_od:.1}mm, R_min={eff_drape_req_r:.1}mm)으로 중력 안착·곡률 유지"
+                    ),
+                );
+            }
             drape_cable_with_gravity(
                 &base_pts,
                 saved_start_exit_pre,
                 s_stem,
                 saved_end_exit_pre,
                 e_stem,
-                bundle_od,
-                req_r_mm,
+                eff_drape_od,
+                eff_drape_req_r,
                 &edit_selected_obstacles,
                 &self_body_exclude,
                 p.obstacle_clearance_mm,
