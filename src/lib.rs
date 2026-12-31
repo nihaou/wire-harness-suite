@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.7.0, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.7.1, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.7.0");
+        assert_eq!(manifest["version"], "1.7.1");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -13468,5 +13468,132 @@ mod tests {
             ap_fb.iter().any(|a| a.get("emissive").is_none() && a["bodies"] == json!(["Harness_R1_Jacket"])),
             "older host rejecting emissive must cleanly fall back to plain color: {ap_fb:?}"
         );
+    }
+
+    #[test]
+    fn test_v171_edit_harness_start_end_term_offset_mm() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let eh = manifest["runtime"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "edit-harness")
+            .unwrap();
+        let eh_props = eh["input_schema"]["properties"].as_object().unwrap();
+        assert!(eh_props.contains_key("start_term_offset_mm"));
+        assert!(eh_props.contains_key("end_term_offset_mm"));
+
+        let doc = json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "sizing_mode": "wire",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "bundle_od_mm": 3.0,
+                        "single_core_od_mm": 3.0,
+                        "measured_length_mm": 100.0,
+                        "route_kind": "auto_spline_3d",
+                        "obstacle_mode": "ignore_gravity",
+                        "terminal_finish": "none",
+                        "terminal_end_finish": "none",
+                        "start_face_normal": [0.0, 0.0, 1.0],
+                        "end_face_normal": [0.0, 0.0, 1.0],
+                        "start_mount_point": [0.0, 0.0, 15.0],
+                        "end_mount_point": [100.0, 0.0, 12.0],
+                        "start_term_offset_mm": 5.0,
+                        "end_term_offset_mm": 2.0,
+                        "points": [[0.0, 0.0, 15.0], [50.0, 0.0, 20.0], [100.0, 0.0, 12.0]],
+                        "raw_guide_waypoints": [[0.0, 0.0, 15.0], [50.0, 0.0, 20.0], [100.0, 0.0, 12.0]]
+                    }
+                }
+            }
+        });
+        // 1) edit-harness dialog_hook restores saved start/end term offsets
+        let d1 = doc.clone();
+        let (dh, _) = host::with_mock_host(
+            move |cmd, _| match cmd {
+                "storage.get" => Ok(d1.to_string()),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || {
+                let raw = update_dialog_fields(
+                    "edit-harness",
+                    &json!({ "harness_id": "H_R1", "selected_info": "선택 대기..." }).to_string(),
+                )?;
+                let p: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(p["start_term_offset_mm"]["value"], json!(5.0));
+                assert_eq!(p["end_term_offset_mm"]["value"], json!(2.0));
+                Ok::<(), PluginError>(())
+            },
+        );
+        dh.expect("edit-harness dialog_hook must restore start/end term offsets");
+
+        // 2) edit-harness moves start/end anchors by DELTA (new_off - old_off), NOT double-adding!
+        let saved_patches: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
+        let sp = saved_patches.clone();
+        let next_id = Rc::new(RefCell::new(9500u64));
+        let nid = next_id.clone();
+        let (ed_res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(doc.to_string()),
+                    "storage.patch" => {
+                        sp.borrow_mut().push(v["patch"].clone());
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d" | "sketch.line3d" | "sketch.circle.center" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" => {
+                        let fid = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        let bn = v["body_name"].as_str().unwrap_or("pipe");
+                        Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
+                    }
+                    "inspect.measure" => Ok(json!({ "length": 100.0 }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "edit-harness",
+                    &json!({
+                        "harness_id": "H_R1",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "obstacle_mode": "ignore_gravity",
+                        "terminal_finish": "none",
+                        "terminal_end_finish": "none",
+                        "start_term_offset_mm": 12.0,
+                        "end_term_offset_mm": -3.0,
+                        "delete_old_body": false
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        assert!(ed_res.is_ok(), "edit-harness with offsets failed: {ed_res:?}");
+        let rec = saved_patches
+            .borrow()
+            .iter()
+            .find_map(|p| p.pointer("/harnesses/H_R1").cloned())
+            .expect("updated H_R1 record must be saved");
+        assert_eq!(rec["start_term_offset_mm"], json!(12.0));
+        assert_eq!(rec["end_term_offset_mm"], json!(-3.0));
+        // start_mount_point base = 15 - 5 = 10 -> new = 10 + 12 = 22.0
+        let smp_z = rec["start_mount_point"][2].as_f64().unwrap();
+        assert!((smp_z - 22.0).abs() < 1e-4, "expected start_mount_point z=22.0, got {smp_z}");
+        // end_mount_point base = 12 - 2 = 10 -> new = 10 + (-3) = 7.0
+        let emp_z = rec["end_mount_point"][2].as_f64().unwrap();
+        assert!((emp_z - 7.0).abs() < 1e-4, "expected end_mount_point z=7.0, got {emp_z}");
     }
 }

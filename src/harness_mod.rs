@@ -502,7 +502,11 @@ struct EditHarnessParams {
     #[serde(default)]
     start_mount_face: Vec<Value>,
     #[serde(default)]
+    start_term_offset_mm: f64,
+    #[serde(default)]
     end_mount_face: Vec<Value>,
+    #[serde(default)]
+    end_term_offset_mm: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -9105,6 +9109,8 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             "end_face_normal": end_mount.face_normal,
             "start_mount_point": start_mount.mount_point,
             "end_mount_point": end_mount.mount_point,
+            "start_term_offset_mm": p.start_term_offset_mm.clamp(-2000.0, 2000.0),
+            "end_term_offset_mm": p.end_term_offset_mm.clamp(-2000.0, 2000.0),
             "start_exit_dir": start_mount.exit_dir.or_else(|| start_exit_resolved.map(|(d, _, _)| d)),
             "end_exit_dir": end_mount.exit_dir.or_else(|| end_exit_resolved.map(|(d, _, _)| d)),
             "start_term_orient": p.start_term_orient,
@@ -11993,6 +11999,16 @@ pub(crate) fn update_harness_dialog_fields(
                     set_saved(&mut patch, "obstacle_clearance_mm", json!(oc.clamp(0.0, 30.0)));
                 }
             }
+            if let Some(so) = rec.get("start_term_offset_mm").and_then(|v| v.as_f64()) {
+                if so.is_finite() {
+                    set_saved(&mut patch, "start_term_offset_mm", json!(so.clamp(-2000.0, 2000.0)));
+                }
+            }
+            if let Some(eo) = rec.get("end_term_offset_mm").and_then(|v| v.as_f64()) {
+                if eo.is_finite() {
+                    set_saved(&mut patch, "end_term_offset_mm", json!(eo.clamp(-2000.0, 2000.0)));
+                }
+            }
         }
     } else if let Some((hid, rec)) = resolved_pol {
         let summary = format_polarity_summary(&hid, &rec);
@@ -12782,6 +12798,8 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                                saved_mp: Option<[f64; 3]>,
                                saved_nf: Option<[f64; 3]>,
                                new_face_pick: &[Value],
+                               old_off_mm: f64,
+                               new_off_mm: f64,
                                old_fin: &str,
                                new_fin: &str,
                                old_term_od: f64,
@@ -12801,7 +12819,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
             .and_then(vec_norm);
         let eff_nf = picked_nf.or_else(|| saved_nf.and_then(vec_norm));
 
-        let p_mount_opt: Option<[f64; 3]> = if let (Some(fwp), Some(nf)) = (&picked_wp, eff_nf) {
+        let p_mount_base_opt: Option<[f64; 3]> = if let (Some(fwp), Some(nf)) = (&picked_wp, eff_nf) {
             if fwp.is_planar_face {
                 let d_pl = vec_dot(vec_sub(fwp.point, old_pt), nf);
                 Some(vec_add(old_pt, vec_scale(nf, d_pl)))
@@ -12809,22 +12827,31 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                 Some(fwp.point)
             }
         } else if let Some(mp) = saved_mp {
-            Some(mp)
+            if let Some(nf) = eff_nf {
+                Some(vec_sub(mp, vec_scale(nf, old_off_mm)))
+            } else {
+                Some(mp)
+            }
         } else if let Some(nf) = eff_nf {
+            let unoffset_pt = vec_sub(old_pt, vec_scale(nf, old_off_mm));
             match old_fin {
                 "ring_terminal" | "fork_terminal" => {
                     let old_s = resolve_jor_ring_spec(old_area_sq, old_term_od, old_bolt, old_fin == "fork_terminal");
-                    Some(vec_sub(old_pt, vec_scale(nf, old_s.barrel_od_mm * 0.5)))
+                    Some(vec_sub(unoffset_pt, vec_scale(nf, old_s.barrel_od_mm * 0.5)))
                 }
                 "pin_terminal" => {
                     let old_s = resolve_jop_pin_spec(old_area_sq, old_term_od);
-                    Some(vec_add(old_pt, vec_scale(nf, old_s.pin_len_f_mm)))
+                    Some(vec_add(unoffset_pt, vec_scale(nf, old_s.pin_len_f_mm)))
                 }
-                "ferrule" => Some(vec_add(old_pt, vec_scale(nf, old_term_len.clamp(2.0, 50.0)))),
-                _ => Some(old_pt),
+                "ferrule" => Some(vec_add(unoffset_pt, vec_scale(nf, old_term_len.clamp(2.0, 50.0)))),
+                _ => Some(unoffset_pt),
             }
         } else {
             None
+        };
+        let p_mount_opt = match (p_mount_base_opt, eff_nf) {
+            (Some(base_pm), Some(nf)) => Some(vec_add(base_pm, vec_scale(nf, new_off_mm))),
+            (other, _) => other,
         };
 
         let new_anchor = match (p_mount_opt, eff_nf) {
@@ -12864,11 +12891,36 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     let new_term_od = if p.strip_jacket { single_core_od } else { bundle_od.max(single_core_od) };
     let new_area_sq = estimate_area_sq(spec_key, single_core_od);
 
+    let old_s_off_mm = old_rec
+        .get("start_term_offset_mm")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(-2000.0, 2000.0);
+    let old_e_off_mm = old_rec
+        .get("end_term_offset_mm")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(-2000.0, 2000.0);
+    let new_s_off_mm = if p.start_term_offset_mm.is_finite() {
+        p.start_term_offset_mm.clamp(-2000.0, 2000.0)
+    } else {
+        old_s_off_mm
+    };
+    let new_e_off_mm = if p.end_term_offset_mm.is_finite() {
+        p.end_term_offset_mm.clamp(-2000.0, 2000.0)
+    } else {
+        old_e_off_mm
+    };
+
     let (new_s_anchor, resolved_s_mount_pt, resolved_s_nf) = recompute_end_mount(
         base_pts[0],
         old_rec.get("start_mount_point").and_then(parse_vec3),
         old_rec.get("start_face_normal").and_then(parse_vec3),
         &p.start_mount_face,
+        old_s_off_mm,
+        new_s_off_mm,
         old_s_fin_raw,
         &p.terminal_finish,
         old_term_od,
@@ -12885,6 +12937,8 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         old_rec.get("end_mount_point").and_then(parse_vec3),
         old_rec.get("end_face_normal").and_then(parse_vec3),
         &p.end_mount_face,
+        old_e_off_mm,
+        new_e_off_mm,
         old_e_fin_eff,
         new_e_fin_eff,
         old_term_od,
@@ -13698,6 +13752,8 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "end_face_normal": saved_end_nf,
         "start_mount_point": resolved_s_mount_pt,
         "end_mount_point": resolved_e_mount_pt,
+        "start_term_offset_mm": new_s_off_mm,
+        "end_term_offset_mm": new_e_off_mm,
         "start_exit_dir": saved_start_exit,
         "end_exit_dir": saved_end_exit,
         "start_term_orient": old_rec.get("start_term_orient").cloned().unwrap_or_else(|| json!("auto")),
