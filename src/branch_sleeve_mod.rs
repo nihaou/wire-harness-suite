@@ -211,8 +211,14 @@ fn build_corrugated_ribs_on_curve(
     if samples.len() < 2 || span_total < 2.0 {
         return (bodies, feats, sks, 0);
     }
-    let eff_pitch = pitch_mm.max(1.5).max(span_total / 32.0);
-    let n_ribs = ((span_total / eff_pitch).floor() as usize).clamp(1, 32);
+    // v1.8.0: SMLib 불리언 join(O(N^2)) 속도 병목 해소
+    // - 미리보기(in_preview): 대표 사다리꼴 리브 최대 6개 + "new" (즉시 렌더링)
+    // - 실제 생성: 최대 14개 + "join" 통합 (단일 바디 유지 + 5~10배 고속화)
+    let in_prev = is_preview_mode();
+    let max_ribs: usize = if in_prev { 6 } else { 14 };
+    let eff_pitch = pitch_mm.max(2.0).max(span_total / (max_ribs as f64));
+    let n_ribs = ((span_total / eff_pitch).floor() as usize).clamp(1, max_ribs);
+    let mut joined_ok = 0usize;
     let rib_base_w = (eff_pitch * 0.72).clamp(1.2, 16.0);
     let rib_top_w = (rib_base_w * 0.44).clamp(0.6, 10.0);
     let rib_mid_w = (rib_base_w * 0.62).clamp(0.9, 13.0);
@@ -267,22 +273,9 @@ fn build_corrugated_ribs_on_curve(
                 }
             }
             if let (Ok(_), Ok(_)) = (&draw_res, &fin_res) {
-                // v1.7.7: 리브마다 별도 바디(최대 32개)가 쌓이지 않도록 먼저 본체(label_prefix)에 "join" 통합 시도
-                let join_res = run_cmd(
-                    "solid.revolve",
-                    json!({
-                        "sketch": sk_ref,
-                        "profiles": [{ "point": [mid_r, 0.0] }],
-                        "exact_regions": true,
-                        "axis": "y",
-                        "angle": "360.0000 deg",
-                        "convention": "sketch_normal",
-                        "operation": "join",
-                        "target": label_prefix,
-                        "name": rib_body
-                    }),
-                )
-                .or_else(|_| {
+                // v1.8.0: 미리보기에서는 느린 불리언 join 대신 빠른 "new"로 즉시 표시하고,
+                // 실제 생성에서는 본체(label_prefix)에 "join" 통합해 단일 바디(1개)로 유지합니다.
+                let join_res = if in_prev {
                     run_cmd(
                         "solid.revolve",
                         json!({
@@ -297,9 +290,41 @@ fn build_corrugated_ribs_on_curve(
                             "body_name": rib_body
                         }),
                     )
-                });
+                } else {
+                    run_cmd(
+                        "solid.revolve",
+                        json!({
+                            "sketch": sk_ref,
+                            "profiles": [{ "point": [mid_r, 0.0] }],
+                            "exact_regions": true,
+                            "axis": "y",
+                            "angle": "360.0000 deg",
+                            "convention": "sketch_normal",
+                            "operation": "join",
+                            "target": label_prefix,
+                            "name": rib_body
+                        }),
+                    )
+                    .or_else(|_| {
+                        run_cmd(
+                            "solid.revolve",
+                            json!({
+                                "sketch": sk_ref,
+                                "profiles": [{ "point": [mid_r, 0.0] }],
+                                "exact_regions": true,
+                                "axis": "y",
+                                "angle": "360.0000 deg",
+                                "convention": "sketch_normal",
+                                "operation": "new",
+                                "name": rib_body,
+                                "body_name": rib_body
+                            }),
+                        )
+                    })
+                };
                 match join_res {
                     Ok(rev_res) => {
+                        joined_ok += 1;
                         if let Some(created) = rev_res
                             .get("created_bodies")
                             .and_then(|v| v.as_array())
@@ -352,7 +377,7 @@ fn build_corrugated_ribs_on_curve(
     if !bodies.is_empty() {
         let _ = run_cmd("appearance.assign", json!({ "bodies": bodies, "color": color_hex }));
     }
-    let cnt = bodies.len();
+    let cnt = joined_ok.max(bodies.len());
     (bodies, feats, sks, cnt)
 }
 

@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.7.9, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.8.0, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.7.9");
+        assert_eq!(manifest["version"], "1.8.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -9903,8 +9903,8 @@ mod tests {
                 assert!((r1["sleeve_od_mm"].as_f64().unwrap() - 27.5).abs() < 0.05, "KS C 8454 CD/PF 22 OD must be 27.5mm");
                 let rib_revs: Vec<String> = rev_calls.borrow().iter().filter(|b| b.contains("_Rib")).cloned().collect();
                 assert!(
-                    rib_revs.is_empty() || (10..=60).contains(&rib_revs.len()),
-                    "corrugated loom must use single helical ridge sweep OR solid.revolve ribs, got {}",
+                    rib_revs.is_empty() || (1..=14).contains(&rib_revs.len()),
+                    "corrugated loom must generate fast capped trapezoidal ribs (<=14), got {}",
                     rib_revs.len()
                 );
                 let tie_revs: Vec<String> = rev_calls.borrow().iter().filter(|b| b.contains("_Tie")).cloned().collect();
@@ -14137,8 +14137,8 @@ mod tests {
         assert_eq!(out["sleeve_kind"], json!("corrugated_loom"));
         let revs = rev_ops.borrow();
         assert!(
-            !revs.is_empty() && revs.iter().all(|(n, op)| n.contains("_Rib") && op == "join"),
-            "v1.7.9 corrugated loom MUST use trapezoidal solid.revolve ribs with operation=join (single body!), got {:?}",
+            !revs.is_empty() && revs.len() <= 14 && revs.iter().all(|(n, op)| n.contains("_Rib") && op == "join"),
+            "v1.8.0 corrugated loom MUST use fast <=14 trapezoidal solid.revolve ribs with operation=join (single body!), got {:?}",
             &revs[..revs.len().min(5)]
         );
     }
