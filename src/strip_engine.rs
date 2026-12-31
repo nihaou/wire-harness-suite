@@ -2276,7 +2276,11 @@ fn plan_jeono_terminal_at_tip(
         | "conn_xt90"
         | "conn_dsub"
         | "conn_anderson"
-        | "conn_superseal" => {
+        | "conn_superseal"
+        | "conn_mil38999"
+        | "conn_mil26482"
+        | "conn_mil5015"
+        | "conn_microd" => {
             // v1.11.0: 내장 7종 커넥터 실제 3D 단면 스케치 압출(solid.extrude) + 정밀 축 정렬
             // (XT60 D형, D-Sub 사다리꼴 플랜지, Molex/JST 사각+걸쇠, 앤더슨 듀얼 사각, Superseal 타원 방수, M12 육각 너트)
             let d = single_core_od_mm.max(1.8);
@@ -2326,6 +2330,23 @@ fn plan_jeono_terminal_at_tip(
                 let wt = hw * 0.78;
                 let wb = hw * 0.66;
                 vec![[-wt, hh], [wt, hh], [hw, 0.0], [wb, -hh], [-wb, -hh], [-hw, 0.0]]
+            };
+            let make_knurled_ring = |r_outer: f64, r_inner: f64, teeth: usize| -> Vec<[f64; 2]> {
+                let mut pts = Vec::with_capacity(teeth * 2);
+                for k in 0..(teeth * 2) {
+                    let a = std::f64::consts::TAU * (k as f64) / ((teeth * 2) as f64);
+                    let r = if k % 2 == 0 { r_outer } else { r_inner };
+                    pts.push([r * a.cos(), r * a.sin()]);
+                }
+                pts
+            };
+            let make_bayonet_flange = |side: f64| -> Vec<[f64; 2]> {
+                let h = side * 0.5;
+                let c = side * 0.14;
+                vec![
+                    [-h + c, -h], [h - c, -h], [h, -h + c], [h, h - c],
+                    [h - c, h], [-h + c, h], [-h, h - c], [-h, -h + c],
+                ]
             };
             let make_stadium = |w: f64, h: f64| -> Vec<[f64; 2]> {
                 let r = h * 0.5;
@@ -2426,6 +2447,40 @@ fn plan_jeono_terminal_at_tip(
                     push_ext("SS_Lock", -16.0, -10.5, make_stadium((d + 7.8).max(11.2), (d + 4.4).max(6.8)), "#ea580c");
                     push_ext("SS_Body", -10.5, 4.5, make_stadium((d + 10.2).max(14.0), (d + 6.2).max(8.8)), "#1f2937");
                     push_ext("SS_Seal", 1.8, 5.5, make_stadium((d + 11.4).max(15.2), (d + 7.2).max(9.8)), "#eab308");
+                }
+                "conn_mil38999" => {
+                    // v1.13.0: MIL-DTL-38999 Series III — 올리브 드랍 다단 쉘 + 12치 너링 커플링 링 + EMI 백쉘
+                    let shell_od = (d * 2.4).max(16.0).clamp(16.0, 38.0);
+                    push_cyl("M38999_Boot", -22.0, -12.5, (d + 4.2).max(8.2), "#1f2937", planned_wires);
+                    push_cyl("M38999_EMI", -13.0, -7.5, (shell_od * 0.72).max(11.5), "#94a3b8", planned_wires);
+                    push_cyl("M38999_Shell", -8.0, 1.5, shell_od * 0.88, "#3f4f3c", planned_wires);
+                    push_ext("M38999_Knurl", 1.0, 7.8, make_knurled_ring(shell_od * 0.56, shell_od * 0.49, 12), "#2f3b2c");
+                    push_cyl("M38999_Tip", 7.5, 9.0, shell_od * 0.80, "#111827", planned_wires);
+                }
+                "conn_mil26482" => {
+                    // v1.13.0: MIL-DTL-26482 Series II — 소형 베요넷 원형 + 사각 4볼트 플랜지
+                    let shell_od = (d * 2.1).max(14.0).clamp(14.0, 32.0);
+                    push_cyl("M26482_Boot", -19.0, -10.5, (d + 3.8).max(7.2), "#1f2937", planned_wires);
+                    push_cyl("M26482_Shell", -11.0, 1.5, shell_od * 0.82, "#475544", planned_wires);
+                    push_ext("M26482_Flange", 1.2, 4.0, make_bayonet_flange(shell_od * 1.18), "#364133");
+                    push_ext("M26482_Lock", 3.8, 7.2, make_knurled_ring(shell_od * 0.46, shell_od * 0.41, 8), "#2c3529");
+                }
+                "conn_mil5015" => {
+                    // v1.13.0: MIL-DTL-5015 — 중하중 원형 나사 체결 + 대형 너링 너트 + 금속 글랜드
+                    let shell_od = (d * 2.8).max(19.0).clamp(19.0, 44.0);
+                    push_cyl("M5015_Boot", -24.0, -14.0, (d + 5.0).max(9.5), "#1f2937", planned_wires);
+                    push_cyl("M5015_Gland", -14.5, -8.0, shell_od * 0.68, "#64748b", planned_wires);
+                    push_cyl("M5015_Shell", -8.5, 2.0, shell_od * 0.86, "#334135", planned_wires);
+                    push_ext("M5015_Nut", 1.8, 9.5, make_knurled_ring(shell_od * 0.58, shell_od * 0.50, 14), "#242e25");
+                    push_cyl("M5015_Tip", 9.0, 10.5, shell_od * 0.80, "#111827", planned_wires);
+                }
+                "conn_microd" => {
+                    // v1.13.0: MIL-DTL-83513 (Micro-D) — 초소형 항공 사다리꼴 쉘 + 넓은 체결 귀 플랜지
+                    let w = (d * 2.6 + 8.0).max(15.5).clamp(15.5, 32.0);
+                    let h = (d * 1.4 + 4.2).max(8.5).clamp(8.5, 16.0);
+                    push_ext("MicroD_Hood", -16.0, -3.5, make_chamfer_rect(w * 0.92, h * 0.95, 1.4), "#1f2937");
+                    push_ext("MicroD_Flange", -3.5, -1.0, make_rect(w * 1.38, h * 1.12, 0.0), "#94a3b8");
+                    push_ext("MicroD_Shell", -1.0, 5.5, make_dsub_trap(w, h * 0.88), "#cbd5e1");
                 }
                 _ => {}
             }

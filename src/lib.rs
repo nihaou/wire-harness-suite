@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.12.1, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.13.0, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.12.1");
+        assert_eq!(manifest["version"], "1.13.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -14704,5 +14704,94 @@ mod tests {
         assert!(bodies.iter().any(|b| b.contains("MalePin1")), "MalePin1 missing for male end: {:?}", bodies);
         assert!(bodies.iter().any(|b| b.contains("FemCollar")), "FemCollar missing for female end: {:?}", bodies);
         assert!(bodies.iter().any(|b| b.contains("FemShroud")), "FemShroud missing for female end: {:?}", bodies);
+    }
+
+    #[test]
+    fn test_v1130_military_connectors_and_twin_polarized_wires() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let mil = ["conn_mil38999", "conn_mil26482", "conn_mil5015", "conn_microd"];
+        for def_key in ["n", "A"] {
+            let vals: Vec<&str> = manifest["$defs"][def_key]["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|it| it["const"].as_str())
+                .collect();
+            for c in mil {
+                assert!(vals.contains(&c), "$defs/{def_key} must include `{c}`");
+            }
+        }
+        for c in mil {
+            assert!(crate::specs::is_builtin_connector_finish(c));
+            let lbl = crate::specs::format_terminal_label(c, 1.5, 4.5, "auto");
+            assert_ne!(lbl, "없음");
+        }
+
+        let created: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let cb = created.clone();
+        let colors: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let cc = colors.clone();
+        let next_id = Rc::new(RefCell::new(3000u64));
+        let nid = next_id.clone();
+        let (r, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    "storage.get" => Ok(json!({ "document": { "harnesses": {} } }).to_string()),
+                    "storage.patch" => Ok(json!({ "ok": true }).to_string()),
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 0 }).to_string()),
+                    "solid.pipe" | "solid.extrude" => {
+                        let id = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        let bn = v["body_name"].as_str().unwrap_or("pipe").to_string();
+                        cb.borrow_mut().push(bn.clone());
+                        Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
+                    }
+                    "appearance.assign" => {
+                        let col = v["color"].as_str().unwrap_or("").to_string();
+                        if let Some(arr) = v["bodies"].as_array() {
+                            for b in arr.iter().filter_map(|x| x.as_str()) {
+                                cc.borrow_mut().push((b.to_string(), col.clone()));
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "kind": "point", "point": [0.0, 0.0, 10.0] },
+                            { "kind": "point", "point": [90.0, 0.0, 10.0] }
+                        ],
+                        "terminal_finish": "conn_xt60",
+                        "terminal_end_finish": "same",
+                        "twin_polarized_no_jacket": true,
+                        "obstacle_mode": "ignore_gravity",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 2
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        r.expect("auto-spline-harness with XT60 twin polarized wires must succeed");
+        let bodies = created.borrow();
+        assert!(bodies.iter().any(|b| b.contains("Pos_Red")), "Pos_Red twin wire missing: {:?}", bodies);
+        assert!(bodies.iter().any(|b| b.contains("Neg_Blk")), "Neg_Blk twin wire missing: {:?}", bodies);
+        let cols = colors.borrow();
+        assert!(cols.iter().any(|(b, c)| b.contains("Pos_Red") && c == "#dc2626"), "Pos_Red must be red #dc2626");
+        assert!(cols.iter().any(|(b, c)| b.contains("Neg_Blk") && c == "#111827"), "Neg_Blk must be black #111827");
     }
 }

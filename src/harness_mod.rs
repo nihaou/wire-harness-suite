@@ -329,6 +329,8 @@ struct AutoSplineParams {
     end_term_orient: String,
     #[serde(default = "default_auto")]
     end_conn_gender: String,
+    #[serde(default = "default_true")]
+    twin_polarized_no_jacket: bool,
     #[serde(default)]
     end_term_angle_deg: f64,
     #[serde(default)]
@@ -525,6 +527,8 @@ struct EditHarnessParams {
     end_term_orient: String,
     #[serde(default = "default_auto")]
     end_conn_gender: String,
+    #[serde(default = "default_true")]
+    twin_polarized_no_jacket: bool,
     #[serde(default)]
     end_term_angle_deg: f64,
     #[serde(default)]
@@ -4735,6 +4739,18 @@ pub(crate) fn build_nonstripped_cable_with_terminals(
     )
 }
 
+std::thread_local! {
+    static ACTIVE_TWIN_POLARIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn set_active_twin_polarized(enabled: bool) {
+    ACTIVE_TWIN_POLARIZED.with(|c| c.set(enabled));
+}
+
+fn active_twin_polarized() -> bool {
+    ACTIVE_TWIN_POLARIZED.with(|c| c.get())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_nonstripped_cable_with_terminals_kind(
     fallback_path: Option<PipePath<'_>>,
@@ -4963,6 +4979,132 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                     });
                 }
             }
+        }
+    }
+
+    let twin_active = active_twin_polarized()
+        && centerline_pts.len() >= 2
+        && (crate::specs::is_twin_power_connector_finish(term_opts.start_finish)
+            || crate::specs::is_twin_power_connector_finish(term_opts.effective_end()));
+    if twin_active {
+        // v1.13.0: XT60·XT90·앤더슨 파워폴 전용 — 외피 없이 극성 2선(+빨강 / -검정) 개별 평행 배선!
+        let (raw_samples, raw_cum) = sample_centerline_for_kind(centerline_pts, route_kind);
+        let total_len = raw_cum.last().copied().unwrap_or(0.0);
+        if total_len > 2.0 && raw_samples.len() >= 2 {
+            let frames = compute_bishop_frames(&raw_samples);
+            let s_trim = if crate::specs::is_twin_power_connector_finish(term_opts.start_finish) {
+                (crate::specs::builtin_connector_profile_mm(term_opts.start_finish).1 - 2.0).max(0.0)
+            } else {
+                0.0
+            }
+            .min(total_len * 0.35);
+            let e_trim = if crate::specs::is_twin_power_connector_finish(term_opts.effective_end()) {
+                (crate::specs::builtin_connector_profile_mm(term_opts.effective_end()).1 - 2.0).max(0.0)
+            } else {
+                0.0
+            }
+            .min(total_len * 0.35);
+            let s_lo = s_trim;
+            let s_hi = (total_len - e_trim).max(s_lo + 2.0);
+            let n_steps = ((s_hi - s_lo) / 6.0).ceil().clamp(6.0, 28.0) as usize;
+            let wire_od = single_core_od.max(1.5);
+            let half_sep = (wire_od * 0.56).max(1.8);
+            let mut all_bodies: Vec<String> = Vec::new();
+            let mut owned_sketches: Vec<Value> = Vec::new();
+            let mut owned_features: Vec<u64> = Vec::new();
+            let mut primary_body = String::new();
+            for (sgn, suf, hex) in [(1.0_f64, "Pos_Red", "#dc2626"), (-1.0_f64, "Neg_Blk", "#111827")] {
+                let mut wpts: Vec<[f64; 3]> = Vec::with_capacity(n_steps + 1);
+                for k in 0..=n_steps {
+                    let s = s_lo + (s_hi - s_lo) * (k as f64) / (n_steps as f64);
+                    let mut idx = 0usize;
+                    while idx + 1 < raw_cum.len() && raw_cum[idx + 1] < s {
+                        idx += 1;
+                    }
+                    let ni = (idx + 1).min(raw_samples.len() - 1);
+                    let den = (raw_cum[ni] - raw_cum[idx]).max(1e-6);
+                    let lt = ((s - raw_cum[idx]) / den).clamp(0.0, 1.0);
+                    let pm = [
+                        raw_samples[idx][0] + (raw_samples[ni][0] - raw_samples[idx][0]) * lt,
+                        raw_samples[idx][1] + (raw_samples[ni][1] - raw_samples[idx][1]) * lt,
+                        raw_samples[idx][2] + (raw_samples[ni][2] - raw_samples[idx][2]) * lt,
+                    ];
+                    let u_v = frames[idx].0;
+                    wpts.push(vec_add(pm, vec_scale(u_v, sgn * half_sep)));
+                }
+                let sk_nm = format!("Harness3D_R{run_id}_{tag}_{suf}_Sk");
+                let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_nm }))?;
+                let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_nm));
+                let wpts_j: Vec<Value> = wpts.iter().map(|q| json!([q[0], q[1], q[2]])).collect();
+                let sp_res = run_cmd("sketch.spline3d.control_point", json!({ "points": wpts_j }))?;
+                let curves = extract_created_curves_3d(&sp_res);
+                let fin_res = run_cmd("sketch.finish", json!({}))?;
+                if sk_ref.is_string() {
+                    if let Some(fid) = extract_scalar_sketch_ref(&fin_res).filter(|v| v.is_number()) {
+                        sk_ref = fid;
+                    }
+                }
+                if let Some(sk_id) = sk_ref.as_u64() {
+                    push_unique_u64(&mut owned_features, sk_id);
+                }
+                push_unique_val(&mut owned_sketches, &sk_ref);
+                let bname = format!("Harness_R{run_id}_{tag}_{suf}");
+                let p_res = run_cmd(
+                    "solid.pipe",
+                    json!({
+                        "path": { "sketch": sk_ref, "curves": curves },
+                        "diameter": mm_expr(wire_od),
+                        "operation": "new",
+                        "body_name": bname,
+                        "name": bname
+                    }),
+                )?;
+                if let Some(fid) = p_res.get("feature").and_then(|v| v.as_u64()) {
+                    push_unique_u64(&mut owned_features, fid);
+                }
+                let actual = p_res
+                    .get("created_bodies")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&bname)
+                    .to_string();
+                let _ = run_cmd("appearance.assign", json!({ "bodies": [&actual], "color": hex }));
+                if primary_body.is_empty() {
+                    primary_body = actual.clone();
+                }
+                all_bodies.push(actual);
+            }
+            let mut b = BuiltHarnessSolids {
+                primary_body,
+                jacket_body: None,
+                jacket_sketch: owned_sketches.first().cloned(),
+                cores_sketch: None,
+                start_core_bodies: Vec::new(),
+                end_core_bodies: Vec::new(),
+                terminal_bodies: Vec::new(),
+                marker_sleeve_bodies: Vec::new(),
+                clamps: Vec::new(),
+                all_bodies,
+                owned_sketches,
+                owned_features,
+                hollowed: false,
+                clamped_corners: 0,
+                cable_curve_pts: Some(centerline_pts.to_vec()),
+                cable_curve_kind: Some(route_kind.to_string()),
+            };
+            if term_opts.any_enabled() {
+                attach_direct_terminals_if_requested(
+                    &mut b,
+                    centerline_pts,
+                    is_polyline,
+                    run_id,
+                    bundle_od.max(single_core_od),
+                    assign_colors,
+                    term_opts,
+                )?;
+            }
+            return Ok(b);
         }
     }
 
@@ -9017,6 +9159,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
 
     // 1) 발급된 run_id로 3D 스케치 및 스플라인 작성
     crate::strip_engine::set_active_conn_genders(&p.start_conn_gender, &p.end_conn_gender);
+    set_active_twin_polarized(p.twin_polarized_no_jacket);
     let sk_name = format!("Harness3D_R{run_id}_{tag}");
     let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_name }))?;
     let mut path_sketch = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
@@ -12334,6 +12477,7 @@ pub(crate) fn update_harness_dialog_fields(
                     tf,
                     "none" | "ferrule" | "pin_terminal" | "ring_terminal" | "fork_terminal" | "bare_copper" | "crimp_sleeve" | "vg95234_straight" | "vg95234_angle90"
                     | "conn_m12" | "conn_molex" | "conn_jst" | "conn_xt60" | "conn_xt90" | "conn_dsub" | "conn_anderson" | "conn_superseal"
+                    | "conn_mil38999" | "conn_mil26482" | "conn_mil5015" | "conn_microd"
                 ) {
                     set_saved(&mut patch, "terminal_finish", json!(tf));
                 }
@@ -12343,6 +12487,7 @@ pub(crate) fn update_harness_dialog_fields(
                     te,
                     "same" | "none" | "ferrule" | "pin_terminal" | "ring_terminal" | "fork_terminal" | "bare_copper" | "crimp_sleeve" | "vg95234_straight" | "vg95234_angle90"
                     | "conn_m12" | "conn_molex" | "conn_jst" | "conn_xt60" | "conn_xt90" | "conn_dsub" | "conn_anderson" | "conn_superseal"
+                    | "conn_mil38999" | "conn_mil26482" | "conn_mil5015" | "conn_microd"
                 ) {
                     set_saved(&mut patch, "terminal_end_finish", json!(te));
                 }
@@ -12477,6 +12622,9 @@ pub(crate) fn update_harness_dialog_fields(
             }
             if let Some(g) = rec.get("end_conn_gender").and_then(|v| v.as_str()).filter(|s| matches!(*s, "auto" | "male" | "female")) {
                 set_saved(&mut patch, "end_conn_gender", json!(g));
+            }
+            if let Some(tp) = rec.get("twin_polarized_no_jacket").and_then(|v| v.as_bool()) {
+                set_saved(&mut patch, "twin_polarized_no_jacket", json!(tp));
             }
         }
     } else if let Some((hid, rec)) = resolved_pol {
@@ -14262,6 +14410,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         straight_margin_mm: Some(p.terminal_straight_mm),
     };
     crate::strip_engine::set_active_conn_genders(&p.start_conn_gender, &p.end_conn_gender);
+    set_active_twin_polarized(p.twin_polarized_no_jacket);
 
     let mut built = if do_strip {
         let kind = if is_polyline_route {
@@ -14745,6 +14894,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "end_term_orient": p.end_term_orient,
         "start_conn_gender": p.start_conn_gender,
         "end_conn_gender": p.end_conn_gender,
+        "twin_polarized_no_jacket": p.twin_polarized_no_jacket,
         "start_term_angle_deg": p.start_term_angle_deg,
         "end_term_angle_deg": p.end_term_angle_deg,
         "start_flip_face": p.start_flip_face,

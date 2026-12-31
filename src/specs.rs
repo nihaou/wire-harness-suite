@@ -912,6 +912,10 @@ pub fn format_terminal_label(
         "crimp_sleeve" => "황동슬리브".to_string(),
         "vg95234_straight" => "VG95234(스트레이트)".to_string(),
         "vg95234_angle90" => "VG95234(90°앵글)".to_string(),
+        "conn_mil38999" => "MIL-DTL-38999 방산원형".to_string(),
+        "conn_mil26482" => "MIL-DTL-26482 베요넷".to_string(),
+        "conn_mil5015" => "MIL-DTL-5015 중하중".to_string(),
+        "conn_microd" => "MIL-DTL-83513 Micro-D".to_string(),
         "conn_m12" => "M12 원형 커넥터".to_string(),
         "conn_molex" => "Molex Mini-Fit Jr.".to_string(),
         "conn_jst" => "JST XH/SM".to_string(),
@@ -940,10 +944,19 @@ pub fn is_builtin_connector_finish(finish: &str) -> bool {
             | "conn_dsub"
             | "conn_anderson"
             | "conn_superseal"
+            | "conn_mil38999"
+            | "conn_mil26482"
+            | "conn_mil5015"
+            | "conn_microd"
     )
 }
 
-/// v1.10.1: 내장 커넥터의 (front_tip_mm, rear_boot_mm) 반환 —
+/// v1.13.0: 2극 극성 전원 커넥터(XT60/XT90/앤더슨 파워폴) 여부 판정
+pub fn is_twin_power_connector_finish(finish: &str) -> bool {
+    matches!(finish, "conn_xt60" | "conn_xt90" | "conn_anderson")
+}
+
+/// v1.13.0: 내장 커넥터의 (front_tip_mm, rear_boot_mm) 반환 —
 /// 장착면에 front_tip_mm 만큼 세워 붙이고, 전선은 rear_boot_mm 뒤에서 직선으로 진출시킵니다.
 pub fn builtin_connector_profile_mm(finish: &str) -> (f64, f64) {
     match finish {
@@ -955,6 +968,10 @@ pub fn builtin_connector_profile_mm(finish: &str) -> (f64, f64) {
         "conn_dsub" => (5.5, 18.0),
         "conn_anderson" => (9.0, 13.0),
         "conn_superseal" => (5.5, 16.0),
+        "conn_mil38999" => (9.0, 22.0),
+        "conn_mil26482" => (7.5, 19.0),
+        "conn_mil5015" => (10.5, 24.0),
+        "conn_microd" => (5.5, 16.0),
         _ => (0.0, 0.0),
     }
 }
