@@ -328,6 +328,15 @@ pub(crate) fn terminal_end_lead_spec_ex(
                 active: true,
             }
         }
+        f if crate::specs::is_builtin_connector_finish(f) => {
+            let (_, rear_mm) = crate::specs::builtin_connector_profile_mm(f);
+            TerminalLeadSpec {
+                trim_mm: (rear_mm - 2.0).max(2.0),
+                collar_back_mm: rear_mm,
+                straight_end_mm: rear_mm + strain_margin,
+                active: true,
+            }
+        }
         _ => TerminalLeadSpec {
             trim_mm: 0.0,
             collar_back_mm: 0.0,

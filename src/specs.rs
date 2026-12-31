@@ -927,8 +927,7 @@ pub fn is_vg95234_finish(finish: &str) -> bool {
     matches!(finish, "vg95234_straight" | "vg95234_angle90")
 }
 
-/// v1.10.0: 내장 예시 커넥터 7종(M12, Molex, JST, XT60, D-Sub, 앤더슨 파워폴, TE Superseal) 여부 판정
-#[allow(dead_code)]
+/// v1.10.1: 내장 예시 커넥터 7종(M12, Molex, JST, XT60, D-Sub, 앤더슨 파워폴, TE Superseal) 여부 판정
 pub fn is_builtin_connector_finish(finish: &str) -> bool {
     matches!(
         finish,
@@ -940,6 +939,21 @@ pub fn is_builtin_connector_finish(finish: &str) -> bool {
             | "conn_anderson"
             | "conn_superseal"
     )
+}
+
+/// v1.10.1: 내장 커넥터의 (front_tip_mm, rear_boot_mm) 반환 —
+/// 장착면에 front_tip_mm 만큼 세워 붙이고, 전선은 rear_boot_mm 뒤에서 직선으로 진출시킵니다.
+pub fn builtin_connector_profile_mm(finish: &str) -> (f64, f64) {
+    match finish {
+        "conn_m12" => (7.5, 18.0),
+        "conn_molex" => (5.5, 14.0),
+        "conn_jst" => (5.0, 8.0),
+        "conn_xt60" => (8.0, 15.0),
+        "conn_dsub" => (5.5, 18.0),
+        "conn_anderson" => (9.0, 13.0),
+        "conn_superseal" => (5.5, 16.0),
+        _ => (0.0, 0.0),
+    }
 }
 
 /// 케이블 외경(mm)에 맞춰 적당한 DIN VG95234 쉘 사이즈 코드를 자동 선택합니다.

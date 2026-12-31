@@ -5833,6 +5833,29 @@ pub(crate) fn resolve_end_termination_mount(
                 }
             }
         }
+        f if crate::specs::is_builtin_connector_finish(f) => {
+            // v1.10.1: 내장 7종 커넥터도 핀단자처럼 부착면 법선(+nf) 방향으로 똑바로 세우고
+            // 앞단 팁을 p_mount에 밀착, 후단 부트에서 직선으로 전선을 진출시켜 SMLib 꺾임/자가교차 방지!
+            let (front_mm, rear_mm) = crate::specs::builtin_connector_profile_mm(f);
+            let nf = face_nrm
+                .or_else(|| vec_norm(vec_sub(other_pt, p_mount)))
+                .unwrap_or([0.0, 0.0, 1.0]);
+            let lead = terminal_end_lead_spec_ex(
+                f,
+                area_sq,
+                single_core_od,
+                ring_bolt_size,
+                "bolt_center",
+                terminal_length_mm,
+                Some(terminal_straight_mm),
+            );
+            out.wire_anchor = Some(vec_add(p_mount, vec_scale(nf, front_mm)));
+            out.mount_point = Some(p_mount);
+            out.forced_stub_dir = Some(nf);
+            out.min_stub_len = terminal_lead_q3_mm(lead).max(rear_mm + 4.0);
+            out.face_normal = Some(nf);
+            out.exit_dir = Some(nf);
+        }
         _ => {}
     }
 
@@ -13265,6 +13288,10 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                     Some(vec_add(unoffset_pt, vec_scale(nf, old_s.pin_len_f_mm)))
                 }
                 "ferrule" => Some(vec_add(unoffset_pt, vec_scale(nf, old_term_len.clamp(2.0, 50.0)))),
+                f if crate::specs::is_builtin_connector_finish(f) => {
+                    let (front_mm, _) = crate::specs::builtin_connector_profile_mm(f);
+                    Some(vec_sub(unoffset_pt, vec_scale(nf, front_mm)))
+                }
                 _ => Some(unoffset_pt),
             }
         } else {
@@ -13286,6 +13313,10 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                     vec_sub(pm, vec_scale(nf, new_s.pin_len_f_mm))
                 }
                 "ferrule" => vec_sub(pm, vec_scale(nf, p.terminal_length_mm.clamp(2.0, 50.0))),
+                f if crate::specs::is_builtin_connector_finish(f) => {
+                    let (front_mm, _) = crate::specs::builtin_connector_profile_mm(f);
+                    vec_add(pm, vec_scale(nf, front_mm))
+                }
                 _ => pm,
             },
             _ => old_pt,
