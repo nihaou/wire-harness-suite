@@ -8226,6 +8226,16 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
     } else {
         p.end_term_angle_deg
     };
+    let eff_vg_kind_s = match p.start_conn_gender.as_str() {
+        "male" => "plug",
+        "female" => "receptacle",
+        _ => p.vg_conn_kind.as_str(),
+    };
+    let eff_vg_kind_e = match p.end_conn_gender.as_str() {
+        "male" => "plug",
+        "female" => "receptacle",
+        _ => p.vg_conn_kind.as_str(),
+    };
     let start_mount = if start_fanout_targets.is_empty() {
         resolve_end_termination_mount(
             "S",
@@ -8244,7 +8254,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             &p.ring_bolt_size,
             p.terminal_length_mm,
             p.terminal_straight_mm,
-            &p.vg_conn_kind,
+            eff_vg_kind_s,
             &p.vg_shell_size,
             run_id,
             p.hide_helper_sketches,
@@ -8272,7 +8282,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             &p.ring_bolt_size,
             p.terminal_length_mm,
             p.terminal_straight_mm,
-            &p.vg_conn_kind,
+            eff_vg_kind_e,
             &p.vg_shell_size,
             run_id,
             p.hide_helper_sketches,
@@ -13599,14 +13609,18 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     // 새 각도로 커넥터를 재생성하고, Create-Then-Delete로 기존 커넥터를 안전하게 교체!
     let old_s_orient = old_rec.get("start_term_orient").and_then(|v| v.as_str()).unwrap_or("auto");
     let old_e_orient = old_rec.get("end_term_orient").and_then(|v| v.as_str()).unwrap_or("auto");
+    let old_s_gender = old_rec.get("start_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
+    let old_e_gender = old_rec.get("end_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
     let need_vg_rebuild_s = is_vg95234_finish(&p.terminal_finish)
         && (old_s_fin_raw != p.terminal_finish
             || old_s_orient != p.start_term_orient
+            || old_s_gender != p.start_conn_gender
             || (p.start_term_angle_deg - old_s_angle_deg).abs() > 0.1
             || p.start_flip_face != old_s_flip);
     let need_vg_rebuild_e = is_vg95234_finish(new_e_fin_eff)
         && (old_e_fin_eff != new_e_fin_eff
             || old_e_orient != p.end_term_orient
+            || old_e_gender != p.end_conn_gender
             || (p.end_term_angle_deg - old_e_angle_deg).abs() > 0.1
             || p.end_flip_face != old_e_flip);
     let mut rebuilt_vg_s: Option<HarnessEndVgOutput> = None;
@@ -13619,6 +13633,11 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     if need_vg_rebuild_s {
         if let (Some(pm), Some(nf)) = (resolved_s_mount_pt, resolved_s_nf.and_then(vec_norm)) {
             let s_shell = old_rec.get("vg95234_start_shell").and_then(|v| v.as_str()).unwrap_or("auto");
+            let s_vg_kind = match p.start_conn_gender.as_str() {
+                "male" => "plug",
+                "female" => "receptacle",
+                _ => "auto",
+            };
             let vg = build_vg95234_for_harness_end(
                 "S",
                 vg_rebuild_run_id,
@@ -13626,7 +13645,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                 nf,
                 base_pts[last_bp_idx],
                 p.terminal_finish == "vg95234_angle90",
-                "auto",
+                s_vg_kind,
                 s_shell,
                 bundle_od,
                 p.wire_count,
@@ -13651,6 +13670,11 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     if need_vg_rebuild_e {
         if let (Some(pm), Some(nf)) = (resolved_e_mount_pt, resolved_e_nf.and_then(vec_norm)) {
             let e_shell = old_rec.get("vg95234_end_shell").and_then(|v| v.as_str()).unwrap_or("auto");
+            let e_vg_kind = match p.end_conn_gender.as_str() {
+                "male" => "plug",
+                "female" => "receptacle",
+                _ => "auto",
+            };
             let vg = build_vg95234_for_harness_end(
                 "E",
                 vg_rebuild_run_id,
@@ -13658,7 +13682,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                 nf,
                 base_pts[0],
                 new_e_fin_eff == "vg95234_angle90",
-                "auto",
+                e_vg_kind,
                 e_shell,
                 bundle_od,
                 p.wire_count,

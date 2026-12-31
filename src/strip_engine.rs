@@ -2429,11 +2429,24 @@ fn plan_jeono_terminal_at_tip(
                 }
                 _ => {}
             }
-            // v1.12.0: 암수(Male/Female) 선택 시 3D 결합면 형상 즉시 구분 (앤더슨 파워폴은 무극성 제외)
+            // v1.12.1: 암수(Male/Female) 선택 시 바닥면에 가려지지 않는 상·중단 외관 식별 형상 추가!
+            // - 수(Male/Plug): 상단 주황 식별 밴드(MaleBand) + 결합면 돌출 핀(MalePin)
+            // - 암(Female/Receptacle): 더 넓은 청색 잠금 칼라·리브(FemCollar) + 결합면 슈라우드(FemShroud)
             if finish != "conn_anderson" {
                 let gender = active_conn_gender(is_start);
-                let front_mm = crate::specs::builtin_connector_profile_mm(finish).0;
+                let (front_mm, rear_mm) = crate::specs::builtin_connector_profile_mm(finish);
                 if gender == "male" {
+                    let bw = (d + 11.0).max(15.2);
+                    let bh = (d + 6.8).max(9.8);
+                    let b_lo = (-rear_mm + 2.5).min(-2.5);
+                    let b_hi = (b_lo + 3.0).min(front_mm - 1.0);
+                    push_ext(
+                        "MaleBand",
+                        b_lo,
+                        b_hi,
+                        make_chamfer_rect(bw, bh, 1.4),
+                        "#f97316",
+                    );
                     let pin_od = (d * 0.42).clamp(1.2, 2.8);
                     let pin_off = (d * 0.65).clamp(1.8, 3.6);
                     for (idx, sgn) in [-1.0_f64, 1.0_f64].into_iter().enumerate() {
@@ -2451,6 +2464,17 @@ fn plan_jeono_terminal_at_tip(
                         });
                     }
                 } else if gender == "female" {
+                    let cw = (d + 15.5).max(20.5);
+                    let ch = (d + 10.5).max(14.5);
+                    let c_lo = (-rear_mm * 0.55).min(-3.0);
+                    let c_hi = (c_lo + 3.6).min(front_mm - 0.8);
+                    push_ext(
+                        "FemCollar",
+                        c_lo,
+                        c_hi,
+                        make_chamfer_rect(cw, ch, 1.8),
+                        "#3b82f6",
+                    );
                     let sw = (d + 10.5).max(14.0);
                     let sh = (d + 6.5).max(9.5);
                     push_ext(

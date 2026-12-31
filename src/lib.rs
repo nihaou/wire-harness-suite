@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.12.0, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.12.1, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.12.0");
+        assert_eq!(manifest["version"], "1.12.1");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -14700,7 +14700,9 @@ mod tests {
         r.expect("auto-spline-harness with XT90 male/female must succeed");
         let bodies = created.borrow();
         assert!(bodies.iter().any(|b| b.contains("XT90_Body")), "XT90_Body missing: {:?}", bodies);
+        assert!(bodies.iter().any(|b| b.contains("MaleBand")), "MaleBand missing for male end: {:?}", bodies);
         assert!(bodies.iter().any(|b| b.contains("MalePin1")), "MalePin1 missing for male end: {:?}", bodies);
+        assert!(bodies.iter().any(|b| b.contains("FemCollar")), "FemCollar missing for female end: {:?}", bodies);
         assert!(bodies.iter().any(|b| b.contains("FemShroud")), "FemShroud missing for female end: {:?}", bodies);
     }
 }
