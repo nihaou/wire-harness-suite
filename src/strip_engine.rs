@@ -2512,11 +2512,13 @@ fn plan_jeono_terminal_at_tip(
                         let ch = hh * 0.55;
                         let s0 = front_mm * 0.10;
                         let s1 = front_mm;
-                        // 상벽, 하벽, 평평한 왼쪽벽(+), 모따기 오른쪽벽(-)
+                        // 상벽, 하벽, 평평한 왼쪽벽(+), 모따기 오른쪽 3단 볼록 벽(-) → 모든 조각의 무게중심이 도형 내부에 100% 보장됨!
                         push_ext(&format!("{pfx}_ShroudTop"), s0, s1, vec![[-hw, hh - wt], [hw - ch, hh - wt], [hw - ch + wt * 0.4, hh], [-hw, hh]], "#eab308");
                         push_ext(&format!("{pfx}_ShroudBot"), s0, s1, vec![[-hw, -hh], [hw - ch + wt * 0.4, -hh], [hw - ch, -hh + wt], [-hw, -hh + wt]], "#eab308");
                         push_ext(&format!("{pfx}_ShroudFlat"), s0, s1, vec![[-hw, -hh], [-hw + wt, -hh], [-hw + wt, hh], [-hw, hh]], "#eab308");
-                        push_ext(&format!("{pfx}_ShroudChamf"), s0, s1, vec![[hw - ch, -hh], [hw, -hh + ch], [hw, hh - ch], [hw - ch, hh], [hw - ch - wt * 0.55, hh - wt], [hw - wt, hh - ch], [hw - wt, -hh + ch], [hw - ch - wt * 0.55, -hh + wt]], "#eab308");
+                        push_ext(&format!("{pfx}_ShroudChTop"), s0, s1, vec![[hw - ch, hh], [hw, hh - ch], [hw - wt, hh - ch], [hw - ch - wt * 0.4, hh - wt]], "#eab308");
+                        push_ext(&format!("{pfx}_ShroudChMid"), s0, s1, vec![[hw - wt, -hh + ch], [hw, -hh + ch], [hw, hh - ch], [hw - wt, hh - ch]], "#eab308");
+                        push_ext(&format!("{pfx}_ShroudChBot"), s0, s1, vec![[hw - ch - wt * 0.4, -hh + wt], [hw - wt, -hh + ch], [hw, -hh + ch], [hw - ch, -hh]], "#eab308");
                         // 속 빈 슈라우드 내부에 실제로 서 있는 금색 핀 2개!
                         for (sgn, psuf) in [(-1.0_f64, "P"), (1.0_f64, "N")] {
                             let c_off = vec_scale(x_ax, sgn * hp);

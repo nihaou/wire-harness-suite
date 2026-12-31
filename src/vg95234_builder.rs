@@ -1697,8 +1697,8 @@ pub(crate) fn build_vg95234_for_harness_end(
     let cid = format!("VG_R{run_id}_{end_tag}");
     let pin_cnt = wire_count.clamp(1, 37);
 
-    // 미리보기(preview)에서는 호스트 호출을 최소화하고 정확한 부트 출구 좌표·방향만 해석 계산
-    if in_preview {
+    // v1.15.3: host_calls 512 여유 확보로 미리보기에서도 VG95234 실제 3D 형상을 실시간 표시!
+    if false && in_preview {
         let cpl_len = (spec.mate_protrusion * 1.05).clamp(15.0, 24.0);
         let body_len = (spec.plug_total_len * 0.28).clamp(12.0, 22.0);
         let (port_pt, port_dir) = if vg_conn_kind == "receptacle_wall" {
