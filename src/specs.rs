@@ -916,6 +916,7 @@ pub fn format_terminal_label(
         "conn_molex" => "Molex Mini-Fit Jr.".to_string(),
         "conn_jst" => "JST XH/SM".to_string(),
         "conn_xt60" => "XT60 고전류 커넥터".to_string(),
+        "conn_xt90" => "XT90 대형 고전류 커넥터".to_string(),
         "conn_dsub" => "D-Sub 커넥터".to_string(),
         "conn_anderson" => "앤더슨 파워폴".to_string(),
         "conn_superseal" => "TE Superseal 방수".to_string(),
@@ -935,6 +936,7 @@ pub fn is_builtin_connector_finish(finish: &str) -> bool {
             | "conn_molex"
             | "conn_jst"
             | "conn_xt60"
+            | "conn_xt90"
             | "conn_dsub"
             | "conn_anderson"
             | "conn_superseal"
@@ -949,6 +951,7 @@ pub fn builtin_connector_profile_mm(finish: &str) -> (f64, f64) {
         "conn_molex" => (5.5, 14.0),
         "conn_jst" => (5.0, 8.0),
         "conn_xt60" => (8.0, 15.0),
+        "conn_xt90" => (10.5, 20.0),
         "conn_dsub" => (5.5, 18.0),
         "conn_anderson" => (9.0, 13.0),
         "conn_superseal" => (5.5, 16.0),

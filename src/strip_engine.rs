@@ -2254,6 +2254,7 @@ fn plan_jeono_terminal_at_tip(
         | "conn_molex"
         | "conn_jst"
         | "conn_xt60"
+        | "conn_xt90"
         | "conn_dsub"
         | "conn_anderson"
         | "conn_superseal" => {
@@ -2380,6 +2381,11 @@ fn plan_jeono_terminal_at_tip(
                     push_ext("XT60_Cap", -15.0, -8.0, make_chamfer_rect((d + 10.0).max(14.0), (d + 5.2).max(7.8), 1.4), "#1f2937");
                     push_ext("XT60_Body", -8.0, 6.2, make_xt60_d((d + 12.2).max(16.2), (d + 6.0).max(8.8)), "#eab308");
                     push_ext("XT60_Pin", 6.0, 8.0, make_xt60_d((d + 9.2).max(13.0), (d + 4.5).max(6.8)), "#f59e0b");
+                }
+                "conn_xt90" => {
+                    push_ext("XT90_Cap", -20.0, -10.5, make_chamfer_rect((d + 14.5).max(19.0), (d + 7.5).max(10.5), 1.9), "#1f2937");
+                    push_ext("XT90_Body", -10.5, 8.2, make_xt60_d((d + 17.5).max(22.0), (d + 8.6).max(12.0)), "#eab308");
+                    push_ext("XT90_Pin", 8.0, 10.5, make_xt60_d((d + 13.5).max(17.8), (d + 6.5).max(9.2)), "#f59e0b");
                 }
                 "conn_dsub" => {
                     push_ext("DSub_Hood", -18.0, -4.0, make_chamfer_rect((d + 16.0).max(20.0), (d + 8.0).max(11.5), 1.8), "#1f2937");

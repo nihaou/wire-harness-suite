@@ -6917,17 +6917,17 @@ pub(crate) fn drape_cable_with_gravity(
 
     let mut init_poly: Vec<[f64; 3]> = Vec::with_capacity(guide_waypoints.len() + 6);
     init_poly.push(p_s_exit);
-    // 수직 핀단자(중력 반대 방향 +Z 진출) 초기 부드러운 상부 엘보 1점 시딩 → 급꺾임/과도한 높낮이 방지
+    // v1.11.1: 수직 커넥터(XT60/XT90/M12/Molex/VG95234 등)에서 상부 아치 여유 반경을 넉넉히 확보해 급꺾임 방지
     if has_s_stem && vec_dot(s_dir.unwrap(), g_hat) < -0.5 {
         let next_ref = if guide_waypoints.len() >= 3 { guide_waypoints[1] } else { p_e_exit };
         let v_to = vec_sub(next_ref, p_s_exit);
         let h_proj = vec_sub(v_to, vec_scale(up_hat, vec_dot(v_to, up_hat)));
         if let Some(h_dir) = vec_norm(h_proj) {
-            let r_arch = (bundle_od * 2.2).clamp(5.0, 8.5);
-            if vec_len(h_proj) > r_arch * 1.4 {
+            let r_arch = eff_req_r.max(bundle_od * 3.0).clamp(8.5, 18.0);
+            if vec_len(h_proj) > r_arch * 0.9 {
                 let p_a1 = vec_add(
                     p_s_exit,
-                    vec_add(vec_scale(s_dir.unwrap(), r_arch * 0.45), vec_scale(h_dir, r_arch * 0.70)),
+                    vec_add(vec_scale(s_dir.unwrap(), r_arch * 0.55), vec_scale(h_dir, r_arch * 0.78)),
                 );
                 init_poly.push(p_a1);
             }
@@ -6946,11 +6946,11 @@ pub(crate) fn drape_cable_with_gravity(
         let v_to = vec_sub(prev_ref, p_e_exit);
         let h_proj = vec_sub(v_to, vec_scale(up_hat, vec_dot(v_to, up_hat)));
         if let Some(h_dir) = vec_norm(h_proj) {
-            let r_arch = (bundle_od * 2.2).clamp(5.0, 8.5);
-            if vec_len(h_proj) > r_arch * 1.4 {
+            let r_arch = eff_req_r.max(bundle_od * 3.0).clamp(8.5, 18.0);
+            if vec_len(h_proj) > r_arch * 0.9 {
                 let p_b1 = vec_add(
                     p_e_exit,
-                    vec_add(vec_scale(e_dir.unwrap(), r_arch * 0.45), vec_scale(h_dir, r_arch * 0.70)),
+                    vec_add(vec_scale(e_dir.unwrap(), r_arch * 0.55), vec_scale(h_dir, r_arch * 0.78)),
                 );
                 if dist3(*init_poly.last().unwrap(), p_b1) > 2.0 {
                     init_poly.push(p_b1);
@@ -12314,7 +12314,7 @@ pub(crate) fn update_harness_dialog_fields(
                 if matches!(
                     tf,
                     "none" | "ferrule" | "pin_terminal" | "ring_terminal" | "fork_terminal" | "bare_copper" | "crimp_sleeve" | "vg95234_straight" | "vg95234_angle90"
-                    | "conn_m12" | "conn_molex" | "conn_jst" | "conn_xt60" | "conn_dsub" | "conn_anderson" | "conn_superseal"
+                    | "conn_m12" | "conn_molex" | "conn_jst" | "conn_xt60" | "conn_xt90" | "conn_dsub" | "conn_anderson" | "conn_superseal"
                 ) {
                     set_saved(&mut patch, "terminal_finish", json!(tf));
                 }
@@ -12323,7 +12323,7 @@ pub(crate) fn update_harness_dialog_fields(
                 if matches!(
                     te,
                     "same" | "none" | "ferrule" | "pin_terminal" | "ring_terminal" | "fork_terminal" | "bare_copper" | "crimp_sleeve" | "vg95234_straight" | "vg95234_angle90"
-                    | "conn_m12" | "conn_molex" | "conn_jst" | "conn_xt60" | "conn_dsub" | "conn_anderson" | "conn_superseal"
+                    | "conn_m12" | "conn_molex" | "conn_jst" | "conn_xt60" | "conn_xt90" | "conn_dsub" | "conn_anderson" | "conn_superseal"
                 ) {
                     set_saved(&mut patch, "terminal_end_finish", json!(te));
                 }
@@ -13946,8 +13946,29 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     let mut edit_obstacle_bodies_used = edit_selected_obstacles.clone();
     if edit_obstacle_active && !is_polyline_route && pts.len() >= 2 {
         let draped_edit = if p.obstacle_mode == "gravity_flush" {
-            let s_stem = if saved_start_min_stub > 0.5 { saved_start_min_stub.clamp(4.0, 45.0) } else { 0.0 };
-            let e_stem = if saved_end_min_stub > 0.5 { saved_end_min_stub.clamp(4.0, 45.0) } else { 0.0 };
+            // v1.11.1: 수정 모드에서도 새 단자/커넥터(XT60/XT90/VG95234/핀단자)의 실제 부트 직선 길이를 반영해 급꺾임 원천 차단!
+            let min_s_for_new = if crate::specs::is_builtin_connector_finish(&p.terminal_finish) {
+                let (_, rear_mm) = crate::specs::builtin_connector_profile_mm(&p.terminal_finish);
+                rear_mm + p.terminal_straight_mm.max(6.0)
+            } else if is_vg95234_finish(&p.terminal_finish) {
+                20.0 + p.terminal_straight_mm.max(6.0)
+            } else if p.terminal_finish == "pin_terminal" {
+                14.0 + p.terminal_straight_mm.max(5.0)
+            } else {
+                saved_start_min_stub
+            };
+            let min_e_for_new = if crate::specs::is_builtin_connector_finish(new_e_fin_eff) {
+                let (_, rear_mm) = crate::specs::builtin_connector_profile_mm(new_e_fin_eff);
+                rear_mm + p.terminal_straight_mm.max(6.0)
+            } else if is_vg95234_finish(new_e_fin_eff) {
+                20.0 + p.terminal_straight_mm.max(6.0)
+            } else if new_e_fin_eff == "pin_terminal" {
+                14.0 + p.terminal_straight_mm.max(5.0)
+            } else {
+                saved_end_min_stub
+            };
+            let s_stem = if min_s_for_new > 0.5 { min_s_for_new.clamp(4.0, 45.0) } else { 0.0 };
+            let e_stem = if min_e_for_new > 0.5 { min_e_for_new.clamp(4.0, 45.0) } else { 0.0 };
             // v1.7.7: 기존 주름관/두꺼운 피복의 외경·곡률반경을 반영해 하네스 수정 시에도 바닥 밀착 높이·곡률 유지
             let mut eff_drape_od = bundle_od;
             let mut eff_drape_req_r = req_r_mm;
