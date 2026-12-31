@@ -912,12 +912,34 @@ pub fn format_terminal_label(
         "crimp_sleeve" => "황동슬리브".to_string(),
         "vg95234_straight" => "VG95234(스트레이트)".to_string(),
         "vg95234_angle90" => "VG95234(90°앵글)".to_string(),
+        "conn_m12" => "M12 원형 커넥터".to_string(),
+        "conn_molex" => "Molex Mini-Fit Jr.".to_string(),
+        "conn_jst" => "JST XH/SM".to_string(),
+        "conn_xt60" => "XT60 고전류 커넥터".to_string(),
+        "conn_dsub" => "D-Sub 커넥터".to_string(),
+        "conn_anderson" => "앤더슨 파워폴".to_string(),
+        "conn_superseal" => "TE Superseal 방수".to_string(),
         _ => "없음".to_string(),
     }
 }
 
 pub fn is_vg95234_finish(finish: &str) -> bool {
     matches!(finish, "vg95234_straight" | "vg95234_angle90")
+}
+
+/// v1.10.0: 내장 예시 커넥터 7종(M12, Molex, JST, XT60, D-Sub, 앤더슨 파워폴, TE Superseal) 여부 판정
+#[allow(dead_code)]
+pub fn is_builtin_connector_finish(finish: &str) -> bool {
+    matches!(
+        finish,
+        "conn_m12"
+            | "conn_molex"
+            | "conn_jst"
+            | "conn_xt60"
+            | "conn_dsub"
+            | "conn_anderson"
+            | "conn_superseal"
+    )
 }
 
 /// 케이블 외경(mm)에 맞춰 적당한 DIN VG95234 쉘 사이즈 코드를 자동 선택합니다.

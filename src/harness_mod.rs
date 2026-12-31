@@ -12287,6 +12287,7 @@ pub(crate) fn update_harness_dialog_fields(
                 if matches!(
                     tf,
                     "none" | "ferrule" | "pin_terminal" | "ring_terminal" | "fork_terminal" | "bare_copper" | "crimp_sleeve" | "vg95234_straight" | "vg95234_angle90"
+                    | "conn_m12" | "conn_molex" | "conn_jst" | "conn_xt60" | "conn_dsub" | "conn_anderson" | "conn_superseal"
                 ) {
                     set_saved(&mut patch, "terminal_finish", json!(tf));
                 }
@@ -12295,6 +12296,7 @@ pub(crate) fn update_harness_dialog_fields(
                 if matches!(
                     te,
                     "same" | "none" | "ferrule" | "pin_terminal" | "ring_terminal" | "fork_terminal" | "bare_copper" | "crimp_sleeve" | "vg95234_straight" | "vg95234_angle90"
+                    | "conn_m12" | "conn_molex" | "conn_jst" | "conn_xt60" | "conn_dsub" | "conn_anderson" | "conn_superseal"
                 ) {
                     set_saved(&mut patch, "terminal_end_finish", json!(te));
                 }

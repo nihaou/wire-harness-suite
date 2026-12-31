@@ -2229,6 +2229,72 @@ fn plan_jeono_terminal_at_tip(
                 });
             }
         }
+        "conn_m12"
+        | "conn_molex"
+        | "conn_jst"
+        | "conn_xt60"
+        | "conn_dsub"
+        | "conn_anderson"
+        | "conn_superseal" => {
+            // v1.10.0: 내장 7종 커넥터 다단 3D 파라메트릭 바디 (전선 외경 비례, 즉시 생성 & 1:1 미리보기)
+            let d = single_core_od_mm.max(1.8);
+            let t_c = eff_t_out;
+            // (접미사, 시작오프셋, 끝오프셋, 외경, 색상HEX)
+            let segs: Vec<(&'static str, f64, f64, f64, &'static str)> = match finish {
+                "conn_m12" => vec![
+                    ("M12_Boot", -18.0, -9.0, (d + 3.8).max(7.2), "#1f2937"),
+                    ("M12_Body", -9.5, -1.5, (d + 7.5).max(12.0), "#b8c0c8"),
+                    ("M12_Nut", -1.5, 3.5, (d + 9.0).max(14.0), "#94a3b8"),
+                    ("M12_Tip", 3.5, 7.5, (d + 6.5).max(10.5), "#111827"),
+                ],
+                "conn_molex" => vec![
+                    ("Molex_Boot", -14.0, -8.5, (d + 2.8).max(5.5), "#9ca3af"),
+                    ("Molex_Hsg", -8.5, 5.5, (d + 6.2).max(10.2), "#e5e7eb"),
+                    ("Molex_Latch", 0.5, 4.5, (d + 7.2).max(11.4), "#d1d5db"),
+                ],
+                "conn_jst" => vec![
+                    ("JST_Hsg", -8.0, 3.0, (d + 4.0).max(6.8), "#f3f4f6"),
+                    ("JST_Col", 2.5, 5.0, (d + 4.8).max(7.6), "#d1d5db"),
+                ],
+                "conn_xt60" => vec![
+                    ("XT60_Cap", -15.0, -8.0, (d + 4.5).max(8.2), "#1f2937"),
+                    ("XT60_Body", -8.0, 6.0, (d + 9.0).max(14.5), "#eab308"),
+                    ("XT60_Pin", 5.5, 8.0, (d + 7.0).max(11.5), "#f59e0b"),
+                ],
+                "conn_dsub" => vec![
+                    ("DSub_Hood", -18.0, -4.0, (d + 8.5).max(13.5), "#1f2937"),
+                    ("DSub_Shell", -4.0, 3.0, (d + 11.5).max(17.5), "#9ca3af"),
+                    ("DSub_Col", 3.0, 5.5, (d + 9.5).max(14.5), "#cbd5e1"),
+                ],
+                "conn_anderson" => vec![
+                    ("And_Red", -13.0, -1.0, (d + 6.0).max(10.5), "#dc2626"),
+                    ("And_Blk", -1.5, 7.5, (d + 6.0).max(10.5), "#1f2937"),
+                    ("And_Tip", 7.0, 9.0, (d + 4.8).max(8.5), "#cbd5e1"),
+                ],
+                "conn_superseal" => vec![
+                    ("SS_Lock", -16.0, -10.5, (d + 3.8).max(7.0), "#ea580c"),
+                    ("SS_Body", -10.5, 4.5, (d + 7.2).max(12.2), "#1f2937"),
+                    ("SS_Seal", 2.0, 5.5, (d + 8.2).max(13.2), "#eab308"),
+                ],
+                _ => Vec::new(),
+            };
+            for (suf, s0, s1, seg_od, hex) in segs {
+                let p0 = vec_add(p_tip, vec_scale(t_c, s0));
+                let p1 = vec_add(p_tip, vec_scale(t_c, s1));
+                if dist3(p0, p1) >= 0.8 {
+                    planned_wires.push(PlannedCoreWire {
+                        is_start,
+                        is_terminal: true,
+                        is_marker: false,
+                        core_idx,
+                        body_name: format!("Harness_R{run_id}_{end_tag}_C{}_{suf}", core_idx + 1),
+                        od_mm: seg_od,
+                        color_hex: Some(hex),
+                        pts: vec![p0, p1],
+                    });
+                }
+            }
+        }
         _ => {}
     }
 }

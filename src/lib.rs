@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.9.3, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.10.0, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.9.3");
+        assert_eq!(manifest["version"], "1.10.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -14544,6 +14544,36 @@ mod tests {
                     "edit-harness section must not use hard-coded numbers: {sec}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_v1100_seven_builtin_connectors_in_dropdowns_and_labels() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let expected = [
+            "conn_m12",
+            "conn_molex",
+            "conn_jst",
+            "conn_xt60",
+            "conn_dsub",
+            "conn_anderson",
+            "conn_superseal",
+        ];
+        for def_key in ["n", "A"] {
+            let vals: Vec<&str> = manifest["$defs"][def_key]["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|it| it["const"].as_str())
+                .collect();
+            for c in expected {
+                assert!(vals.contains(&c), "$defs/{def_key} must include `{c}`");
+            }
+        }
+        for c in expected {
+            assert!(crate::specs::is_builtin_connector_finish(c));
+            let lbl = crate::specs::format_terminal_label(c, 1.5, 3.0, "auto");
+            assert_ne!(lbl, "없음", "connector `{c}` must have a BOM label");
         }
     }
 }
