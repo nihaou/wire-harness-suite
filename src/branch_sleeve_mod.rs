@@ -213,9 +213,9 @@ fn build_corrugated_ribs_on_curve(
     }
     let eff_pitch = pitch_mm.max(1.5).max(span_total / 32.0);
     let n_ribs = ((span_total / eff_pitch).floor() as usize).clamp(1, 32);
-    let rib_base_w = (eff_pitch * 0.62).clamp(1.2, 16.0);
-    let rib_top_w = (rib_base_w * 0.48).clamp(0.6, 10.0);
-    let rib_mid_w = (rib_base_w * 0.78).clamp(0.9, 13.0);
+    let rib_base_w = (eff_pitch * 0.72).clamp(1.2, 16.0);
+    let rib_top_w = (rib_base_w * 0.44).clamp(0.6, 10.0);
+    let rib_mid_w = (rib_base_w * 0.62).clamp(0.9, 13.0);
     let r_base = (valley_od * 0.5 - 0.12).max(0.4);
     let r_outer = (outer_od * 0.5).max(r_base + 0.85);
     let r_sh = r_base + (r_outer - r_base) * 0.76;
@@ -305,6 +305,7 @@ fn build_corrugated_ribs_on_curve(
                             .and_then(|v| v.as_array())
                             .and_then(|a| a.first())
                             .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
                         {
                             if !bodies.iter().any(|b| b == created) {
                                 bodies.push(created.to_string());
@@ -377,55 +378,24 @@ pub(crate) fn build_sleeve_signature_details(
 
     match kind {
         "corrugated_loom" => {
-            // v1.7.7: 바디 과다 생성(30+개) 방지 및 실제 나선형 주름관 표현을 위해
-            // 먼저 연속 나선 리브(solid.pipe 1회)를 시도하고, 실패 시에만 join 통합 revolve 리브로 폴백합니다.
-            let strand_od = (sleeve_od - pipe_od).clamp(1.2, 4.5);
-            let r_off = (strand_od * 0.25).max(0.2);
-            let helix_pitch = corr_pitch_eff.max(2.2);
-            let helix_body = format!("{sleeve_body}_RibHelix");
-            let helix_sk = format!("{sleeve_body}_RibHelixSk");
-            let helix_ok = if span_total >= 6.0 && span_pts.len() >= 2 {
-                crate::route_edit_mod::build_helical_strand_body(
-                    span_pts,
+            // v1.7.9: 실물 주름관(KS C 8454)과 동일한 사다리꼴 단면 리브(solid.revolve)를
+            // 본체(sleeve_body)에 "operation": "join"으로 통합해 단일 바디(1개)로 생성합니다.
+            if span_samples.len() >= 2 {
+                let (rb, rf, rs, rc) = build_corrugated_ribs_on_curve(
+                    span_samples,
+                    span_cum_s,
+                    span_frames,
+                    span_total,
                     pipe_od,
-                    helix_pitch,
-                    0.0,
-                    1.0,
-                    r_off,
-                    strand_od,
+                    sleeve_od,
+                    corr_pitch_eff,
                     color_hex,
-                    &helix_body,
-                    &helix_sk,
-                )
-            } else {
-                Err(invalid_input("corrugated_loom", "구간이 짧아 revolve 리브로 전환"))
-            };
-            match helix_ok {
-                Ok((hb, hf, hs)) => {
-                    bodies.push(hb);
-                    for f in hf { push_unique_u64(&mut feats, f); }
-                    for s in hs { push_unique_val(&mut sks, &s); }
-                    rib_cnt = 1;
-                }
-                Err(_) => {
-                    if span_samples.len() >= 2 {
-                        let (rb, rf, rs, rc) = build_corrugated_ribs_on_curve(
-                            span_samples,
-                            span_cum_s,
-                            span_frames,
-                            span_total,
-                            pipe_od,
-                            sleeve_od,
-                            corr_pitch_eff,
-                            color_hex,
-                            sleeve_body,
-                        );
-                        rib_cnt = rc;
-                        bodies.extend(rb);
-                        for f in rf { push_unique_u64(&mut feats, f); }
-                        for s in rs { push_unique_val(&mut sks, &s); }
-                    }
-                }
+                    sleeve_body,
+                );
+                rib_cnt = rc;
+                bodies.extend(rb);
+                for f in rf { push_unique_u64(&mut feats, f); }
+                for s in rs { push_unique_val(&mut sks, &s); }
             }
         }
         "braided_mesh" => {

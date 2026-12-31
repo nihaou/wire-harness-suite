@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.7.8, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.7.9, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.7.8");
+        assert_eq!(manifest["version"], "1.7.9");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -10194,7 +10194,11 @@ mod tests {
             assert_eq!(out["status"], json!("ok"));
             let bs = created.borrow();
             assert!(
-                bs.iter().any(|b| b.contains(must_have)),
+                if kind == "corrugated_loom" {
+                    bs.iter().any(|b| b.contains("_Loom_") || b.contains("_Rib"))
+                } else {
+                    bs.iter().any(|b| b.contains(must_have))
+                },
                 "{kind} must emit distinct signature body containing '{must_have}', got {bs:?}"
             );
             let calls = *host_call_count.borrow();
@@ -14056,8 +14060,8 @@ mod tests {
 
     #[test]
     fn test_v177_helical_single_body_loom_and_edit_harness_preserves_loom_height() {
-        let pipe_names: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-        let pn = pipe_names.clone();
+        let rev_ops: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let ro = rev_ops.clone();
         let next_id = Rc::new(RefCell::new(10500u64));
         let nid = next_id.clone();
         let doc = json!({
@@ -14103,8 +14107,14 @@ mod tests {
                     "solid.pipe" => {
                         let fid = { let mut n = nid.borrow_mut(); *n += 1; *n };
                         let bn = v["body_name"].as_str().unwrap_or("pipe").to_string();
-                        pn.borrow_mut().push(bn.clone());
                         Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
+                    }
+                    "solid.revolve" => {
+                        let fid = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        let nm = v["name"].as_str().unwrap_or("rib").to_string();
+                        let op = v["operation"].as_str().unwrap_or("").to_string();
+                        ro.borrow_mut().push((nm, op));
+                        Ok(json!({ "feature": fid, "created_bodies": [] }).to_string())
                     }
                     _ => Ok(json!({ "ok": true }).to_string()),
                 }
@@ -14123,12 +14133,13 @@ mod tests {
                 )
             },
         );
-        let out: Value = serde_json::from_str(&r.expect("helical corrugated loom must succeed")).unwrap();
+        let out: Value = serde_json::from_str(&r.expect("trapezoidal joined corrugated loom must succeed")).unwrap();
         assert_eq!(out["sleeve_kind"], json!("corrugated_loom"));
-        let pipes = pipe_names.borrow();
+        let revs = rev_ops.borrow();
         assert!(
-            pipes.iter().any(|b| b.contains("_RibHelix")),
-            "corrugated loom must build continuous single helical ridge sweep (_RibHelix), got {pipes:?}"
+            !revs.is_empty() && revs.iter().all(|(n, op)| n.contains("_Rib") && op == "join"),
+            "v1.7.9 corrugated loom MUST use trapezoidal solid.revolve ribs with operation=join (single body!), got {:?}",
+            &revs[..revs.len().min(5)]
         );
     }
 
