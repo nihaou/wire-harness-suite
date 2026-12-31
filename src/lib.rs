@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.6.1, SolidCraft 0.77.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.6.2, SolidCraft 0.77.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.6.1");
+        assert_eq!(manifest["version"], "1.6.2");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -12868,7 +12868,7 @@ mod tests {
                 assert_eq!(
                     props_map["create-formboard"]["harness_id"].get("x-solidcraft-choices"),
                     Some(&json!("hook")),
-                    "create-formboard.harness_id MUST declare x-solidcraft-choices: hook"
+                    "create-formboard.harness_id MUST declare x-solidcraft-choices: hook so dynamic choices are accepted"
                 );
                 for fb_in in [
                     json!({ "action": "create", "include_all": false, "harness_id": "H_R1", "unfold_mode": "3d_only", "export_sc_file": true, "sc_save_location": "custom_dir" }),
@@ -13080,16 +13080,16 @@ mod tests {
                 .unwrap_or("")
         };
 
-        for edit_name in [
+        for read_name in [
             "open-harness-panel",
             "panel-open-edit",
             "panel-open-sleeve",
             "panel-open-delete",
+            "sync-harness-panel",
+            "inspect-harness",
+            "list-ports",
         ] {
-            assert_eq!(effect_of(edit_name), "edit", "{edit_name} must declare effect=edit");
-        }
-        for read_name in ["sync-harness-panel", "inspect-harness", "list-ports"] {
-            assert_eq!(effect_of(read_name), "read", "{read_name} must declare effect=read");
+            assert_eq!(effect_of(read_name), "read", "{read_name} must declare effect=read (matching working v1.5.0)");
         }
 
         let doc = json!({
