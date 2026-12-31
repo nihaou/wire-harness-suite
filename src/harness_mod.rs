@@ -13397,6 +13397,98 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     } else {
         resolved_e_nf
     };
+    // v1.9.3: 수정 창에서 단자를 추가/변경하거나 각도를 수정할 때도 보스·장애물 방향이면 자동 외측 회전!
+    if p.obstacle_mode != "ignore_gravity" && base_pts.len() >= 2 {
+        let obs_sel_early = extract_obstacle_body_names(&p.obstacle_targets, &HashSet::new());
+        let mut probe_bodies: Vec<String> = Vec::new();
+        if !obs_sel_early.is_empty() {
+            probe_bodies = obs_sel_early;
+        } else if p.avoid_obstacles {
+            if let Ok(doc_b) = run_cmd("document.inspect", json!({ "bodies": "names" })) {
+                if let Some(arr) = doc_b.get("bodies").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        let bname = item.as_str().or_else(|| item.get("name").and_then(|v| v.as_str()));
+                        if let Some(bn) = bname.filter(|s| !s.is_empty() && !is_harness_or_helper_body_name(s)) {
+                            if !probe_bodies.iter().any(|x| x == bn) {
+                                probe_bodies.push(bn.to_string());
+                                if probe_bodies.len() >= 8 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !probe_bodies.is_empty() {
+            let last_i = base_pts.len() - 1;
+            let p_len = (bundle_od * 4.5).clamp(14.0, 26.0);
+            if matches!(p.terminal_finish.as_str(), "ring_terminal" | "fork_terminal" | "pin_terminal" | "ferrule") {
+                if let Some(nf) = resolved_s_nf.and_then(vec_norm) {
+                    let peer_s = if base_pts.len() >= 3 { base_pts[1] } else { base_pts[last_i] };
+                    let cur_dir_ref = saved_start_exit_pre
+                        .map(|d| vec_add(new_s_anchor, vec_scale(d, p_len)))
+                        .unwrap_or(peer_s);
+                    let (_, d_opt) = auto_adjust_terminal_angle_away_from_obstacles(
+                        new_s_anchor,
+                        Some(nf),
+                        cur_dir_ref,
+                        0.0,
+                        &p.start_term_orient,
+                        p_len,
+                        bundle_od,
+                        &probe_bodies,
+                        p.obstacle_clearance_mm,
+                    );
+                    if let Some(d_deg) = d_opt {
+                        let base_d = saved_start_exit_pre.or_else(|| {
+                            let v = vec_sub(peer_s, new_s_anchor);
+                            vec_norm(vec_sub(v, vec_scale(nf, vec_dot(v, nf))))
+                        });
+                        if let Some(bd) = base_d {
+                            saved_start_exit_pre = vec_norm(rotate_vec_around_unit_axis(bd, nf, d_deg));
+                            log_msg(
+                                Level::Info,
+                                &format!("[Harness-Edit-TermAngle] 시작단 단자 각도 자동 보정: {d_deg:+.0}° (보스·장애물 회피)"),
+                            );
+                        }
+                    }
+                }
+            }
+            if matches!(new_e_fin_eff, "ring_terminal" | "fork_terminal" | "pin_terminal" | "ferrule") {
+                if let Some(nf) = resolved_e_nf.and_then(vec_norm) {
+                    let peer_e = if base_pts.len() >= 3 { base_pts[last_i - 1] } else { base_pts[0] };
+                    let cur_dir_ref = saved_end_exit_pre
+                        .map(|d| vec_add(new_e_anchor, vec_scale(d, p_len)))
+                        .unwrap_or(peer_e);
+                    let (_, d_opt) = auto_adjust_terminal_angle_away_from_obstacles(
+                        new_e_anchor,
+                        Some(nf),
+                        cur_dir_ref,
+                        0.0,
+                        &p.end_term_orient,
+                        p_len,
+                        bundle_od,
+                        &probe_bodies,
+                        p.obstacle_clearance_mm,
+                    );
+                    if let Some(d_deg) = d_opt {
+                        let base_d = saved_end_exit_pre.or_else(|| {
+                            let v = vec_sub(peer_e, new_e_anchor);
+                            vec_norm(vec_sub(v, vec_scale(nf, vec_dot(v, nf))))
+                        });
+                        if let Some(bd) = base_d {
+                            saved_end_exit_pre = vec_norm(rotate_vec_around_unit_axis(bd, nf, d_deg));
+                            log_msg(
+                                Level::Info,
+                                &format!("[Harness-Edit-TermAngle] 끝단 단자 각도 자동 보정: {d_deg:+.0}° (보스·장애물 회피)"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mount_anchor_changed = dist3(base_pts[0], new_s_anchor) > 0.02
         || dist3(base_pts[last_bp_idx], new_e_anchor) > 0.02;
     base_pts[0] = new_s_anchor;
@@ -13890,8 +13982,8 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     let mut path_sketch: Value = json!(null);
     let saved_start_nf = resolved_s_nf;
     let saved_end_nf = resolved_e_nf;
-    let saved_start_exit = old_rec.get("start_exit_dir").and_then(parse_vec3);
-    let saved_end_exit = old_rec.get("end_exit_dir").and_then(parse_vec3);
+    let saved_start_exit = saved_start_exit_pre;
+    let saved_end_exit = saved_end_exit_pre;
     let saved_multi_mode = old_rec
         .get("multi_core_end_mode")
         .and_then(|v| v.as_str())

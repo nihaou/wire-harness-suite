@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.9.2, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.9.3, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.9.2");
+        assert_eq!(manifest["version"], "1.9.3");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -14530,5 +14530,20 @@ mod tests {
         r.expect("auto-spline-harness with force_fit_spline=true must succeed");
         let cmds = spline_cmds.borrow();
         assert_eq!(cmds.as_slice(), &["sketch.spline3d".to_string()], "force_fit_spline=true must force sketch.spline3d");
+    }
+
+    #[test]
+    fn test_v193_edit_harness_clean_sections() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let entries = manifest["runtime"]["entries"].as_array().unwrap();
+        let edit_e = entries.iter().find(|e| e["name"] == "edit-harness").unwrap();
+        for (_k, v) in edit_e["input_schema"]["properties"].as_object().unwrap() {
+            if let Some(sec) = v.get("x-solidcraft-section").and_then(|s| s.as_str()) {
+                assert!(
+                    !sec.starts_with("1.") && !sec.starts_with("2.") && !sec.starts_with("3.") && !sec.starts_with("4."),
+                    "edit-harness section must not use hard-coded numbers: {sec}"
+                );
+            }
+        }
     }
 }
