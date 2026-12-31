@@ -4812,8 +4812,15 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
     let trim_s = s_lead.trim_mm;
     let trim_e = e_lead.trim_mm;
 
+    let twin_active = active_twin_polarized()
+        && centerline_pts.len() >= 2
+        && (crate::specs::is_twin_power_connector_finish(term_opts.start_finish)
+            || crate::specs::is_twin_power_connector_finish(term_opts.effective_end()))
+        && !crate::specs::is_military_connector_finish(term_opts.start_finish)
+        && !crate::specs::is_military_connector_finish(term_opts.effective_end());
+
     let mut built_trimmed: Option<BuiltHarnessSolids> = None;
-    if (s_lead.active || e_lead.active) && centerline_pts.len() >= 2 {
+    if !twin_active && (s_lead.active || e_lead.active) && centerline_pts.len() >= 2 {
         let (samples, cum_s) = sample_centerline_for_kind(centerline_pts, route_kind);
         let frames = compute_bishop_frames(&samples);
         let total_len = cum_s.last().copied().unwrap_or(0.0);
@@ -4986,12 +4993,9 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
         }
     }
 
-    let twin_active = active_twin_polarized()
-        && centerline_pts.len() >= 2
-        && (crate::specs::is_twin_power_connector_finish(term_opts.start_finish)
-            || crate::specs::is_twin_power_connector_finish(term_opts.effective_end()));
     if twin_active {
-        // v1.13.0: XT60·XT90·앤더슨 파워폴 전용 — 외피 없이 극성 2선(+빨강 / -검정) 개별 평행 배선!
+        // v1.16.0: XT30·XT60·XT90·앤더슨 파워폴 전용 — 외피 없이 극성 2선(+빨강 / -검정) 개별 평행 배선!
+        // (상단에서 !twin_active 가드로 가운데 _CableSk 및 회색 파이프 생성을 원천 차단해 찌꺼기가 절대 남지 않음)
         let (raw_samples, raw_cum) = sample_centerline_for_kind(centerline_pts, route_kind);
         let total_len = raw_cum.last().copied().unwrap_or(0.0);
         if total_len > 2.0 && raw_samples.len() >= 2 {
@@ -5027,9 +5031,16 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                 let wo = single_core_od.max(1.5);
                 (wo, (wo * 0.56).max(1.8))
             };
-            // 커넥터의 정확한 넓이축(xt_wide_axis)을 시작단에서 끝단까지 평행 투영해 두 선이 꼬이거나 겹치지 않게 정렬!
+            // 커넥터의 정확한 넓이축(xt_wide_axis_deg + 시작/끝 회전각)을 시작단에서 끝단까지 평행 투영해 두 선이 꼬이거나 겹치지 않게 정렬!
             let init_t = vec_norm(vec_sub(raw_samples[1], raw_samples[0])).unwrap_or([0.0, 0.0, 1.0]);
-            let mut u_xt = crate::strip_engine::xt_wide_axis(vec_scale(init_t, -1.0));
+            let xt_angle_deg = if matches!(s_fin, "conn_xt30" | "conn_xt60" | "conn_xt90") {
+                crate::strip_engine::active_term_angle_deg(true)
+            } else if matches!(e_fin, "conn_xt30" | "conn_xt60" | "conn_xt90") {
+                crate::strip_engine::active_term_angle_deg(false)
+            } else {
+                0.0
+            };
+            let mut u_xt = crate::strip_engine::xt_wide_axis_deg(vec_scale(init_t, -1.0), xt_angle_deg);
             let mut prev_u = u_xt;
             let mut all_bodies: Vec<String> = Vec::new();
             let mut owned_sketches: Vec<Value> = Vec::new();
@@ -6226,6 +6237,10 @@ pub(crate) fn collect_other_harness_body_names(exclude_bodies: &HashSet<&str>) -
                 || bn.contains("_Shell")
                 || bn.contains("_Hood")
                 || bn.contains("_Gland")
+                || bn.contains("_JScr")
+                || bn.contains("_Pol")
+                || bn.contains("_Skirt")
+                || bn.contains("_Sock")
             {
                 continue;
             }
@@ -8315,14 +8330,26 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
 
     let spec_key = if p.custom_wire_spec_id.trim().is_empty() { p.wire_spec.as_str() } else { p.custom_wire_spec_id.trim() };
     let effective_strip_flag = p.strip_jacket || has_any_fanout_input;
+    let end_fin_preview_check = resolve_effective_end_finish(&p.terminal_finish, &p.terminal_end_finish);
+    let has_military_auto = crate::specs::is_military_connector_finish(&p.terminal_finish)
+        || crate::specs::is_military_connector_finish(end_fin_preview_check);
     let (tag, bundle_od, single_core_od) = resolve_strip_specs(
         &p.sizing_mode,
         spec_key,
         p.wire_count,
         p.custom_od_mm,
-        effective_strip_flag,
+        effective_strip_flag || has_military_auto,
         p.jacket_wall_mm,
     )?;
+    if has_military_auto && !effective_strip_flag {
+        log_msg(
+            Level::Info,
+            &format!(
+                "[Harness-Military] 방산용 연결기 감지 → 심선 수({}C)와 무관하게 외피 강제 적용(Ø{bundle_od:.2}mm, 심선 Ø{single_core_od:.2}mm) 및 외피 OD 기준 곡률반경 산정",
+                p.wire_count
+            ),
+        );
+    }
 
     let mut ctx = ResolveContext::default();
     let mut resolved: Vec<ResolvedWaypoint> = Vec::with_capacity(p.waypoints.len());
@@ -9391,7 +9418,8 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
 
     // 1) 발급된 run_id로 3D 스케치 및 스플라인 작성
     crate::strip_engine::set_active_conn_genders(&p.start_conn_gender, &p.end_conn_gender);
-    set_active_twin_polarized(p.twin_polarized_no_jacket);
+    crate::strip_engine::set_active_term_angles(eff_start_term_angle, eff_end_term_angle);
+    set_active_twin_polarized(p.twin_polarized_no_jacket && !has_military_auto);
     let sk_name = format!("Harness3D_R{run_id}_{tag}");
     let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_name }))?;
     let mut path_sketch = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
@@ -9720,10 +9748,20 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         )?
     };
 
-    if let Some(sk_id) = path_sketch.as_u64() {
-        push_unique_u64(&mut built.owned_features, sk_id);
+    let is_twin_built = built.jacket_body.is_none()
+        && built.all_bodies.iter().any(|b| b.ends_with("_Pos_Red"));
+    if is_twin_built {
+        // v1.16.0: XT30/60/90 적·흑 2선 무외피 모드에서는 기준 중심선 스케치가 두 선 사이 흰색/노란색 찌꺼기로 남지 않도록 즉시 삭제!
+        if let Some(sk_id) = path_sketch.as_u64() {
+            let _ = run_cmd("timeline.delete", json!({ "features": [sk_id] }));
+        }
+        path_sketch = built.jacket_sketch.clone().unwrap_or(Value::Null);
+    } else {
+        if let Some(sk_id) = path_sketch.as_u64() {
+            push_unique_u64(&mut built.owned_features, sk_id);
+        }
+        push_unique_val(&mut built.owned_sketches, &path_sketch);
     }
-    push_unique_val(&mut built.owned_sketches, &path_sketch);
 
     let mut from_port_val: Value = Value::Null;
     let mut to_port_val: Value = Value::Null;
@@ -9750,8 +9788,15 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         hide_sketches_in_browser(&built.owned_sketches);
     }
 
-    // v1.1.0: 사용자 지정 외피 색상(`jacket_color`, x-solidcraft-swatch) 적용
-    if let Some(jhex) = crate::specs::resolve_swatch_color_hex(&p.jacket_color) {
+    // v1.16.0: 사용자 지정 외피 색상(`jacket_color`) 적용 — 방산용 연결기 기본값(auto)은 흑색 군용 재킷(#1f2937)
+    let jhex_opt = crate::specs::resolve_swatch_color_hex(&p.jacket_color).or_else(|| {
+        if has_military_auto && p.jacket_color == "auto" {
+            Some("#1f2937")
+        } else {
+            None
+        }
+    });
+    if let Some(jhex) = jhex_opt {
         let tgt_b = built
             .jacket_body
             .as_deref()
@@ -10396,14 +10441,24 @@ fn route_harness(p: &HarnessParams) -> Result<String, PluginError> {
     let in_preview = is_preview_mode();
 
     let spec_key = if p.custom_wire_spec_id.trim().is_empty() { p.wire_spec.as_str() } else { p.custom_wire_spec_id.trim() };
+    let has_military_route = crate::specs::is_military_connector_finish(&p.terminal_finish)
+        || crate::specs::is_military_connector_finish(resolve_effective_end_finish(&p.terminal_finish, &p.terminal_end_finish));
     let (tag, bundle_od, single_core_od) = resolve_strip_specs(
         &p.sizing_mode,
         spec_key,
         p.wire_count,
         p.custom_od_mm,
-        p.strip_jacket,
+        p.strip_jacket || has_military_route,
         p.jacket_wall_mm,
     )?;
+    if has_military_route && !p.strip_jacket {
+        log_msg(
+            Level::Info,
+            &format!(
+                "[Harness-Military] 방산용 연결기 감지 → 외피 강제 적용(Ø{bundle_od:.2}mm) 및 외피 OD 기준 곡률반경 산정"
+            ),
+        );
+    }
     let min_bend_r = bundle_od * p.bend_factor.max(1.0);
     let mut ctx = ResolveContext::default();
     let area_sq = estimate_area_sq(spec_key, single_core_od);
@@ -13641,14 +13696,24 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     }
 
     let spec_key = if p.custom_wire_spec_id.trim().is_empty() { p.wire_spec.as_str() } else { p.custom_wire_spec_id.trim() };
+    let has_military_edit = crate::specs::is_military_connector_finish(&p.terminal_finish)
+        || crate::specs::is_military_connector_finish(resolve_effective_end_finish(&p.terminal_finish, &p.terminal_end_finish));
     let (tag, bundle_od, single_core_od) = resolve_strip_specs(
         &p.sizing_mode,
         spec_key,
         p.wire_count,
         p.custom_od_mm,
-        p.strip_jacket,
+        p.strip_jacket || has_military_edit,
         p.jacket_wall_mm,
     )?;
+    if has_military_edit && !p.strip_jacket {
+        log_msg(
+            Level::Info,
+            &format!(
+                "[Harness-Military] 수정: 방산용 연결기 감지 → 외피 강제 적용(Ø{bundle_od:.2}mm) 및 외피 OD 기준 곡률반경 산정"
+            ),
+        );
+    }
 
     // v1.3.4: 선 굵기·단자 변경 시 링/Y/핀/페룰 단자가 부착면에 0.000mm 밀착되도록
     // 부착면 기준점(p_mount)을 (1) 신규 선택 부착면 → (2) 저장된 mount_point → (3) 이전 규격 역산 순으로 복원 후
@@ -14653,7 +14718,8 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         straight_margin_mm: Some(p.terminal_straight_mm),
     };
     crate::strip_engine::set_active_conn_genders(&p.start_conn_gender, &p.end_conn_gender);
-    set_active_twin_polarized(p.twin_polarized_no_jacket);
+    crate::strip_engine::set_active_term_angles(p.start_term_angle_deg, p.end_term_angle_deg);
+    set_active_twin_polarized(p.twin_polarized_no_jacket && !has_military_edit);
 
     let mut built = if do_strip {
         let kind = if is_polyline_route {
@@ -14885,12 +14951,22 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
             }
             Err(e) => return Err(e),
         };
-        if let Some(sk_id) = sk_ref.as_u64() {
-            push_unique_u64(&mut b.owned_features, sk_id);
-        }
-        push_unique_val(&mut b.owned_sketches, &sk_ref);
-        if b.jacket_sketch.is_none() {
-            b.jacket_sketch = Some(sk_ref);
+        let is_twin_built_edit = b.jacket_body.is_none()
+            && b.all_bodies.iter().any(|bn| bn.ends_with("_Pos_Red"));
+        if is_twin_built_edit {
+            // v1.16.0: 수정 후에도 XT30/60/90 적·흑 2선 사이 기준 중심선 스케치가 남지 않도록 즉시 삭제
+            if let Some(sk_id) = sk_ref.as_u64() {
+                let _ = run_cmd("timeline.delete", json!({ "features": [sk_id] }));
+            }
+            path_sketch = b.jacket_sketch.clone().unwrap_or(Value::Null);
+        } else {
+            if let Some(sk_id) = sk_ref.as_u64() {
+                push_unique_u64(&mut b.owned_features, sk_id);
+            }
+            push_unique_val(&mut b.owned_sketches, &sk_ref);
+            if b.jacket_sketch.is_none() {
+                b.jacket_sketch = Some(sk_ref);
+            }
         }
         b
     };
@@ -14906,7 +14982,14 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     } else {
         old_rec.get("jacket_color").and_then(|v| v.as_str()).unwrap_or("auto")
     };
-    if let Some(jhex) = crate::specs::resolve_swatch_color_hex(eff_jacket_color) {
+    let eff_jhex_opt = crate::specs::resolve_swatch_color_hex(eff_jacket_color).or_else(|| {
+        if has_military_edit && eff_jacket_color == "auto" {
+            Some("#1f2937")
+        } else {
+            None
+        }
+    });
+    if let Some(jhex) = eff_jhex_opt {
         let tgt_b = built
             .jacket_body
             .as_deref()

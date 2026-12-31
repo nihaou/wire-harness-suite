@@ -933,6 +933,20 @@ pub fn is_vg95234_finish(finish: &str) -> bool {
     matches!(finish, "vg95234_straight" | "vg95234_angle90")
 }
 
+/// v1.16.0: 군용/방산 연결기(VG95234, MIL-DTL-38999/26482/5015, Micro-D) 여부 판정
+/// 양단 중 한쪽이라도 해당하면 심선 수와 무관하게 외피를 강제 적용하고 외피 OD 기준으로 곡률반경을 계산합니다.
+pub fn is_military_connector_finish(finish: &str) -> bool {
+    matches!(
+        finish,
+        "vg95234_straight"
+            | "vg95234_angle90"
+            | "conn_mil38999"
+            | "conn_mil26482"
+            | "conn_mil5015"
+            | "conn_microd"
+    )
+}
+
 /// v1.10.1: 내장 예시 커넥터 7종(M12, Molex, JST, XT60, D-Sub, 앤더슨 파워폴, TE Superseal) 여부 판정
 pub fn is_builtin_connector_finish(finish: &str) -> bool {
     matches!(

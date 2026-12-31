@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.15.3, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.16.0, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.15.3");
+        assert_eq!(manifest["version"], "1.16.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -14856,5 +14856,195 @@ mod tests {
         assert!(pushed > 0, "overlapping sleeve must be pushed apart in 3D");
         assert!(nodes[2][0] > 2.0, "sleeve must separate horizontally along +X, got {:?}", nodes[2]);
         assert!((nodes[0][0] - 0.0).abs() < 1e-4 && (nodes[4][0] - 0.0).abs() < 1e-4, "endpoints pinned");
+    }
+
+    #[test]
+    fn test_v1160_xt_clean_center_rotation_and_military_forced_jacket() {
+        // 1) Military connector predicate
+        for mil in [
+            "vg95234_straight",
+            "vg95234_angle90",
+            "conn_mil38999",
+            "conn_mil26482",
+            "conn_mil5015",
+            "conn_microd",
+        ] {
+            assert!(crate::specs::is_military_connector_finish(mil), "{mil} must be military");
+        }
+        for non_mil in ["conn_xt30", "conn_xt60", "conn_xt90", "conn_anderson", "conn_m12", "none"] {
+            assert!(!crate::specs::is_military_connector_finish(non_mil), "{non_mil} must not be military");
+        }
+
+        // 2) XT rotation angle flips polarity wide axis by 180 deg
+        let tc = [0.0, 0.0, -1.0];
+        let ax0 = crate::strip_engine::xt_wide_axis_deg(tc, 0.0);
+        let ax180 = crate::strip_engine::xt_wide_axis_deg(tc, 180.0);
+        let dot_0_180 = ax0[0] * ax180[0] + ax0[1] * ax180[1] + ax0[2] * ax180[2];
+        assert!(dot_0_180 < -0.999, "180deg rotation must invert XT wide axis, dot={dot_0_180}");
+        let ax90 = crate::strip_engine::xt_wide_axis_deg(tc, 90.0);
+        let dot_0_90 = ax0[0] * ax90[0] + ax0[1] * ax90[1] + ax0[2] * ax90[2];
+        assert!(dot_0_90.abs() < 1e-4, "90deg rotation must be orthogonal, dot={dot_0_90}");
+
+        // 3) XT30/60/90 twin mode MUST NOT emit any stray center pipe (_Sk...) or _CableSk sketch
+        //    AND must delete the unused caller centerline sketch + emit PolP/PolN polarity markers!
+        for xt in ["conn_xt30", "conn_xt60", "conn_xt90"] {
+            let next_id = std::rc::Rc::new(std::cell::Cell::new(10u64));
+            let created_bodies = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+            let created_sketches = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+            let deleted_feats = std::rc::Rc::new(std::cell::RefCell::new(Vec::<u64>::new()));
+            let nid = std::rc::Rc::clone(&next_id);
+            let cb = std::rc::Rc::clone(&created_bodies);
+            let cs = std::rc::Rc::clone(&created_sketches);
+            let df = std::rc::Rc::clone(&deleted_feats);
+            let (res, _) = host::with_mock_host(
+                move |cmd, args| {
+                    let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                    match cmd {
+                        "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                        "storage.get" => Ok(json!({ "document": { "harnesses": {} } }).to_string()),
+                        "storage.patch" => Ok(json!({ "ok": true }).to_string()),
+                        "document.inspect" => Ok(json!({ "timeline": [], "bodies": [], "sketches": [] }).to_string()),
+                        "sketch.create3d" | "sketch.create" => {
+                            let id = nid.get();
+                            nid.set(id + 1);
+                            let nm = v["name"].as_str().unwrap_or("").to_string();
+                            cs.borrow_mut().push(nm);
+                            Ok(json!({ "sketch": id, "id": id }).to_string())
+                        }
+                        "sketch.spline3d.control_point" | "sketch.spline3d" | "sketch.line3d" => {
+                            Ok(json!({ "curves": ["w1"] }).to_string())
+                        }
+                        "solid.pipe" | "solid.extrude" => {
+                            let id = nid.get();
+                            nid.set(id + 1);
+                            let bn = v["body_name"].as_str().unwrap_or("b").to_string();
+                            cb.borrow_mut().push(bn.clone());
+                            Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
+                        }
+                        "timeline.delete" => {
+                            if let Some(arr) = v["features"].as_array() {
+                                for f in arr.iter().filter_map(|x| x.as_u64()) {
+                                    df.borrow_mut().push(f);
+                                }
+                            }
+                            Ok(json!({ "ok": true }).to_string())
+                        }
+                        _ => Ok(json!({ "ok": true }).to_string()),
+                    }
+                },
+                || {
+                    execute_entry(
+                        "auto-spline-harness",
+                        &json!({
+                            "waypoints": [
+                                { "kind": "point", "point": [0.0, 0.0, 10.0] },
+                                { "kind": "point", "point": [90.0, 0.0, 10.0] }
+                            ],
+                            "terminal_finish": xt,
+                            "terminal_end_finish": "same",
+                            "start_conn_gender": "female",
+                            "end_conn_gender": "male",
+                            "start_term_angle_deg": 180.0,
+                            "twin_polarized_no_jacket": true,
+                            "obstacle_mode": "ignore_gravity",
+                            "wire_spec": "kiv_1.5sq",
+                            "wire_count": 2
+                        })
+                        .to_string(),
+                    )
+                },
+            );
+            assert!(res.is_ok(), "{xt} failed: {res:?}");
+            let sks = created_sketches.borrow();
+            assert!(!sks.iter().any(|s| s.ends_with("_CableSk")), "{xt} must NOT create stray _CableSk: {sks:?}");
+            let bodies = created_bodies.borrow();
+            assert!(bodies.iter().any(|b| b.ends_with("_Pos_Red")), "{xt} missing Pos_Red");
+            assert!(bodies.iter().any(|b| b.ends_with("_Neg_Blk")), "{xt} missing Neg_Blk");
+            assert!(!bodies.iter().any(|b| b.contains("_Sk")), "{xt} must NOT create stray center grey pipe: {bodies:?}");
+            assert!(bodies.iter().any(|b| b.contains("_PolP")) && bodies.iter().any(|b| b.contains("_PolN")), "{xt} missing rear polarity dots");
+            assert!(!deleted_feats.borrow().is_empty(), "{xt} must delete unused caller centerline sketch");
+        }
+
+        // 4) Military connector (even 1-core paired with XT90!) forces outer jacket ON,
+        //    computes bend radius from outer jacket OD, removes orange/blue MaleBand/FemCollar,
+        //    and assigns dark military jacket (#1f2937) when jacket_color == "auto".
+        let next_id2 = std::rc::Rc::new(std::cell::Cell::new(100u64));
+        let mil_bodies = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let mil_colors = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, String)>::new()));
+        let nid2 = std::rc::Rc::clone(&next_id2);
+        let mb2 = std::rc::Rc::clone(&mil_bodies);
+        let mc2 = std::rc::Rc::clone(&mil_colors);
+        let (mil_res_r, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(json!({ "document": { "harnesses": {} } }).to_string()),
+                    "storage.patch" => Ok(json!({ "ok": true }).to_string()),
+                    "document.inspect" => Ok(json!({ "timeline": [], "bodies": [], "sketches": [] }).to_string()),
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = nid2.get();
+                        nid2.set(id + 1);
+                        Ok(json!({ "sketch": id, "id": id }).to_string())
+                    }
+                    "sketch.spline3d.control_point" | "sketch.spline3d" | "sketch.line3d" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "solid.pipe" | "solid.extrude" => {
+                        let id = nid2.get();
+                        nid2.set(id + 1);
+                        let bn = v["body_name"].as_str().unwrap_or("b").to_string();
+                        mb2.borrow_mut().push(bn.clone());
+                        Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
+                    }
+                    "appearance.assign" => {
+                        let col = v["color"].as_str().unwrap_or("").to_string();
+                        if let Some(arr) = v["bodies"].as_array() {
+                            for b in arr.iter().filter_map(|x| x.as_str()) {
+                                mc2.borrow_mut().push((b.to_string(), col.clone()));
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "kind": "point", "point": [0.0, 0.0, 10.0] },
+                            { "kind": "point", "point": [120.0, 0.0, 10.0] }
+                        ],
+                        "terminal_finish": "conn_mil38999",
+                        "terminal_end_finish": "conn_xt90",
+                        "start_conn_gender": "female",
+                        "end_conn_gender": "male",
+                        "twin_polarized_no_jacket": true,
+                        "strip_jacket": false,
+                        "jacket_wall_mm": 0.8,
+                        "obstacle_mode": "ignore_gravity",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        let mil_res = mil_res_r.expect("military + XT90 1-core harness must succeed");
+        let parsed: Value = serde_json::from_str(&mil_res).unwrap();
+        let bod = parsed["bundle_od_mm"].as_f64().unwrap();
+        let sod = parsed["single_core_od_mm"].as_f64().unwrap();
+        assert!(bod >= sod + 1.5, "military 1-core must force outer jacket wall (+1.6mm): bundle={bod}, core={sod}");
+        let req_r = parsed["req_r_mm"].as_f64().unwrap();
+        assert!(req_r >= bod * 3.5, "bend radius must scale from outer jacket OD: req_r={req_r}, bundle={bod}");
+        let mb = mil_bodies.borrow();
+        assert!(!mb.iter().any(|b| b.ends_with("_Pos_Red") || b.ends_with("_Neg_Blk")), "military end must disable twin bare wires: {mb:?}");
+        assert!(!mb.iter().any(|b| b.contains("MaleBand") || b.contains("FemCollar")), "MIL-DTL must not have artificial MaleBand/FemCollar");
+        assert!(mb.iter().any(|b| b.contains("M38999_Flange")) && mb.iter().any(|b| b.contains("M38999_Pin1")), "female MIL-38999 must have flange + pins");
+        let mc = mil_colors.borrow();
+        let jbody = parsed["jacket_body"].as_str().or_else(|| parsed["body"].as_str()).unwrap();
+        assert!(mc.iter().any(|(b, c)| b == jbody && c == "#1f2937"), "military auto jacket must default to #1f2937");
     }
 }

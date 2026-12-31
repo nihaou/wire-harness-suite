@@ -8,6 +8,7 @@ use std::cell::RefCell;
 
 thread_local! {
     static ACTIVE_CONN_GENDERS: RefCell<(String, String)> = const { RefCell::new((String::new(), String::new())) };
+    static ACTIVE_TERM_ANGLES: RefCell<(f64, f64)> = const { RefCell::new((0.0, 0.0)) };
 }
 
 /// v1.12.0: 현재 생성/수정 중인 케이블의 시작·끝 커넥터 암수(`"auto"|"male"|"female"`) 설정
@@ -17,10 +18,54 @@ pub(crate) fn set_active_conn_genders(start_g: &str, end_g: &str) {
     });
 }
 
-/// v1.15.0: XT30/XT60/XT90 커넥터 하우징과 극성 2선(+빨강/-검정)이 0.0mm 오차로 공유하는 넓이축(±X) 계산
-pub(crate) fn xt_wide_axis(t_c: [f64; 3]) -> [f64; 3] {
+/// v1.16.0: 현재 생성/수정 중인 케이블의 시작·끝 회전각(도) 설정 — XT30/60/90 하우징 및 적/흑 2선 극성축 연동
+pub(crate) fn set_active_term_angles(start_deg: f64, end_deg: f64) {
+    ACTIVE_TERM_ANGLES.with(|cell| {
+        let s = if start_deg.is_finite() { start_deg } else { 0.0 };
+        let e = if end_deg.is_finite() { end_deg } else { 0.0 };
+        *cell.borrow_mut() = (s, e);
+    });
+}
+
+pub(crate) fn active_term_angle_deg(is_start: bool) -> f64 {
+    ACTIVE_TERM_ANGLES.with(|cell| {
+        let a = *cell.borrow();
+        if is_start { a.0 } else { a.1 }
+    })
+}
+
+/// 단위 축 `axis` 기준 오른손 회전(Rodrigues 공식)
+fn rotate_around_unit_axis(v: [f64; 3], axis: [f64; 3], angle_deg: f64) -> [f64; 3] {
+    if angle_deg.abs() < 1e-6 {
+        return v;
+    }
+    let k = match vec_norm(axis) {
+        Some(u) => u,
+        None => return v,
+    };
+    let rad = angle_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let kv = vec_dot(k, v);
+    let kxv = vec_cross(k, v);
+    vec_add(
+        vec_add(vec_scale(v, c), vec_scale(kxv, s)),
+        vec_scale(k, kv * (1.0 - c)),
+    )
+}
+
+/// v1.16.0: 회전각(`angle_deg`)이 반영된 XT30/XT60/XT90 넓이축(±X) 계산
+/// - `0°`: 평평한 쪽(-x_ax) = + (빨강), 모따기 쪽(+x_ax) = - (검정)
+/// - `180°`: 좌우 +/- 극성 방향 반전
+pub(crate) fn xt_wide_axis_deg(t_c: [f64; 3], angle_deg: f64) -> [f64; 3] {
     let ref_up = if t_c[0].abs() < 0.8 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-    vec_norm(vec_cross(ref_up, t_c)).unwrap_or([1.0, 0.0, 0.0])
+    let base = vec_norm(vec_cross(ref_up, t_c)).unwrap_or([1.0, 0.0, 0.0]);
+    vec_norm(rotate_around_unit_axis(base, t_c, angle_deg)).unwrap_or(base)
+}
+
+/// v1.15.0: XT30/XT60/XT90 커넥터 하우징과 극성 2선(+빨강/-검정)이 0.0mm 오차로 공유하는 넓이축(±X) 계산
+#[allow(dead_code)]
+pub(crate) fn xt_wide_axis(t_c: [f64; 3]) -> [f64; 3] {
+    xt_wide_axis_deg(t_c, 0.0)
 }
 
 fn active_conn_gender(is_start: bool) -> String {
@@ -2292,7 +2337,7 @@ fn plan_jeono_terminal_at_tip(
             // (XT60 D형, D-Sub 사다리꼴 플랜지, Molex/JST 사각+걸쇠, 앤더슨 듀얼 사각, Superseal 타원 방수, M12 육각 너트)
             let d = single_core_od_mm.max(1.8);
             let t_c = eff_t_out; // 전선 -> 커넥터 앞단 팁 방향 단위 벡터
-            let x_ax = xt_wide_axis(t_c);
+            let x_ax = xt_wide_axis_deg(t_c, active_term_angle_deg(is_start));
             let y_ax = vec_norm(vec_cross(t_c, x_ax)).unwrap_or([0.0, 1.0, 0.0]);
 
             let make_rect = |w: f64, h: f64, cy: f64| -> Vec<[f64; 2]> {
@@ -2442,8 +2487,8 @@ fn plan_jeono_terminal_at_tip(
                         _ => "XT60",
                     };
                     let gender = active_conn_gender(is_start);
-                    // 후단 개별 검정 열수축 튜브 2개 (평평한 쪽 -x_ax = +적, 모따기 쪽 +x_ax = -흑)
-                    for (sgn, psuf) in [(-1.0_f64, "BootP"), (1.0_f64, "BootN")] {
+                    // v1.16.0: 후단 개별 검정 열수축 튜브 2개 + 하우징 뒷면 작은 빨강(+)/검정(-) 극성 포인트 표시
+                    for (sgn, psuf, mark_hex) in [(-1.0_f64, "BootP", "#dc2626"), (1.0_f64, "BootN", "#111827")] {
                         let c_off = vec_scale(x_ax, sgn * hp);
                         let p0 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, -rear_mm));
                         let p1 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, -rear_mm * 0.42));
@@ -2459,6 +2504,25 @@ fn plan_jeono_terminal_at_tip(
                                 pts: vec![p0, p1],
                             });
                         }
+                        // 하우징 뒷면 양쪽 작은 극성 식별 점 (평평한 쪽 -x_ax = + 빨강, 모따기 쪽 +x_ax = - 검정)
+                        let mk_d = (bh * 0.22).clamp(1.1, 2.2);
+                        let mk_x = sgn * (bw * 0.40);
+                        let mk_y = bh * 0.46;
+                        let mk_0 = vec_add(
+                            vec_add(vec_add(p_tip, vec_scale(x_ax, mk_x)), vec_scale(y_ax, mk_y)),
+                            vec_scale(t_c, -rear_mm * 0.46),
+                        );
+                        let mk_1 = vec_add(mk_0, vec_scale(t_c, (rear_mm * 0.14).clamp(1.4, 2.4)));
+                        planned_wires.push(PlannedCoreWire {
+                            is_start,
+                            is_terminal: true,
+                            is_marker: false,
+                            core_idx,
+                            body_name: format!("Harness_R{run_id}_{end_tag}_C{}_{pfx}_Pol{}", core_idx + 1, if sgn < 0.0 { "P" } else { "N" }),
+                            od_mm: mk_d,
+                            color_hex: Some(mark_hex),
+                            pts: vec![mk_0, mk_1],
+                        });
                     }
                     let body_back = -rear_mm * 0.48;
                     if gender == "male" {
@@ -2563,44 +2627,176 @@ fn plan_jeono_terminal_at_tip(
                     push_ext("SS_Seal", 1.8, 5.5, make_stadium((d + 11.4).max(15.2), (d + 7.2).max(9.8)), "#eab308");
                 }
                 "conn_mil38999" => {
-                    // v1.13.0: MIL-DTL-38999 Series III — 올리브 드랍 다단 쉘 + 12치 너링 커플링 링 + EMI 백쉘
+                    // v1.16.0: MIL-DTL-38999 Series III — 올리브 드랍 다단 쉘 + 암수 실물형 플랜지/너링/인서트·핀·소켓
                     let shell_od = (d * 2.4).max(16.0).clamp(16.0, 38.0);
+                    let gender = active_conn_gender(is_start);
                     push_cyl("M38999_Boot", -22.0, -12.5, (d + 4.2).max(8.2), "#1f2937", planned_wires);
                     push_cyl("M38999_EMI", -13.0, -7.5, (shell_od * 0.72).max(11.5), "#94a3b8", planned_wires);
                     push_cyl("M38999_Shell", -8.0, 1.5, shell_od * 0.88, "#3f4f3c", planned_wires);
-                    push_ext("M38999_Knurl", 1.0, 7.8, make_knurled_ring(shell_od * 0.56, shell_od * 0.49, 12), "#2f3b2c");
-                    push_cyl("M38999_Tip", 7.5, 9.0, shell_od * 0.80, "#111827", planned_wires);
+                    if gender == "female" {
+                        push_ext("M38999_Flange", 0.5, 3.3, make_bayonet_flange(shell_od * 1.18), "#364133");
+                        push_cyl("M38999_Skirt", 3.0, 8.6, shell_od * 0.84, "#475544", planned_wires);
+                        push_cyl("M38999_Face", 8.2, 9.0, shell_od * 0.68, "#111827", planned_wires);
+                    } else {
+                        push_ext("M38999_Knurl", 1.0, 7.8, make_knurled_ring(shell_od * 0.56, shell_od * 0.49, 12), "#2f3b2c");
+                        push_cyl("M38999_Face", 7.4, 9.0, shell_od * 0.76, "#111827", planned_wires);
+                    }
+                    let pin_r = (shell_od * 0.19).clamp(2.2, 5.2);
+                    let pin_od = (shell_od * 0.085).clamp(1.0, 2.2);
+                    for k in 0..3 {
+                        let ang = (k as f64) * std::f64::consts::TAU / 3.0 - std::f64::consts::FRAC_PI_2;
+                        let off = vec_add(vec_scale(x_ax, pin_r * ang.cos()), vec_scale(y_ax, pin_r * ang.sin()));
+                        let (s0, s1, col, suf, od_k) = if gender == "female" {
+                            (8.4, 11.4, "#f59e0b", "Pin", pin_od)
+                        } else {
+                            (8.3, 9.2, "#334155", "Sock", pin_od * 1.05)
+                        };
+                        planned_wires.push(PlannedCoreWire {
+                            is_start,
+                            is_terminal: true,
+                            is_marker: false,
+                            core_idx,
+                            body_name: format!("Harness_R{run_id}_{end_tag}_C{}_M38999_{suf}{}", core_idx + 1, k + 1),
+                            od_mm: od_k,
+                            color_hex: Some(col),
+                            pts: vec![vec_add(vec_add(p_tip, off), vec_scale(t_c, s0)), vec_add(vec_add(p_tip, off), vec_scale(t_c, s1))],
+                        });
+                    }
                 }
                 "conn_mil26482" => {
-                    // v1.13.0: MIL-DTL-26482 Series II — 소형 베요넷 원형 + 사각 4볼트 플랜지
+                    // v1.16.0: MIL-DTL-26482 Series II — 소형 베요넷 원형 + 암수 실물형 쉘/인서트·핀·소켓
                     let shell_od = (d * 2.1).max(14.0).clamp(14.0, 32.0);
+                    let gender = active_conn_gender(is_start);
                     push_cyl("M26482_Boot", -19.0, -10.5, (d + 3.8).max(7.2), "#1f2937", planned_wires);
                     push_cyl("M26482_Shell", -11.0, 1.5, shell_od * 0.82, "#475544", planned_wires);
-                    push_ext("M26482_Flange", 1.2, 4.0, make_bayonet_flange(shell_od * 1.18), "#364133");
-                    push_ext("M26482_Lock", 3.8, 7.2, make_knurled_ring(shell_od * 0.46, shell_od * 0.41, 8), "#2c3529");
+                    if gender == "female" {
+                        push_ext("M26482_Flange", 0.8, 3.6, make_bayonet_flange(shell_od * 1.22), "#364133");
+                        push_cyl("M26482_Skirt", 3.3, 7.2, shell_od * 0.78, "#475544", planned_wires);
+                        push_cyl("M26482_Face", 6.8, 7.5, shell_od * 0.62, "#111827", planned_wires);
+                    } else {
+                        push_ext("M26482_Lock", 1.2, 6.8, make_knurled_ring(shell_od * 0.48, shell_od * 0.42, 8), "#2c3529");
+                        push_cyl("M26482_Face", 6.5, 7.5, shell_od * 0.70, "#111827", planned_wires);
+                    }
+                    let pin_r = (shell_od * 0.18).clamp(2.0, 4.4);
+                    let pin_od = (shell_od * 0.085).clamp(0.95, 2.0);
+                    for k in 0..3 {
+                        let ang = (k as f64) * std::f64::consts::TAU / 3.0 - std::f64::consts::FRAC_PI_2;
+                        let off = vec_add(vec_scale(x_ax, pin_r * ang.cos()), vec_scale(y_ax, pin_r * ang.sin()));
+                        let (s0, s1, col, suf) = if gender == "female" {
+                            (6.9, 9.6, "#f59e0b", "Pin")
+                        } else {
+                            (6.8, 7.7, "#334155", "Sock")
+                        };
+                        planned_wires.push(PlannedCoreWire {
+                            is_start,
+                            is_terminal: true,
+                            is_marker: false,
+                            core_idx,
+                            body_name: format!("Harness_R{run_id}_{end_tag}_C{}_M26482_{suf}{}", core_idx + 1, k + 1),
+                            od_mm: pin_od,
+                            color_hex: Some(col),
+                            pts: vec![vec_add(vec_add(p_tip, off), vec_scale(t_c, s0)), vec_add(vec_add(p_tip, off), vec_scale(t_c, s1))],
+                        });
+                    }
                 }
                 "conn_mil5015" => {
-                    // v1.13.0: MIL-DTL-5015 — 중하중 원형 나사 체결 + 대형 너링 너트 + 금속 글랜드
+                    // v1.16.0: MIL-DTL-5015 — 중하중 원형 나사 체결 + 암수 실물형 쉘/인서트·핀·소켓
                     let shell_od = (d * 2.8).max(19.0).clamp(19.0, 44.0);
+                    let gender = active_conn_gender(is_start);
                     push_cyl("M5015_Boot", -24.0, -14.0, (d + 5.0).max(9.5), "#1f2937", planned_wires);
                     push_cyl("M5015_Gland", -14.5, -8.0, shell_od * 0.68, "#64748b", planned_wires);
                     push_cyl("M5015_Shell", -8.5, 2.0, shell_od * 0.86, "#334135", planned_wires);
-                    push_ext("M5015_Nut", 1.8, 9.5, make_knurled_ring(shell_od * 0.58, shell_od * 0.50, 14), "#242e25");
-                    push_cyl("M5015_Tip", 9.0, 10.5, shell_od * 0.80, "#111827", planned_wires);
+                    if gender == "female" {
+                        push_ext("M5015_Flange", 1.2, 4.4, make_bayonet_flange(shell_od * 1.20), "#2c3529");
+                        push_cyl("M5015_Skirt", 4.0, 10.0, shell_od * 0.82, "#3f4f3c", planned_wires);
+                        push_cyl("M5015_Face", 9.6, 10.5, shell_od * 0.68, "#111827", planned_wires);
+                    } else {
+                        push_ext("M5015_Nut", 1.8, 9.5, make_knurled_ring(shell_od * 0.58, shell_od * 0.50, 14), "#242e25");
+                        push_cyl("M5015_Face", 9.0, 10.5, shell_od * 0.78, "#111827", planned_wires);
+                    }
+                    let pin_r = (shell_od * 0.21).clamp(2.8, 6.2);
+                    let pin_od = (shell_od * 0.085).clamp(1.15, 2.6);
+                    for k in 0..4 {
+                        let ang = (k as f64) * std::f64::consts::FRAC_PI_2 + std::f64::consts::FRAC_PI_4;
+                        let off = vec_add(vec_scale(x_ax, pin_r * ang.cos()), vec_scale(y_ax, pin_r * ang.sin()));
+                        let (s0, s1, col, suf) = if gender == "female" {
+                            (9.8, 13.0, "#f59e0b", "Pin")
+                        } else {
+                            (9.6, 10.7, "#334155", "Sock")
+                        };
+                        planned_wires.push(PlannedCoreWire {
+                            is_start,
+                            is_terminal: true,
+                            is_marker: false,
+                            core_idx,
+                            body_name: format!("Harness_R{run_id}_{end_tag}_C{}_M5015_{suf}{}", core_idx + 1, k + 1),
+                            od_mm: pin_od,
+                            color_hex: Some(col),
+                            pts: vec![vec_add(vec_add(p_tip, off), vec_scale(t_c, s0)), vec_add(vec_add(p_tip, off), vec_scale(t_c, s1))],
+                        });
+                    }
                 }
                 "conn_microd" => {
-                    // v1.13.0: MIL-DTL-83513 (Micro-D) — 초소형 항공 사다리꼴 쉘 + 넓은 체결 귀 플랜지
+                    // v1.16.0: MIL-DTL-83513 (Micro-D) — 초소형 항공 사다리꼴 쉘 + 잭스크류 포스트 2개 + 암수 핀/소켓
                     let w = (d * 2.6 + 8.0).max(15.5).clamp(15.5, 32.0);
                     let h = (d * 1.4 + 4.2).max(8.5).clamp(8.5, 16.0);
+                    let gender = active_conn_gender(is_start);
                     push_ext("MicroD_Hood", -16.0, -3.5, make_chamfer_rect(w * 0.92, h * 0.95, 1.4), "#1f2937");
                     push_ext("MicroD_Flange", -3.5, -1.0, make_rect(w * 1.38, h * 1.12, 0.0), "#94a3b8");
                     push_ext("MicroD_Shell", -1.0, 5.5, make_dsub_trap(w, h * 0.88), "#cbd5e1");
+                    push_ext("MicroD_Face", 4.6, 5.6, make_dsub_trap(w * 0.82, h * 0.66), "#111827");
+                    // 양쪽 귀 플랜지 위 금속 잭스크류 포스트 2개
+                    for (sgn, jsuf) in [(-1.0_f64, "JScrL"), (1.0_f64, "JScrR")] {
+                        let off = vec_scale(x_ax, sgn * w * 0.56);
+                        let p0 = vec_add(vec_add(p_tip, off), vec_scale(t_c, -1.0));
+                        let p1 = vec_add(vec_add(p_tip, off), vec_scale(t_c, 6.2));
+                        planned_wires.push(PlannedCoreWire {
+                            is_start,
+                            is_terminal: true,
+                            is_marker: false,
+                            core_idx,
+                            body_name: format!("Harness_R{run_id}_{end_tag}_C{}_MicroD_{jsuf}", core_idx + 1),
+                            od_mm: (h * 0.24).clamp(2.0, 3.2),
+                            color_hex: Some("#94a3b8"),
+                            pts: vec![p0, p1],
+                        });
+                    }
+                    // 전면 3핀 또는 3소켓
+                    let pin_od = (h * 0.13).clamp(0.9, 1.5);
+                    for (idx, sgn) in [-1.0_f64, 0.0_f64, 1.0_f64].into_iter().enumerate() {
+                        let off = vec_scale(x_ax, sgn * w * 0.22);
+                        let (s0, s1, col, suf) = if gender == "female" {
+                            (4.8, 6.8, "#f59e0b", "Pin")
+                        } else {
+                            (4.8, 5.75, "#334155", "Sock")
+                        };
+                        planned_wires.push(PlannedCoreWire {
+                            is_start,
+                            is_terminal: true,
+                            is_marker: false,
+                            core_idx,
+                            body_name: format!("Harness_R{run_id}_{end_tag}_C{}_MicroD_{suf}{}", core_idx + 1, idx + 1),
+                            od_mm: pin_od,
+                            color_hex: Some(col),
+                            pts: vec![vec_add(vec_add(p_tip, off), vec_scale(t_c, s0)), vec_add(vec_add(p_tip, off), vec_scale(t_c, s1))],
+                        });
+                    }
                 }
                 _ => {}
             }
-            // v1.15.0: XT30/XT60/XT90은 실물 Amass 형상(노란 돌출 노즈 / 넓은 슈라우드)으로 암수를 구분하므로
-            // 인위적인 주황/청색 띠를 붙이지 않고, 그 외 커넥터만 상·중단 식별 형상을 추가합니다.
-            if !matches!(finish, "conn_anderson" | "conn_xt30" | "conn_xt60" | "conn_xt90") {
+            // v1.16.0: XT30/60/90과 MIL-DTL 4종은 실물 쉘/플랜지/핀·소켓 형상으로 암수를 구분하므로
+            // 인위적인 주황/청색 띠를 붙이지 않고, 일반 커넥터만 식별 띠를 추가합니다.
+            if !matches!(
+                finish,
+                "conn_anderson"
+                    | "conn_xt30"
+                    | "conn_xt60"
+                    | "conn_xt90"
+                    | "conn_mil38999"
+                    | "conn_mil26482"
+                    | "conn_mil5015"
+                    | "conn_microd"
+            ) {
                 let gender = active_conn_gender(is_start);
                 let (front_mm, rear_mm) = crate::specs::builtin_connector_profile_mm(finish);
                 if gender == "male" {
