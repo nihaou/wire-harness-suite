@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.7.7, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.7.8, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.7.7");
+        assert_eq!(manifest["version"], "1.7.8");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -14129,6 +14129,90 @@ mod tests {
         assert!(
             pipes.iter().any(|b| b.contains("_RibHelix")),
             "corrugated loom must build continuous single helical ridge sweep (_RibHelix), got {pipes:?}"
+        );
+    }
+
+    #[test]
+    fn test_v178_default_auto_avoidance_and_ignore_gravity_bypass() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        for name in ["auto-spline-harness", "edit-harness"] {
+            let e = manifest["runtime"]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["name"] == name)
+                .unwrap();
+            assert_eq!(
+                e["input_schema"]["properties"]["avoid_obstacles"]["default"],
+                json!(true),
+                "{name}.avoid_obstacles must default to true in v1.7.8"
+            );
+        }
+
+        // Default (no obstacle_targets, no explicit avoid_obstacles) MUST still inspect scene bodies in gravity_flush!
+        let dist_calls = Rc::new(RefCell::new(0usize));
+        let dc = dist_calls.clone();
+        let next_id = Rc::new(RefCell::new(10800u64));
+        let nid = next_id.clone();
+        let (r, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(json!({ "document": { "harnesses": {} } }).to_string()),
+                    "storage.patch" => Ok(json!({ "ok": true }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": ["Flange"], "timeline": [], "sketches": [] }).to_string()),
+                    "inspect.distance_to_body" => {
+                        *dc.borrow_mut() += 1;
+                        Ok(json!({ "distance_mm": 0.0, "closest": [50.0, 0.0, 10.0], "normal": [0.0, 0.0, 1.0] }).to_string())
+                    }
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d" | "sketch.line3d" | "sketch.circle.center" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" => {
+                        let fid = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        let bn = v["body_name"].as_str().unwrap_or("pipe");
+                        Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
+                    }
+                    "inspect.measure" => Ok(json!({ "length": 100.0 }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                let ui_default_avoid = manifest["runtime"]["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|x| x["name"] == "auto-spline-harness")
+                    .unwrap()["input_schema"]["properties"]["avoid_obstacles"]["default"]
+                    .as_bool()
+                    .unwrap();
+                execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "type": "point", "point": [0.0, 0.0, 10.0] },
+                            { "type": "point", "point": [50.0, 0.0, 10.0] },
+                            { "type": "point", "point": [100.0, 0.0, 10.0] }
+                        ],
+                        "avoid_obstacles": ui_default_avoid,
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "terminal_finish": "none"
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        assert!(r.is_ok(), "default auto-avoidance route must succeed: {r:?}");
+        assert!(
+            *dist_calls.borrow() > 0,
+            "with avoid_obstacles defaulting to true, inspect.distance_to_body MUST run even without obstacle_targets!"
         );
     }
 }
