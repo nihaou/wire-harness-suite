@@ -13434,6 +13434,17 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     } else {
         resolved_e_nf
     };
+    // v1.10.6: 내장 7종 커넥터로 변경 시 이전 링단자 등의 수평 진출 방향을 버리고 부착면 법선(+nf)으로 수직 직립!
+    if crate::specs::is_builtin_connector_finish(&p.terminal_finish) {
+        if let Some(nf) = resolved_s_nf.and_then(vec_norm) {
+            saved_start_exit_pre = Some(nf);
+        }
+    }
+    if crate::specs::is_builtin_connector_finish(new_e_fin_eff) {
+        if let Some(nf) = resolved_e_nf.and_then(vec_norm) {
+            saved_end_exit_pre = Some(nf);
+        }
+    }
     // v1.9.3: 수정 창에서 단자를 추가/변경하거나 각도를 수정할 때도 보스·장애물 방향이면 자동 외측 회전!
     if p.obstacle_mode != "ignore_gravity" && base_pts.len() >= 2 {
         let obs_sel_early = extract_obstacle_body_names(&p.obstacle_targets, &HashSet::new());
@@ -14274,21 +14285,62 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
             } => {
                 // v1.10.4: 수직 커넥터(Molex/M12/VG95234 등) 직후 급반전(145°+)으로 SMLib 실패 시
                 // 내부 제어점을 부드럽게 3패스 완화 후 자동 재시도!
+                // v1.10.6: 실패한 시도에서 남은 임시 스케치 + CableSk 잔여 피처까지 모두 정리
+                let mut stale_ids: Vec<u64> = Vec::new();
                 if let Some(old_sk_id) = sk_ref.as_u64() {
-                    let _ = run_cmd("timeline.delete", json!({ "features": [old_sk_id] }));
+                    stale_ids.push(old_sk_id);
                 }
-                let mut smooth_pts = pts.clone();
-                let n = smooth_pts.len();
-                for _ in 0..3 {
-                    let prev = smooth_pts.clone();
-                    for i in 1..(n - 1) {
-                        for k in 0..3 {
-                            smooth_pts[i][k] =
-                                prev[i][k] * 0.50 + (prev[i - 1][k] + prev[i + 1][k]) * 0.25;
+                let stale_prefix = format!("Harness3D_R{run_id}_{tag}_");
+                if let Ok(doc_st) = run_cmd("document.inspect", json!({ "timeline": "summary", "bodies": false })) {
+                    if let Some(tl) = doc_st.get("timeline").and_then(|v| v.as_array()) {
+                        for row in tl {
+                            let rname = row.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            if rname.starts_with(&stale_prefix) {
+                                if let Some(fid) = row.get("id").and_then(|v| v.as_u64()) {
+                                    if !stale_ids.contains(&fid) {
+                                        stale_ids.push(fid);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                sanitize_control_points_for_smlib_pipe(&mut smooth_pts, bundle_od * 0.5, 1, 1);
+                if !stale_ids.is_empty() {
+                    stale_ids.sort_unstable();
+                    stale_ids.reverse();
+                    let _ = run_cmd("timeline.delete", json!({ "features": stale_ids }));
+                }
+                let mut smooth_pts = pts.clone();
+                let n = smooth_pts.len();
+                // v1.10.6: VG95234·내장 7종 커넥터·핀단자의 수직 진출 제어점은 보호하고 중간 구간만 완화!
+                let pin_s = if saved_start_min_stub > 0.5
+                    || is_vg95234_finish(&p.terminal_finish)
+                    || crate::specs::is_builtin_connector_finish(&p.terminal_finish)
+                {
+                    3.min(n / 3).max(1)
+                } else {
+                    1
+                };
+                let pin_e = if saved_end_min_stub > 0.5
+                    || is_vg95234_finish(new_e_fin_eff)
+                    || crate::specs::is_builtin_connector_finish(new_e_fin_eff)
+                {
+                    3.min(n / 3).max(1)
+                } else {
+                    1
+                };
+                if n > pin_s + pin_e + 1 {
+                    for _ in 0..3 {
+                        let prev = smooth_pts.clone();
+                        for i in pin_s..(n - pin_e) {
+                            for k in 0..3 {
+                                smooth_pts[i][k] =
+                                    prev[i][k] * 0.50 + (prev[i - 1][k] + prev[i + 1][k]) * 0.25;
+                            }
+                        }
+                    }
+                }
+                sanitize_control_points_for_smlib_pipe(&mut smooth_pts, bundle_od * 0.5, pin_s, pin_e);
                 pts = smooth_pts;
                 log_msg(
                     Level::Warn,

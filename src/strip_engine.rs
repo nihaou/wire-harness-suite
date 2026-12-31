@@ -210,6 +210,12 @@ pub(crate) fn resolve_terminal_axis(
             });
         }
     }
+    if crate::specs::is_builtin_connector_finish(finish) {
+        if let Some(nf) = face_nrm.and_then(vec_norm) {
+            // v1.10.6: 내장 7종 커넥터는 부착면이 있으면 기존 수평 방향과 무관하게 항상 법선(+nf)에 수직 직립!
+            return vec_scale(nf, -1.0);
+        }
+    }
     eff_t_out
 }
 
