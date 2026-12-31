@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.9.1, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.9.2, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.9.1");
+        assert_eq!(manifest["version"], "1.9.2");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -14474,5 +14474,61 @@ mod tests {
         ] {
             assert!(edit_props.contains_key(k), "edit-harness must expose `{k}`");
         }
+    }
+
+    #[test]
+    fn test_v192_force_fit_spline_and_register_port_section() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let entries = manifest["runtime"]["entries"].as_array().unwrap();
+        let reg = entries.iter().find(|e| e["name"] == "register-port").unwrap();
+        assert_eq!(reg["input_schema"]["properties"]["action"]["x-solidcraft-section"], json!("대상·작업"));
+        let auto_props = entries.iter().find(|e| e["name"] == "auto-spline-harness").unwrap()["input_schema"]["properties"].as_object().unwrap();
+        assert!(auto_props.contains_key("force_fit_spline"));
+
+        // With auto_bend_radius=true and 3 points, normally use_control switches to true,
+        // but force_fit_spline=true MUST call sketch.spline3d instead of sketch.spline3d.control_point!
+        let spline_cmds: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let sc = spline_cmds.clone();
+        let (r, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    "storage.get" => Ok(json!({ "document": { "harnesses": {} } }).to_string()),
+                    "storage.patch" => Ok(json!({ "ok": true }).to_string()),
+                    "sketch.create3d" => Ok(json!({ "sketch": 901, "name": v["name"] }).to_string()),
+                    "sketch.spline3d" | "sketch.spline3d.control_point" => {
+                        sc.borrow_mut().push(cmd.to_string());
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 0 }).to_string()),
+                    "solid.pipe" => Ok(json!({ "feature": 902, "created_bodies": ["Harness_R1_Test"] }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "kind": "point", "point": [0.0, 0.0, 0.0] },
+                            { "kind": "point", "point": [30.0, 20.0, 0.0] },
+                            { "kind": "point", "point": [60.0, 0.0, 0.0] }
+                        ],
+                        "spline_type": "fit",
+                        "force_fit_spline": true,
+                        "auto_bend_radius": true,
+                        "obstacle_mode": "ignore_gravity",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        r.expect("auto-spline-harness with force_fit_spline=true must succeed");
+        let cmds = spline_cmds.borrow();
+        assert_eq!(cmds.as_slice(), &["sketch.spline3d".to_string()], "force_fit_spline=true must force sketch.spline3d");
     }
 }

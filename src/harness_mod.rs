@@ -188,6 +188,8 @@ struct AutoSplineParams {
     waypoints: Vec<Value>,
     #[serde(default = "default_fit")]
     spline_type: String,
+    #[serde(default)]
+    force_fit_spline: bool,
     #[serde(default = "default_true")]
     create_pipe: bool,
     #[serde(default = "default_center")]
@@ -8978,7 +8980,20 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         .map(|pt| json!([pt[0], pt[1], pt[2]]))
         .collect();
 
-    if p.spline_type == "control" && !use_control {
+    if p.force_fit_spline && p.spline_type == "fit" {
+        if use_control {
+            log_msg(
+                Level::Info,
+                "[Harness-Auto] 통과 스플라인 강제 유지: 중력·회피·곡률보정이 켜져 있어도 sketch.spline3d로 생성합니다.",
+            );
+        }
+        use_control = false;
+    } else if p.spline_type == "fit" && use_control {
+        log_msg(
+            Level::Info,
+            "[Harness-Auto] 통과 스플라인 자동 전환: 원호·곡률·중력·회피 안정성을 위해 제어점 스플라인으로 생성합니다. ('통과 스플라인 강제 유지'로 해제 가능)",
+        );
+    } else if p.spline_type == "control" && !use_control {
         log_msg(
             Level::Info,
             "[Harness-Auto] 제어점 스플라인은 3점 이상 필요하므로 2점 통과 스플라인(sketch.spline3d)으로 생성합니다.",
