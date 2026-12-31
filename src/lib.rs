@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.13.0, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.14.0, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.13.0");
+        assert_eq!(manifest["version"], "1.14.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -14793,5 +14793,62 @@ mod tests {
         let cols = colors.borrow();
         assert!(cols.iter().any(|(b, c)| b.contains("Pos_Red") && c == "#dc2626"), "Pos_Red must be red #dc2626");
         assert!(cols.iter().any(|(b, c)| b.contains("Neg_Blk") && c == "#111827"), "Neg_Blk must be black #111827");
+    }
+
+    #[test]
+    fn test_v1140_sleeve_3d_separation_and_custom_cable_name() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        for ename in ["auto-spline-harness", "edit-harness"] {
+            let props = manifest["runtime"]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["name"] == ename)
+                .unwrap()["input_schema"]["properties"]
+                .as_object()
+                .unwrap();
+            assert!(props.contains_key("custom_name"), "{ename} must expose custom_name");
+        }
+        assert_eq!(
+            crate::harness_mod::harness_display_label("H_R1", &json!({ "display_name": "WH-101" })),
+            "WH-101"
+        );
+        assert_eq!(
+            crate::harness_mod::harness_display_label("H_R1", &json!({})),
+            "H_R1"
+        );
+
+        // Two vertical corrugated looms touching horizontally along X: must separate along +X!
+        let mut nodes = vec![
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 20.0],
+            [0.0, 0.0, 40.0],
+            [0.0, 0.0, 60.0],
+            [0.0, 0.0, 80.0],
+        ];
+        let other = vec!["H_R1_Loom_R2".to_string()];
+        let (pushed, _) = host::with_mock_host(
+            |cmd, args| match cmd {
+                "inspect.distance_to_body" => {
+                    let v: Value = serde_json::from_str(args).unwrap();
+                    let qpts = v["points"].as_array().unwrap();
+                    let results: Vec<Value> = qpts
+                        .iter()
+                        .map(|p| {
+                            let x = p[0].as_f64().unwrap();
+                            let z = p[2].as_f64().unwrap();
+                            let d = ((x - (-3.0)).powi(2) + (z - 40.0).powi(2)).sqrt() - 5.0;
+                            json!({ "distance_mm": d, "closest": [-3.0, 0.0, 40.0] })
+                        })
+                        .collect();
+                    Ok(json!({ "results": results }).to_string())
+                }
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || crate::harness_mod::push_away_from_existing_harnesses_3d(&mut nodes, &other, 5.0, 0.5, 1, 1),
+        );
+        assert!(pushed > 0, "overlapping sleeve must be pushed apart in 3D");
+        assert!(nodes[2][0] > 2.0, "sleeve must separate horizontally along +X, got {:?}", nodes[2]);
+        assert!((nodes[0][0] - 0.0).abs() < 1e-4 && (nodes[4][0] - 0.0).abs() < 1e-4, "endpoints pinned");
     }
 }

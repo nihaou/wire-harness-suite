@@ -2906,6 +2906,28 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
                 ),
             );
         }
+        // v1.14.0: 기존 다른 하네스·보호피복(주름관/편조 등)과 겹치면 3D(X/Y/+Z) 코사인 벨로 자연 우회!
+        let other_hs = crate::harness_mod::collect_other_harness_body_names(&self_excl);
+        if !other_hs.is_empty() && obs_mode_rec != "ignore_gravity" {
+            let pushed = crate::harness_mod::push_away_from_existing_harnesses_3d(
+                &mut work_pts,
+                &other_hs,
+                sleeve_od * 0.5,
+                obs_clear_rec,
+                pin_s,
+                pin_e,
+            );
+            if pushed > 0 {
+                need_cable_rebuild = true;
+                log_msg(
+                    Level::Info,
+                    &format!(
+                        "[Harness-Loom] 기존 하네스·보호피복 {}개와 간섭 감지 → 3D 자연 우회 {pushed}곳 보정",
+                        other_hs.len()
+                    ),
+                );
+            }
+        }
     }
 
     let mut cable_lifted = false;
@@ -3360,8 +3382,9 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
         } else {
             None
         };
+        let disp_lbl = crate::harness_mod::harness_display_label(&hid, &rec);
         let sleeve_timeline_group = if new_feats.len() >= 2 {
-            group_harness_timeline(&format!("{hid} · {label_ko}"), &new_feats, in_preview)
+            group_harness_timeline(&format!("{disp_lbl} · {label_ko}"), &new_feats, in_preview)
         } else {
             None
         };

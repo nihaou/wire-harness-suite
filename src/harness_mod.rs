@@ -186,6 +186,8 @@ struct ConnectPointsParams {
 #[derive(Debug, Deserialize)]
 struct AutoSplineParams {
     waypoints: Vec<Value>,
+    #[serde(default)]
+    custom_name: String,
     #[serde(default = "default_fit")]
     spline_type: String,
     #[serde(default)]
@@ -410,6 +412,8 @@ struct EditHarnessParams {
     target_harness: Vec<Value>,
     #[serde(default)]
     harness_id: String,
+    #[serde(default)]
+    custom_name: String,
     #[serde(default = "default_wire_mode")]
     sizing_mode: String,
     #[serde(default = "default_wire_spec")]
@@ -6210,6 +6214,109 @@ pub(crate) fn lift_over_existing_harnesses(
     total_lifted
 }
 
+/// v1.14.0: 레코드에 사용자 지정 케이블명/도번(`display_name`)이 있으면 반환하고, 없으면 내부 ID(`hid`)를 반환합니다.
+pub(crate) fn harness_display_label(hid: &str, rec: &Value) -> String {
+    rec.get("display_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| hid.to_string())
+}
+
+/// v1.14.0: 기존 하네스 및 보호피복(주름관·편조 등)과 간섭 시
+/// 3D 최근접 표면 법선(`p - closest`, 수평 X/Y 분리 및 교차 +Z 상승 자동 대응) 방향으로
+/// 부드러운 코사인 벨(±16mm) 오프셋을 적용해 자연스럽게 우회합니다.
+pub(crate) fn push_away_from_existing_harnesses_3d(
+    nodes: &mut Vec<[f64; 3]>,
+    other_harness_bodies: &[String],
+    new_radius: f64,
+    clearance_mm: f64,
+    pin_start: usize,
+    pin_end: usize,
+) -> usize {
+    if other_harness_bodies.is_empty() || nodes.len() <= pin_start + pin_end {
+        return 0;
+    }
+    let n = nodes.len();
+    let lo = pin_start.min(n.saturating_sub(1));
+    let hi = n.saturating_sub(pin_end);
+    if lo >= hi {
+        return 0;
+    }
+    let req_dist = (new_radius + clearance_mm.max(0.0) + 0.5).max(1.0);
+    let mut total_pushed = 0usize;
+
+    for _pass in 0..2 {
+        let probes_json: Vec<Value> = nodes[lo..hi].iter().map(|q| json!([q[0], q[1], q[2]])).collect();
+        let mut best: Vec<(f64, [f64; 3])> = nodes[lo..hi].iter().map(|&p| (f64::INFINITY, p)).collect();
+        let mut any_api = false;
+        for bname in other_harness_bodies {
+            let dist_results: Option<Vec<Value>> = run_cmd(
+                "inspect.distance_to_body",
+                json!({ "body": bname, "points": probes_json }),
+            )
+            .ok()
+            .and_then(|v| v.get("results").and_then(|r| r.as_array()).cloned())
+            .filter(|arr| !arr.is_empty());
+            if let Some(dresults) = dist_results {
+                for (i, item) in dresults.iter().take(best.len()).enumerate() {
+                    if let Some(d) = item.get("distance_mm").and_then(|v| v.as_f64()).filter(|d| d.is_finite()) {
+                        any_api = true;
+                        if d < best[i].0 {
+                            let cl = item.get("closest").and_then(parse_vec3).unwrap_or(nodes[lo + i]);
+                            best[i] = (d, cl);
+                        }
+                    }
+                }
+            }
+        }
+        if !any_api {
+            break;
+        }
+        let mut cum = vec![0.0f64; n];
+        for i in 1..n {
+            cum[i] = cum[i - 1] + dist3(nodes[i - 1], nodes[i]);
+        }
+        let mut disp = vec![[0.0f64; 3]; n];
+        let mut pass_hits = 0usize;
+        let bell_half_mm = (new_radius * 4.5).clamp(12.0, 22.0);
+        for (k, &(md, closest)) in best.iter().enumerate() {
+            if md.is_finite() && md < req_dist - 0.1 {
+                let idx = lo + k;
+                let need = (req_dist - md).clamp(0.0, 35.0);
+                if need < 0.15 {
+                    continue;
+                }
+                let raw_n = vec_sub(nodes[idx], closest);
+                let n_out = vec_norm(raw_n).unwrap_or([1.0, 0.0, 0.0]);
+                pass_hits += 1;
+                let s0 = cum[idx];
+                for j in lo..hi {
+                    let ds = (cum[j] - s0).abs();
+                    if ds <= bell_half_mm {
+                        let w = 0.5 * (1.0 + (std::f64::consts::PI * ds / bell_half_mm).cos());
+                        let cand = vec_scale(n_out, need * w);
+                        if vec_len(cand) > vec_len(disp[j]) {
+                            disp[j] = cand;
+                        }
+                    }
+                }
+            }
+        }
+        if pass_hits == 0 {
+            break;
+        }
+        for j in lo..hi {
+            if vec_len(disp[j]) > 1e-4 {
+                nodes[j] = vec_add(nodes[j], disp[j]);
+            }
+        }
+        total_pushed += pass_hits;
+    }
+    total_pushed
+}
+
 /// v1.9.0: 부착면 평면 내에서 벡터 `v`를 단위 법선 `axis` 기준으로 `angle_deg` 회전 (로드리게스 공식)
 fn rotate_vec_around_unit_axis(v: [f64; 3], axis: [f64; 3], angle_deg: f64) -> [f64; 3] {
     let rad = angle_deg.to_radians();
@@ -9151,9 +9258,15 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
     }
 
     // v1.1.0: 독립 컴포넌트 모드(`own_component`): RAII 가드로 종료/에러 시 루트 컴포넌트(0) 복원 보장
+    let custom_disp = p.custom_name.trim().to_string();
+    let eff_label_auto = if custom_disp.is_empty() {
+        format!("H_R{run_id}")
+    } else {
+        custom_disp.clone()
+    };
     let comp_scope = ComponentScope::enter(
         p.own_component,
-        &format!("H_R{run_id} · {tag}"),
+        &format!("{eff_label_auto} · {tag}"),
         in_preview,
     );
 
@@ -9535,12 +9648,12 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
     let clamps_created = built.clamps.clone();
     let hid = format!("H_R{run_id}");
     let body_group = if p.group_bodies {
-        group_harness_bodies(&format!("{hid} · {tag}"), &built.all_bodies, in_preview)
+        group_harness_bodies(&format!("{eff_label_auto} · {tag}"), &built.all_bodies, in_preview)
     } else {
         None
     };
     let timeline_group = if p.group_timeline {
-        group_harness_timeline(&format!("{hid} · {tag}"), &built.owned_features, in_preview)
+        group_harness_timeline(&format!("{eff_label_auto} · {tag}"), &built.owned_features, in_preview)
     } else {
         None
     };
@@ -9562,6 +9675,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         "status": "ok",
         "mode": "auto_spline_3d",
         "harness_id": hid,
+        "display_name": custom_disp,
         "preview": in_preview,
         "sketch": path_sketch,
         "jacket_sketch": built.jacket_sketch,
@@ -9619,6 +9733,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         &hid,
         json!({
             "harness_id": hid,
+        "display_name": custom_disp,
             "route_kind": route_kind_eff,
             "owns_primary_sketch": true,
             "raw_guide_waypoints": base_wp_json.clone(),
@@ -12116,10 +12231,16 @@ pub(crate) fn build_harness_dropdown_choices(
             .filter(|s| !s.is_empty())
             .map(|p| format!(" ↳{p}"))
             .unwrap_or_default();
-        let raw_title = if len > 0.1 {
-            format!("{hid}{parent_tag} · {spec}×{wc} · {len:.0}mm")
+        let disp = harness_display_label(&hid, rec);
+        let id_hdr = if disp != *hid {
+            format!("{disp} ({hid})")
         } else {
-            format!("{hid}{parent_tag} · {spec}×{wc}")
+            hid.clone()
+        };
+        let raw_title = if len > 0.1 {
+            format!("{id_hdr}{parent_tag} · {spec}×{wc} · {len:.0}mm")
+        } else {
+            format!("{id_hdr}{parent_tag} · {spec}×{wc}")
         };
         let title = sanitize_dialog_text(&raw_title, 120);
         if seen_consts.insert(hid.clone()) {
@@ -12625,6 +12746,9 @@ pub(crate) fn update_harness_dialog_fields(
             }
             if let Some(tp) = rec.get("twin_polarized_no_jacket").and_then(|v| v.as_bool()) {
                 set_saved(&mut patch, "twin_polarized_no_jacket", json!(tp));
+            }
+            if let Some(dn) = rec.get("display_name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                set_saved(&mut patch, "custom_name", json!(dn));
             }
         }
     } else if let Some((hid, rec)) = resolved_pol {
@@ -14790,13 +14914,19 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         (false, 0, Vec::new())
     };
 
+    let edit_custom_disp = if !p.custom_name.trim().is_empty() {
+        p.custom_name.trim().to_string()
+    } else {
+        old_rec.get("display_name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string()
+    };
+    let edit_eff_label = if edit_custom_disp.is_empty() { hid.clone() } else { edit_custom_disp.clone() };
     let body_group = if p.group_bodies {
-        group_harness_bodies(&format!("{hid} · {tag}"), &built.all_bodies, in_preview)
+        group_harness_bodies(&format!("{edit_eff_label} · {tag}"), &built.all_bodies, in_preview)
     } else {
         None
     };
     let timeline_group = if p.group_timeline {
-        group_harness_timeline(&format!("{hid} · {tag}"), &built.owned_features, in_preview)
+        group_harness_timeline(&format!("{edit_eff_label} · {tag}"), &built.owned_features, in_preview)
     } else {
         None
     };
@@ -14811,6 +14941,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
 
     let new_rec = json!({
         "harness_id": hid,
+        "display_name": edit_custom_disp,
         "route_kind": new_route_kind,
         "owns_primary_sketch": true,
         "raw_guide_waypoints": base_pts,
@@ -14967,6 +15098,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "status": "ok",
         "mode": "edit_harness",
         "harness_id": hid,
+        "display_name": edit_custom_disp,
         "sketch": path_sketch,
         "jacket_sketch": built.jacket_sketch,
         "cores_sketch": built.cores_sketch,

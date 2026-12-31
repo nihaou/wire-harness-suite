@@ -2283,6 +2283,21 @@ fn rebuild_single_harness_route(
                 s_stem.clamp(3.5, 28.0),
                 e_stem.clamp(3.5, 28.0),
             );
+            // v1.14.0: 경로 수정 후에도 기존 하네스·보호피복과 겹치면 3D 자연 우회!
+            let other_hs = crate::harness_mod::collect_other_harness_body_names(&excl);
+            if !other_hs.is_empty() {
+                let pushed = crate::harness_mod::push_away_from_existing_harnesses_3d(
+                    &mut pts,
+                    &other_hs,
+                    bundle_od * 0.5,
+                    eff_clear,
+                    prot_s,
+                    prot_e,
+                );
+                if pushed > 0 {
+                    is_control_spline = pts.len() >= 3;
+                }
+            }
         }
     }
 

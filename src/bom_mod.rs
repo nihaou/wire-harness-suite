@@ -271,7 +271,7 @@ fn build_bom_rows(
         let status = rec.get("overall_status").and_then(|v| v.as_str()).unwrap_or("PASS").to_string();
 
         rows.push(BomRow {
-            harness_id: hid,
+            harness_id: crate::harness_mod::harness_display_label(&hid, rec),
             category,
             from_port,
             to_port,
@@ -331,7 +331,7 @@ fn build_bom_rows(
             let cut_sum = (plus_len + 2.0 * strip_s) + (minus_len + 2.0 * strip_e) + branch_len_sum;
             let (unit_g, est_g) = estimate_harness_weight_g("custom", core_cnt, jacket_od, core_od, cut_avg, true);
             rows.push(BomRow {
-                harness_id: hid,
+                harness_id: crate::harness_mod::harness_display_label(&hid, rec),
                 category: "Polarity".to_string(),
                 from_port: "-".to_string(),
                 to_port: "-".to_string(),
