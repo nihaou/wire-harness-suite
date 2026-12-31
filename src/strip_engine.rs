@@ -2424,21 +2424,26 @@ fn plan_jeono_terminal_at_tip(
                     push_ext("JST_Flange", 3.0, 5.0, make_rect((d + 6.8).max(9.6), (d + 4.4).max(6.8), 0.0), "#d1d5db");
                 }
                 "conn_xt30" | "conn_xt60" | "conn_xt90" => {
-                    // v1.15.0: 실물 Amass XT30/XT60/XT90 외관 —
-                    // 후단 개별 검정 열수축 튜브 2개(+적/-흑 좌우 분리) + 노란 D-프로파일 하우징
-                    // 수(Male/Plug): 노란 이중 돌출 노즈 + 내부 금색 핀
-                    // 암(Female/Receptacle): 넓은 노란 D형 슈라우드 스커트 + 오목 접점 팁
+                    // v1.15.1: 공식 Amass XT30/XT60/XT90 데이터시트 기준 실물 재설계!
+                    // - 극성: 평평한 쪽(-x_ax) = + (빨강), 모따기 쪽(+x_ax) = - (검정)
+                    // - 수(Male): 노란 이중 돌출 노즈 + 금색 불릿 슬리브 + 어두운 중공 홀
+                    // - 암(Female): 4벽 속 빈 노란 D형 슈라우드 + 내부 금색 핀 2개 실제 구현!
                     let (front_mm, rear_mm, bw, bh, pitch) = crate::specs::xt_connector_dims_mm(finish);
                     let hp = pitch * 0.5;
                     let boot_od = (bh * 0.72).clamp(2.8, 7.6);
+                    let bullet_d: f64 = match finish {
+                        "conn_xt30" => 2.0,
+                        "conn_xt90" => 4.5,
+                        _ => 3.5,
+                    };
                     let pfx = match finish {
                         "conn_xt30" => "XT30",
                         "conn_xt90" => "XT90",
                         _ => "XT60",
                     };
                     let gender = active_conn_gender(is_start);
-                    // 후단 개별 검정 열수축 튜브 2개 (+적=+x_ax, -흑=-x_ax)
-                    for (sgn, psuf) in [(1.0_f64, "BootP"), (-1.0_f64, "BootN")] {
+                    // 후단 개별 검정 열수축 튜브 2개 (평평한 쪽 -x_ax = +적, 모따기 쪽 +x_ax = -흑)
+                    for (sgn, psuf) in [(-1.0_f64, "BootP"), (1.0_f64, "BootN")] {
                         let c_off = vec_scale(x_ax, sgn * hp);
                         let p0 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, -rear_mm));
                         let p1 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, -rear_mm * 0.42));
@@ -2455,12 +2460,11 @@ fn plan_jeono_terminal_at_tip(
                             });
                         }
                     }
-                    // 공통 노란 본체 뒷블록
                     let body_back = -rear_mm * 0.48;
                     if gender == "male" {
-                        // 수(Male/Plug): 뒤 블록 + 앞쪽으로 돌출된 노란 이중 원통 배럴 노즈 + 금색 내부 핀
+                        // 수(Male/Plug): 노란 D형 뒷블록 + 돌출 이중 배럴 노즈 + 금색 불릿 슬리브 + 어두운 내경 팁
                         push_ext(&format!("{pfx}_Body"), body_back, front_mm * 0.12, make_xt60_d(bw, bh), "#eab308");
-                        for (sgn, nsuf) in [(1.0_f64, "NoseP"), (-1.0_f64, "NoseN")] {
+                        for (sgn, nsuf, psuf) in [(-1.0_f64, "NoseP", "P"), (1.0_f64, "NoseN", "N")] {
                             let c_off = vec_scale(x_ax, sgn * hp);
                             let p0 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, front_mm * 0.05));
                             let p1 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, front_mm));
@@ -2474,24 +2478,61 @@ fn plan_jeono_terminal_at_tip(
                                 color_hex: Some("#eab308"),
                                 pts: vec![p0, p1],
                             });
-                            let g0 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, front_mm - 1.2));
-                            let g1 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, front_mm + 0.1));
+                            let g0 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, front_mm - 1.4));
+                            let g1 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, front_mm + 0.06));
                             planned_wires.push(PlannedCoreWire {
                                 is_start,
                                 is_terminal: true,
                                 is_marker: false,
                                 core_idx,
-                                body_name: format!("Harness_R{run_id}_{end_tag}_C{}_{pfx}_Pin{}", core_idx + 1, if sgn > 0.0 { "P" } else { "N" }),
-                                od_mm: bh * 0.46,
+                                body_name: format!("Harness_R{run_id}_{end_tag}_C{}_{pfx}_Pin{psuf}", core_idx + 1),
+                                od_mm: (bullet_d * 1.15).min(bh * 0.62),
                                 color_hex: Some("#f59e0b"),
                                 pts: vec![g0, g1],
                             });
+                            let b0 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, front_mm - 0.6));
+                            let b1 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, front_mm + 0.12));
+                            planned_wires.push(PlannedCoreWire {
+                                is_start,
+                                is_terminal: true,
+                                is_marker: false,
+                                core_idx,
+                                body_name: format!("Harness_R{run_id}_{end_tag}_C{}_{pfx}_Bore{psuf}", core_idx + 1),
+                                od_mm: (bullet_d * 0.72).min(bh * 0.42),
+                                color_hex: Some("#1f2937"),
+                                pts: vec![b0, b1],
+                            });
                         }
                     } else if gender == "female" {
-                        // 암(Female/Receptacle): 넓은 노란 D형 슈라우드 전체 스커트 + 오목 다크 골드 접점
-                        push_ext(&format!("{pfx}_Body"), body_back, front_mm * 0.18, make_xt60_d(bw, bh), "#eab308");
-                        push_ext(&format!("{pfx}_Shroud"), front_mm * 0.10, front_mm, make_xt60_d(bw * 1.12, bh * 1.12), "#eab308");
-                        push_ext(&format!("{pfx}_Face"), front_mm - 0.8, front_mm + 0.05, make_xt60_d(bw * 0.90, bh * 0.86), "#ca8a04");
+                        // 암(Female/Receptacle): 속 빈 4벽 노란 D형 슈라우드 + 내부 금색 핀 2개 실제 구현!
+                        push_ext(&format!("{pfx}_Body"), body_back, front_mm * 0.15, make_xt60_d(bw, bh), "#eab308");
+                        let hw = bw * 0.56;
+                        let hh = bh * 0.56;
+                        let wt = (bh * 0.15).clamp(0.85, 1.7);
+                        let ch = hh * 0.55;
+                        let s0 = front_mm * 0.10;
+                        let s1 = front_mm;
+                        // 상벽, 하벽, 평평한 왼쪽벽(+), 모따기 오른쪽벽(-)
+                        push_ext(&format!("{pfx}_ShroudTop"), s0, s1, vec![[-hw, hh - wt], [hw - ch, hh - wt], [hw - ch + wt * 0.4, hh], [-hw, hh]], "#eab308");
+                        push_ext(&format!("{pfx}_ShroudBot"), s0, s1, vec![[-hw, -hh], [hw - ch + wt * 0.4, -hh], [hw - ch, -hh + wt], [-hw, -hh + wt]], "#eab308");
+                        push_ext(&format!("{pfx}_ShroudFlat"), s0, s1, vec![[-hw, -hh], [-hw + wt, -hh], [-hw + wt, hh], [-hw, hh]], "#eab308");
+                        push_ext(&format!("{pfx}_ShroudChamf"), s0, s1, vec![[hw - ch, -hh], [hw, -hh + ch], [hw, hh - ch], [hw - ch, hh], [hw - ch - wt * 0.55, hh - wt], [hw - wt, hh - ch], [hw - wt, -hh + ch], [hw - ch - wt * 0.55, -hh + wt]], "#eab308");
+                        // 속 빈 슈라우드 내부에 실제로 서 있는 금색 핀 2개!
+                        for (sgn, psuf) in [(-1.0_f64, "P"), (1.0_f64, "N")] {
+                            let c_off = vec_scale(x_ax, sgn * hp);
+                            let p0 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, front_mm * 0.10));
+                            let p1 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, front_mm * 0.88));
+                            planned_wires.push(PlannedCoreWire {
+                                is_start,
+                                is_terminal: true,
+                                is_marker: false,
+                                core_idx,
+                                body_name: format!("Harness_R{run_id}_{end_tag}_C{}_{pfx}_InPin{psuf}", core_idx + 1),
+                                od_mm: bullet_d.min(bh * 0.44),
+                                color_hex: Some("#f59e0b"),
+                                pts: vec![p0, p1],
+                            });
+                        }
                     } else {
                         // 기본(Auto): 깔끔한 노란 D-프로파일 하우징 + 금색 전면 접점
                         push_ext(&format!("{pfx}_Body"), body_back, front_mm * 0.88, make_xt60_d(bw, bh), "#eab308");

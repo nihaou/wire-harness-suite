@@ -5050,7 +5050,11 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                     u_xt
                 })
                 .collect();
-            for (sgn, suf, hex) in [(1.0_f64, "Pos_Red", "#dc2626"), (-1.0_f64, "Neg_Blk", "#111827")] {
+            // v1.15.1: 평평한 쪽(-x_ax) = + 빨강(Pos_Red), 모따기 쪽(+x_ax) = - 검정(Neg_Blk)
+            // 본선 구간은 두 선이 빈틈 없이 밀착(wire_od * 0.50), 양단 커넥터 부트 근처(14mm)에서만 핀 간격(pitch/2)으로 부드럽게 맞춤!
+            let snug_half = wire_od * 0.50;
+            let flare_dist = 14.0_f64;
+            for (sgn, suf, hex) in [(-1.0_f64, "Pos_Red", "#dc2626"), (1.0_f64, "Neg_Blk", "#111827")] {
                 let mut wpts: Vec<[f64; 3]> = Vec::with_capacity(n_steps + 1);
                 for k in 0..=n_steps {
                     let s = s_lo + (s_hi - s_lo) * (k as f64) / (n_steps as f64);
@@ -5066,8 +5070,17 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                         raw_samples[idx][1] + (raw_samples[ni][1] - raw_samples[idx][1]) * lt,
                         raw_samples[idx][2] + (raw_samples[ni][2] - raw_samples[idx][2]) * lt,
                     ];
-                    wpts.push(vec_add(pm, vec_scale(sample_us[k], sgn * half_sep)));
+                    let d_end = (s - s_lo).min(s_hi - s);
+                    let flare = if d_end < flare_dist {
+                        let t = 1.0 - (d_end / flare_dist);
+                        t * t * (3.0 - 2.0 * t)
+                    } else {
+                        0.0
+                    };
+                    let cur_sep = snug_half + (half_sep - snug_half) * flare;
+                    wpts.push(vec_add(pm, vec_scale(sample_us[k], sgn * cur_sep)));
                 }
+                sanitize_control_points_for_smlib_pipe(&mut wpts, wire_od * 0.5, 1, 1);
                 let sk_nm = format!("Harness3D_R{run_id}_{tag}_{suf}_Sk");
                 let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_nm }))?;
                 let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_nm));
@@ -5080,12 +5093,8 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                         sk_ref = fid;
                     }
                 }
-                if let Some(sk_id) = sk_ref.as_u64() {
-                    push_unique_u64(&mut owned_features, sk_id);
-                }
-                push_unique_val(&mut owned_sketches, &sk_ref);
                 let bname = format!("Harness_R{run_id}_{tag}_{suf}");
-                let p_res = run_cmd(
+                let p_first = run_cmd(
                     "solid.pipe",
                     json!({
                         "path_sketch": sk_ref,
@@ -5095,7 +5104,62 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                         "body_name": bname,
                         "name": format!("{bname} Pipe")
                     }),
-                )?;
+                );
+                let p_res = match p_first {
+                    Ok(ok) => {
+                        if let Some(sk_id) = sk_ref.as_u64() {
+                            push_unique_u64(&mut owned_features, sk_id);
+                        }
+                        push_unique_val(&mut owned_sketches, &sk_ref);
+                        ok
+                    }
+                    Err(e) if {
+                        let m = format!("{e:?}");
+                        wpts.len() >= 4 && (m.contains("NonMonotonic") || m.contains("CurveCusp") || m.contains("SMLib sweep"))
+                    } => {
+                        if let Some(old_id) = sk_ref.as_u64() {
+                            let _ = run_cmd("timeline.delete", json!({ "features": [old_id] }));
+                        }
+                        let nw = wpts.len();
+                        for _ in 0..4 {
+                            let prev = wpts.clone();
+                            for i in 1..(nw - 1) {
+                                for c in 0..3 {
+                                    wpts[i][c] = prev[i][c] * 0.50 + (prev[i - 1][c] + prev[i + 1][c]) * 0.25;
+                                }
+                            }
+                        }
+                        sanitize_control_points_for_smlib_pipe(&mut wpts, wire_od * 0.5, 1, 1);
+                        let sk_nm2 = format!("Harness3D_R{run_id}_{tag}_{suf}_FixSk");
+                        let sk_res2 = run_cmd("sketch.create3d", json!({ "name": sk_nm2 }))?;
+                        let mut sk_ref2 = extract_scalar_sketch_ref(&sk_res2).unwrap_or_else(|| json!(sk_nm2));
+                        let wpts_j2: Vec<Value> = wpts.iter().map(|q| json!([q[0], q[1], q[2]])).collect();
+                        let sp_res2 = run_cmd("sketch.spline3d.control_point", json!({ "points": wpts_j2 }))?;
+                        let curves2 = extract_created_curves_3d(&sp_res2);
+                        let fin_res2 = run_cmd("sketch.finish", json!({}))?;
+                        if sk_ref2.is_string() {
+                            if let Some(fid) = extract_scalar_sketch_ref(&fin_res2).filter(|v| v.is_number()) {
+                                sk_ref2 = fid;
+                            }
+                        }
+                        if let Some(sk_id) = sk_ref2.as_u64() {
+                            push_unique_u64(&mut owned_features, sk_id);
+                        }
+                        push_unique_val(&mut owned_sketches, &sk_ref2);
+                        run_cmd(
+                            "solid.pipe",
+                            json!({
+                                "path_sketch": sk_ref2,
+                                "path": curves2,
+                                "diameter": mm_expr(wire_od),
+                                "operation": "new",
+                                "body_name": bname,
+                                "name": format!("{bname} Pipe")
+                            }),
+                        )?
+                    }
+                    Err(e) => return Err(e),
+                };
                 if let Some(fid) = p_res.get("feature").and_then(|v| v.as_u64()) {
                     push_unique_u64(&mut owned_features, fid);
                 }

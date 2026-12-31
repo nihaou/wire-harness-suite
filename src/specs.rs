@@ -958,12 +958,12 @@ pub fn is_twin_power_connector_finish(finish: &str) -> bool {
     matches!(finish, "conn_xt30" | "conn_xt60" | "conn_xt90" | "conn_anderson")
 }
 
-/// v1.15.0: XT30/XT60/XT90 실물 Amass 치수 반환: (front_mm, rear_mm, body_w, body_h, pin_pitch)
+/// v1.15.1: XT30/XT60/XT90 공식 Amass 데이터시트 치수: (front_mm, rear_mm, body_w, body_h, pin_pitch)
 pub fn xt_connector_dims_mm(finish: &str) -> (f64, f64, f64, f64, f64) {
     match finish {
         "conn_xt30" => (6.2, 11.0, 10.2, 5.2, 5.0),
         "conn_xt60" => (8.0, 15.0, 15.6, 8.1, 7.2),
-        "conn_xt90" => (10.5, 20.0, 21.2, 10.8, 9.8),
+        "conn_xt90" => (10.5, 20.0, 21.0, 11.0, 8.0),
         _ => (0.0, 0.0, 0.0, 0.0, 0.0),
     }
 }
