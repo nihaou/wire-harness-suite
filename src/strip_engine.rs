@@ -362,6 +362,9 @@ pub(crate) fn terminal_cable_trim_mm(
         "ring_terminal" | "fork_terminal" | "pin_terminal" => {
             terminal_end_lead_spec(finish, area_sq, core_od_mm, bolt_size, anchor, 10.0).trim_mm
         }
+        f if crate::specs::is_builtin_connector_finish(f) => {
+            terminal_end_lead_spec(f, area_sq, core_od_mm, bolt_size, anchor, 10.0).trim_mm
+        }
         _ => 0.0,
     }
 }
@@ -2448,7 +2451,9 @@ pub(crate) fn build_direct_end_terminals(
             let s_pos = if is_start { 0.0 } else { total_len };
             let (p_tip, t_raw, _, _) = eval_curve_frame(samples, cum_s, frames, s_pos);
             let t_out = if is_start { vec_scale(t_raw, -1.0) } else { t_raw };
-            if matches!(fin, "ring_terminal" | "fork_terminal" | "pin_terminal") {
+            if matches!(fin, "ring_terminal" | "fork_terminal" | "pin_terminal")
+                || crate::specs::is_builtin_connector_finish(fin)
+            {
                 plan_jeono_terminal_at_tip(
                     fin,
                     is_start,
@@ -2656,7 +2661,8 @@ pub(crate) fn build_stripped_cores_and_colors(
             if use_common_crimp {
                 let comb_area = term_opts.area_sq * (wire_count.max(1) as f64);
                 let comb_od = jacket_od_mm.max(single_core_od_mm * 1.45);
-                let is_jeono_lug = matches!(end_finish, "ring_terminal" | "fork_terminal" | "pin_terminal");
+                let is_jeono_lug = matches!(end_finish, "ring_terminal" | "fork_terminal" | "pin_terminal")
+                    || crate::specs::is_builtin_connector_finish(end_finish);
                 let cyl_spec = terminal_finish_spec(end_finish, comb_od);
                 let u_insul_end = if is_jeono_lug {
                     let trim_mm = terminal_cable_trim_mm(
@@ -2765,7 +2771,8 @@ pub(crate) fn build_stripped_cores_and_colors(
 
             for (ci, &[ox, oy]) in offsets.iter().enumerate() {
                 let core_fin = term_opts.finish_for_core(is_start, ci);
-                let is_jeono_lug = matches!(core_fin, "ring_terminal" | "fork_terminal" | "pin_terminal");
+                let is_jeono_lug = matches!(core_fin, "ring_terminal" | "fork_terminal" | "pin_terminal")
+                    || crate::specs::is_builtin_connector_finish(core_fin);
                 let cyl_spec = terminal_finish_spec(core_fin, single_core_od_mm);
                 let (color_tag, _) = CORE_PALETTE[ci % CORE_PALETTE.len()];
 
@@ -3137,7 +3144,9 @@ pub(crate) fn build_stripped_cores_and_colors(
         let s_fin = term_opts.start_finish;
         let e_fin = term_opts.effective_end();
         let trim_for = |fin: &str| -> f64 {
-            if matches!(fin, "ring_terminal" | "fork_terminal" | "pin_terminal") {
+            if matches!(fin, "ring_terminal" | "fork_terminal" | "pin_terminal")
+                || crate::specs::is_builtin_connector_finish(fin)
+            {
                 terminal_cable_trim_mm(
                     fin,
                     term_opts.area_sq,
@@ -3187,7 +3196,9 @@ pub(crate) fn build_stripped_cores_and_colors(
                 let (pc, t_raw, uc, vc) = eval_curve_frame(samples, cum_s, frames, s_pos);
                 let p_tip = vec_add(pc, vec_add(vec_scale(uc, ox), vec_scale(vc, oy)));
                 let t_out = if is_s { vec_scale(t_raw, -1.0) } else { t_raw };
-                if matches!(fin, "ring_terminal" | "fork_terminal" | "pin_terminal") {
+                if matches!(fin, "ring_terminal" | "fork_terminal" | "pin_terminal")
+                    || crate::specs::is_builtin_connector_finish(fin)
+                {
                     plan_jeono_terminal_at_tip(
                         fin,
                         is_s,

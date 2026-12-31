@@ -13531,6 +13531,93 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     base_pts[0] = new_s_anchor;
     base_pts[last_bp_idx] = new_e_anchor;
 
+    // v1.10.3: 수정 창(edit-harness)에서 VG95234 부트 방향·각도·면반전·타입을 바꾸면
+    // 새 각도로 커넥터를 재생성하고, Create-Then-Delete로 기존 커넥터를 안전하게 교체!
+    let old_s_orient = old_rec.get("start_term_orient").and_then(|v| v.as_str()).unwrap_or("auto");
+    let old_e_orient = old_rec.get("end_term_orient").and_then(|v| v.as_str()).unwrap_or("auto");
+    let need_vg_rebuild_s = is_vg95234_finish(&p.terminal_finish)
+        && (old_s_fin_raw != p.terminal_finish
+            || old_s_orient != p.start_term_orient
+            || (p.start_term_angle_deg - old_s_angle_deg).abs() > 0.1
+            || p.start_flip_face != old_s_flip);
+    let need_vg_rebuild_e = is_vg95234_finish(new_e_fin_eff)
+        && (old_e_fin_eff != new_e_fin_eff
+            || old_e_orient != p.end_term_orient
+            || (p.end_term_angle_deg - old_e_angle_deg).abs() > 0.1
+            || p.end_flip_face != old_e_flip);
+    let mut rebuilt_vg_s: Option<HarnessEndVgOutput> = None;
+    let mut rebuilt_vg_e: Option<HarnessEndVgOutput> = None;
+    let vg_rebuild_run_id = if need_vg_rebuild_s || need_vg_rebuild_e {
+        next_harness_run_id()
+    } else {
+        0
+    };
+    if need_vg_rebuild_s {
+        if let (Some(pm), Some(nf)) = (resolved_s_mount_pt, resolved_s_nf.and_then(vec_norm)) {
+            let s_shell = old_rec.get("vg95234_start_shell").and_then(|v| v.as_str()).unwrap_or("auto");
+            let vg = build_vg95234_for_harness_end(
+                "S",
+                vg_rebuild_run_id,
+                pm,
+                nf,
+                base_pts[last_bp_idx],
+                p.terminal_finish == "vg95234_angle90",
+                "auto",
+                s_shell,
+                bundle_od,
+                p.wire_count,
+                &p.start_term_orient,
+                p.start_term_angle_deg,
+                90.0,
+                p.hide_helper_sketches,
+                in_preview,
+            )?;
+            base_pts[0] = vg.port_pt;
+            saved_start_exit_pre = Some(vg.port_dir);
+            rebuilt_vg_s = Some(vg);
+            log_msg(
+                Level::Info,
+                &format!(
+                    "[Harness-Edit] 시작단 VG95234 부트 방향·각도 재생성: orient={}, angle={:+.0}°",
+                    p.start_term_orient, p.start_term_angle_deg
+                ),
+            );
+        }
+    }
+    if need_vg_rebuild_e {
+        if let (Some(pm), Some(nf)) = (resolved_e_mount_pt, resolved_e_nf.and_then(vec_norm)) {
+            let e_shell = old_rec.get("vg95234_end_shell").and_then(|v| v.as_str()).unwrap_or("auto");
+            let vg = build_vg95234_for_harness_end(
+                "E",
+                vg_rebuild_run_id,
+                pm,
+                nf,
+                base_pts[0],
+                new_e_fin_eff == "vg95234_angle90",
+                "auto",
+                e_shell,
+                bundle_od,
+                p.wire_count,
+                &p.end_term_orient,
+                p.end_term_angle_deg,
+                90.0,
+                p.hide_helper_sketches,
+                in_preview,
+            )?;
+            base_pts[last_bp_idx] = vg.port_pt;
+            saved_end_exit_pre = Some(vg.port_dir);
+            rebuilt_vg_e = Some(vg);
+            log_msg(
+                Level::Info,
+                &format!(
+                    "[Harness-Edit] 끝단 VG95234 부트 방향·각도 재생성: orient={}, angle={:+.0}°",
+                    p.end_term_orient, p.end_term_angle_deg
+                ),
+            );
+        }
+    }
+    let mount_anchor_changed = mount_anchor_changed || rebuilt_vg_s.is_some() || rebuilt_vg_e.is_some();
+
     let old_route_kind = old_rec
         .get("route_kind")
         .and_then(|v| v.as_str())
@@ -14246,10 +14333,38 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         old_sleeves
     };
 
-    // VG95234 커넥터 바디·피처 보호 (규격 변경 시 커넥터 유지)
+    // VG95234 커넥터 바디·피처 보호 (규격 변경 시 유지, 부트 각도/방향 변경 시 새 커넥터로 교체)
     let doc_snap = run_cmd("document.inspect", json!({ "timeline": "summary", "bodies": "names" })).ok();
     let vg_keep = collect_protected_vg_assets(&old_rec, doc_snap.as_ref());
-    for vb in &vg_keep.bodies {
+    let (final_vg_s_bodies, final_vg_s_feats, final_vg_s_sks, final_vg_s_shell) = match &rebuilt_vg_s {
+        Some(vg) => (
+            vg.all_bodies.clone(),
+            vg.owned_features.clone(),
+            vg.owned_sketches.clone(),
+            json!(vg.shell_size),
+        ),
+        None => (
+            vg_keep.start_bodies.clone(),
+            vg_keep.start_features.clone(),
+            vg_keep.start_sketches.clone(),
+            old_rec.get("vg95234_start_shell").cloned().unwrap_or(Value::Null),
+        ),
+    };
+    let (final_vg_e_bodies, final_vg_e_feats, final_vg_e_sks, final_vg_e_shell) = match &rebuilt_vg_e {
+        Some(vg) => (
+            vg.all_bodies.clone(),
+            vg.owned_features.clone(),
+            vg.owned_sketches.clone(),
+            json!(vg.shell_size),
+        ),
+        None => (
+            vg_keep.end_bodies.clone(),
+            vg_keep.end_features.clone(),
+            vg_keep.end_sketches.clone(),
+            old_rec.get("vg95234_end_shell").cloned().unwrap_or(Value::Null),
+        ),
+    };
+    for vb in final_vg_s_bodies.iter().chain(final_vg_e_bodies.iter()) {
         if !built.all_bodies.contains(vb) {
             built.all_bodies.push(vb.clone());
         }
@@ -14257,10 +14372,10 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
             built.terminal_bodies.push(vb.clone());
         }
     }
-    for vf in &vg_keep.features {
+    for vf in final_vg_s_feats.iter().chain(final_vg_e_feats.iter()) {
         push_unique_u64(&mut built.owned_features, *vf);
     }
-    for vs in &vg_keep.sketches {
+    for vs in final_vg_s_sks.iter().chain(final_vg_e_sks.iter()) {
         push_unique_val(&mut built.owned_sketches, vs);
     }
 
@@ -14401,14 +14516,14 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "start_flip_face": p.start_flip_face,
         "end_flip_face": p.end_flip_face,
         "auto_bend_radius": p.auto_bend_radius,
-        "vg95234_start_shell": old_rec.get("vg95234_start_shell").cloned().unwrap_or(Value::Null),
-        "vg95234_end_shell": old_rec.get("vg95234_end_shell").cloned().unwrap_or(Value::Null),
-        "vg_start_bodies": vg_keep.start_bodies,
-        "vg_start_features": vg_keep.start_features,
-        "vg_start_sketches": vg_keep.start_sketches,
-        "vg_end_bodies": vg_keep.end_bodies,
-        "vg_end_features": vg_keep.end_features,
-        "vg_end_sketches": vg_keep.end_sketches,
+        "vg95234_start_shell": final_vg_s_shell,
+        "vg95234_end_shell": final_vg_e_shell,
+        "vg_start_bodies": final_vg_s_bodies,
+        "vg_start_features": final_vg_s_feats,
+        "vg_start_sketches": final_vg_s_sks,
+        "vg_end_bodies": final_vg_e_bodies,
+        "vg_end_features": final_vg_e_feats,
+        "vg_end_sketches": final_vg_e_sks,
         "parent_harness_id": old_rec.get("parent_harness_id").cloned().unwrap_or(Value::Null),
         "attach_mode": old_rec.get("attach_mode").cloned().unwrap_or(Value::Null),
         "core_index": old_rec.get("core_index").cloned().unwrap_or(Value::Null),
