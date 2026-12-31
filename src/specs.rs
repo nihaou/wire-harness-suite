@@ -1028,6 +1028,138 @@ pub fn auto_vg95234_shell_for_od(bundle_od_mm: f64) -> &'static str {
     }
 }
 
+/// v1.17.0: MIL-DTL-38999 Series III 표준 쉘 사이즈 코드 자동 매핑 (외경 mm 기준)
+pub fn auto_mil38999_shell_for_od(bundle_od_mm: f64) -> &'static str {
+    if bundle_od_mm <= 5.5 {
+        "09"
+    } else if bundle_od_mm <= 7.5 {
+        "11"
+    } else if bundle_od_mm <= 9.5 {
+        "13"
+    } else if bundle_od_mm <= 11.8 {
+        "15"
+    } else if bundle_od_mm <= 14.0 {
+        "17"
+    } else if bundle_od_mm <= 16.5 {
+        "19"
+    } else if bundle_od_mm <= 19.2 {
+        "21"
+    } else if bundle_od_mm <= 22.0 {
+        "23"
+    } else {
+        "25"
+    }
+}
+
+/// v1.17.0: MIL-DTL-26482 Series II 표준 쉘 사이즈 코드 자동 매핑 (외경 mm 기준)
+pub fn auto_mil26482_shell_for_od(bundle_od_mm: f64) -> &'static str {
+    if bundle_od_mm <= 5.2 {
+        "08"
+    } else if bundle_od_mm <= 7.0 {
+        "10"
+    } else if bundle_od_mm <= 9.2 {
+        "12"
+    } else if bundle_od_mm <= 11.5 {
+        "14"
+    } else if bundle_od_mm <= 14.0 {
+        "16"
+    } else if bundle_od_mm <= 16.5 {
+        "18"
+    } else if bundle_od_mm <= 19.5 {
+        "20"
+    } else if bundle_od_mm <= 22.5 {
+        "22"
+    } else {
+        "24"
+    }
+}
+
+/// v1.17.0: MIL-DTL-5015 표준 쉘 사이즈 코드 자동 매핑 (외경 mm 기준)
+pub fn auto_mil5015_shell_for_od(bundle_od_mm: f64) -> &'static str {
+    if bundle_od_mm <= 6.5 {
+        "10SL"
+    } else if bundle_od_mm <= 8.2 {
+        "12S"
+    } else if bundle_od_mm <= 10.0 {
+        "14S"
+    } else if bundle_od_mm <= 12.2 {
+        "16S"
+    } else if bundle_od_mm <= 15.0 {
+        "18"
+    } else if bundle_od_mm <= 18.0 {
+        "20"
+    } else if bundle_od_mm <= 21.0 {
+        "22"
+    } else if bundle_od_mm <= 24.5 {
+        "24"
+    } else if bundle_od_mm <= 29.0 {
+        "28"
+    } else if bundle_od_mm <= 35.0 {
+        "32"
+    } else {
+        "36"
+    }
+}
+
+/// v1.17.0: MIL-DTL-83513 (Micro-D) 극수 기반 표준 쉘 코드 자동 매핑
+pub fn auto_microd_shell_for_wires(wire_count: u32) -> &'static str {
+    if wire_count <= 9 {
+        "A(9P)"
+    } else if wire_count <= 15 {
+        "B(15P)"
+    } else if wire_count <= 21 {
+        "C(21P)"
+    } else if wire_count <= 25 {
+        "D(25P)"
+    } else if wire_count <= 31 {
+        "E(31P)"
+    } else if wire_count <= 37 {
+        "F(37P)"
+    } else {
+        "G(51P)"
+    }
+}
+
+/// v1.17.0: MIL-DTL 4종 표준 품번·쉘 코드 생성 (BOM/로그/저장 메타데이터 공용)
+pub fn format_military_part_code(
+    finish: &str,
+    gender: &str,
+    bundle_od_mm: f64,
+    wire_count: u32,
+) -> Option<String> {
+    let is_recp = gender == "female";
+    match finish {
+        "conn_mil38999" => {
+            let sh = auto_mil38999_shell_for_od(bundle_od_mm);
+            let pfx = if is_recp { "D38999/20" } else { "D38999/26" };
+            Some(format!("{pfx}-{sh}"))
+        }
+        "conn_mil26482" => {
+            let sh = auto_mil26482_shell_for_od(bundle_od_mm);
+            let pfx = if is_recp { "MS3470" } else { "MS3476" };
+            Some(format!("{pfx}-{sh}"))
+        }
+        "conn_mil5015" => {
+            let sh = auto_mil5015_shell_for_od(bundle_od_mm);
+            let pfx = if is_recp { "MS3102" } else { "MS3106" };
+            Some(format!("{pfx}-{sh}"))
+        }
+        "conn_microd" => {
+            let sh = auto_microd_shell_for_wires(wire_count);
+            let code = sh.chars().next().unwrap_or('A');
+            let pfx = if is_recp { "M83513/04" } else { "M83513/03" };
+            Some(format!("{pfx}-{code} ({sh})"))
+        }
+        _ => None,
+    }
+}
+
+/// v1.17.0: XT30/60/90·Anderson 무외피 2선(적/흑 밀착 병렬) 위 보호피복 적용 시 두 선을 모두 감싸는 등가 외경(mm) 산출
+pub fn effective_twin_sleeve_base_od(single_core_od_mm: f64, bundle_od_mm: f64) -> f64 {
+    let wire_od = single_core_od_mm.clamp(1.6, 5.2);
+    (wire_od * 2.0 + 0.4).max(bundle_od_mm)
+}
+
 /// 원형 다심 묶음 외경 간이 근사식: count == 1이면 단선 외경, 이상이면 d * 1.15 * sqrt(n)
 pub fn calc_bundle_od(single_od_mm: f64, count: u32) -> f64 {
     if count <= 1 {

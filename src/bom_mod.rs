@@ -153,10 +153,16 @@ fn build_bom_rows(
 
         let vg_s_shell = rec.get("vg95234_start_shell").and_then(|v| v.as_str());
         let vg_e_shell = rec.get("vg95234_end_shell").and_then(|v| v.as_str());
+        let mil_s_part = rec.get("mil_start_part").and_then(|v| v.as_str());
+        let mil_e_part = rec.get("mil_end_part").and_then(|v| v.as_str());
+        let s_gender = rec.get("start_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
+        let e_gender = rec.get("end_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
 
         let summarize_end = |default_fin: &str,
                              is_vg: bool,
                              vg_shell: Option<&str>,
+                             mil_part: Option<&str>,
+                             gender: &str,
                              strip_len: f64,
                              core_fins: &[String]|
          -> (u32, Option<String>) {
@@ -168,6 +174,14 @@ fn build_bom_rows(
                     format_terminal_label(default_fin, area_sq, core_od, bolt_size)
                 };
                 return (1, Some(lbl));
+            }
+            if let Some(code) = mil_part
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| crate::specs::format_military_part_code(default_fin, gender, jacket_od, wire_count))
+            {
+                let base_lbl = format_terminal_label(default_fin, area_sq, core_od, bolt_size);
+                return (1, Some(format!("{base_lbl} [{code}]")));
             }
             if strip_on && strip_len <= 0.2 {
                 return (0, None);
@@ -214,8 +228,8 @@ fn build_bom_rows(
             (qty, Some(format_terminal_label(default_fin, area_sq, core_od, bolt_size)))
         };
 
-        let (start_qty, start_lbl) = summarize_end(start_term, start_is_vg, vg_s_shell, strip_s, &start_core_fins);
-        let (end_qty, end_lbl) = summarize_end(end_term, end_is_vg, vg_e_shell, strip_e, &end_core_fins);
+        let (start_qty, start_lbl) = summarize_end(start_term, start_is_vg, vg_s_shell, mil_s_part, s_gender, strip_s, &start_core_fins);
+        let (end_qty, end_lbl) = summarize_end(end_term, end_is_vg, vg_e_shell, mil_e_part, e_gender, strip_e, &end_core_fins);
         let term_qty = start_qty + end_qty;
         let term_finish = match (start_lbl, end_lbl) {
             (None, None) => "없음".to_string(),

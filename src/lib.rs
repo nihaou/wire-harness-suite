@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.16.0, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.17.0, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.16.0");
+        assert_eq!(manifest["version"], "1.17.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -15046,5 +15046,152 @@ mod tests {
         let mc = mil_colors.borrow();
         let jbody = parsed["jacket_body"].as_str().or_else(|| parsed["body"].as_str()).unwrap();
         assert!(mc.iter().any(|(b, c)| b == jbody && c == "#1f2937"), "military auto jacket must default to #1f2937");
+    }
+
+    #[test]
+    fn test_v1170_recommendations_all_four() {
+        // 1) Twin sleeve equivalent OD expands to wrap both red & black wires
+        let env = crate::specs::effective_twin_sleeve_base_od(3.0, 3.0);
+        assert!((env - 6.4).abs() < 1e-6, "twin sleeve OD should be 2*3.0 + 0.4 = 6.4, got {env}");
+
+        // 2) host_calls raised to 768 in plugin.json
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        assert_eq!(manifest["runtime"]["limits"]["host_calls"], 768);
+
+        // 3) MIL-DTL standard shell & part codes
+        assert_eq!(
+            crate::specs::format_military_part_code("conn_mil38999", "male", 7.0, 4).as_deref(),
+            Some("D38999/26-11")
+        );
+        assert_eq!(
+            crate::specs::format_military_part_code("conn_mil38999", "female", 7.0, 4).as_deref(),
+            Some("D38999/20-11")
+        );
+        assert_eq!(
+            crate::specs::format_military_part_code("conn_mil26482", "male", 6.5, 4).as_deref(),
+            Some("MS3476-10")
+        );
+        assert_eq!(
+            crate::specs::format_military_part_code("conn_mil5015", "female", 9.5, 4).as_deref(),
+            Some("MS3102-14S")
+        );
+        assert_eq!(
+            crate::specs::format_military_part_code("conn_microd", "male", 5.0, 9).as_deref(),
+            Some("M83513/03-A (A(9P))")
+        );
+
+        // 4) Preview skips MIL-DTL pin/socket sub-bodies to keep preview host_calls lean
+        let prev_bodies = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let pb = std::rc::Rc::clone(&prev_bodies);
+        let nid = std::rc::Rc::new(std::cell::Cell::new(500u64));
+        let nid_c = std::rc::Rc::clone(&nid);
+        let (pr, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": true }).to_string()),
+                    "storage.get" => Ok(json!({ "document": { "harnesses": {} } }).to_string()),
+                    "storage.patch" => Ok(json!({ "ok": true }).to_string()),
+                    "document.inspect" => Ok(json!({ "timeline": [], "bodies": [], "sketches": [] }).to_string()),
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = nid_c.get();
+                        nid_c.set(id + 1);
+                        Ok(json!({ "sketch": id, "id": id }).to_string())
+                    }
+                    "sketch.spline3d.control_point" | "sketch.spline3d" | "sketch.line3d" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "solid.pipe" | "solid.extrude" => {
+                        let id = nid_c.get();
+                        nid_c.set(id + 1);
+                        let bn = v["body_name"].as_str().unwrap_or("b").to_string();
+                        pb.borrow_mut().push(bn.clone());
+                        Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "kind": "point", "point": [0.0, 0.0, 10.0] },
+                            { "kind": "point", "point": [120.0, 0.0, 10.0] }
+                        ],
+                        "terminal_finish": "conn_mil38999",
+                        "terminal_end_finish": "conn_mil5015",
+                        "start_conn_gender": "female",
+                        "end_conn_gender": "male",
+                        "obstacle_mode": "ignore_gravity",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 4
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        let pr_json: Value = serde_json::from_str(&pr.expect("preview dual-MIL must succeed")).unwrap();
+        assert_eq!(pr_json["preview"], true);
+        let pbl = prev_bodies.borrow();
+        assert!(pbl.iter().any(|b| b.contains("M38999_Flange")), "preview must still render MIL shell/flange");
+        assert!(!pbl.iter().any(|b| b.contains("_Pin") || b.contains("_Sock")), "preview must skip MIL pin/socket sub-bodies: {pbl:?}");
+
+        // 5) Dual XT90 twist slerp (0 deg -> 180 deg) succeeds cleanly with no center leftover
+        let nid2 = std::rc::Rc::new(std::cell::Cell::new(700u64));
+        let nid2_c = std::rc::Rc::clone(&nid2);
+        let xt_bodies = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let xtb = std::rc::Rc::clone(&xt_bodies);
+        let (xr, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(json!({ "document": { "harnesses": {} } }).to_string()),
+                    "storage.patch" => Ok(json!({ "ok": true }).to_string()),
+                    "document.inspect" => Ok(json!({ "timeline": [], "bodies": [], "sketches": [] }).to_string()),
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = nid2_c.get();
+                        nid2_c.set(id + 1);
+                        Ok(json!({ "sketch": id, "id": id }).to_string())
+                    }
+                    "sketch.spline3d.control_point" | "sketch.spline3d" | "sketch.line3d" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "solid.pipe" | "solid.extrude" => {
+                        let id = nid2_c.get();
+                        nid2_c.set(id + 1);
+                        let bn = v["body_name"].as_str().unwrap_or("b").to_string();
+                        xtb.borrow_mut().push(bn.clone());
+                        Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "kind": "point", "point": [0.0, 0.0, 10.0] },
+                            { "kind": "point", "point": [120.0, 0.0, 10.0] }
+                        ],
+                        "terminal_finish": "conn_xt90",
+                        "terminal_end_finish": "conn_xt90",
+                        "start_term_angle_deg": 0.0,
+                        "end_term_angle_deg": 180.0,
+                        "twin_polarized_no_jacket": true,
+                        "obstacle_mode": "ignore_gravity",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 2
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        assert!(xr.is_ok(), "dual XT90 0->180 twist slerp must succeed: {xr:?}");
+        let xbl = xt_bodies.borrow();
+        assert!(xbl.iter().any(|b| b.ends_with("_Pos_Red")) && xbl.iter().any(|b| b.ends_with("_Neg_Blk")));
+        assert!(!xbl.iter().any(|b| b.contains("_Sk")), "no center grey pipe leftover: {xbl:?}");
     }
 }

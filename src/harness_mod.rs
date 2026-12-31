@@ -5031,22 +5031,21 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                 let wo = single_core_od.max(1.5);
                 (wo, (wo * 0.56).max(1.8))
             };
-            // 커넥터의 정확한 넓이축(xt_wide_axis_deg + 시작/끝 회전각)을 시작단에서 끝단까지 평행 투영해 두 선이 꼬이거나 겹치지 않게 정렬!
+            // v1.17.0: 양단 XT30/60/90 회전각(start_term_angle_deg → end_term_angle_deg) 부드러운 twist slerp 보간!
             let init_t = vec_norm(vec_sub(raw_samples[1], raw_samples[0])).unwrap_or([0.0, 0.0, 1.0]);
-            let xt_angle_deg = if matches!(s_fin, "conn_xt30" | "conn_xt60" | "conn_xt90") {
-                crate::strip_engine::active_term_angle_deg(true)
-            } else if matches!(e_fin, "conn_xt30" | "conn_xt60" | "conn_xt90") {
-                crate::strip_engine::active_term_angle_deg(false)
-            } else {
-                0.0
-            };
-            let mut u_xt = crate::strip_engine::xt_wide_axis_deg(vec_scale(init_t, -1.0), xt_angle_deg);
+            let s_is_xt = matches!(s_fin, "conn_xt30" | "conn_xt60" | "conn_xt90");
+            let e_is_xt = matches!(e_fin, "conn_xt30" | "conn_xt60" | "conn_xt90");
+            let s_ang = crate::strip_engine::active_term_angle_deg(true);
+            let e_ang = crate::strip_engine::active_term_angle_deg(false);
+            let xt_angle_start = if s_is_xt { s_ang } else { e_ang };
+            let mut u_xt = crate::strip_engine::xt_wide_axis_deg(vec_scale(init_t, -1.0), xt_angle_start);
             let mut prev_u = u_xt;
             let mut all_bodies: Vec<String> = Vec::new();
             let mut owned_sketches: Vec<Value> = Vec::new();
             let mut owned_features: Vec<u64> = Vec::new();
             let mut primary_body = String::new();
-            let sample_us: Vec<[f64; 3]> = (0..=n_steps)
+            let mut sample_ts: Vec<[f64; 3]> = Vec::with_capacity(n_steps + 1);
+            let mut sample_us: Vec<[f64; 3]> = (0..=n_steps)
                 .map(|k| {
                     let s = s_lo + (s_hi - s_lo) * (k as f64) / (n_steps as f64);
                     let mut idx = 0usize;
@@ -5055,12 +5054,46 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                     }
                     let ni = (idx + 1).min(raw_samples.len() - 1);
                     let tang = vec_norm(vec_sub(raw_samples[ni], raw_samples[idx])).unwrap_or(init_t);
+                    sample_ts.push(tang);
                     let proj = vec_sub(prev_u, vec_scale(tang, vec_dot(prev_u, tang)));
                     u_xt = vec_norm(proj).unwrap_or(prev_u);
                     prev_u = u_xt;
                     u_xt
                 })
                 .collect();
+            if e_is_xt && sample_us.len() >= 2 {
+                let end_tang = sample_ts[n_steps];
+                let u_end_raw = crate::strip_engine::xt_wide_axis_deg(end_tang, e_ang);
+                let u_end_tgt = vec_norm(vec_sub(u_end_raw, vec_scale(end_tang, vec_dot(u_end_raw, end_tang))))
+                    .unwrap_or(sample_us[n_steps]);
+                let cross_z = vec_dot(vec_cross(sample_us[n_steps], u_end_tgt), end_tang);
+                let dot_z = vec_dot(sample_us[n_steps], u_end_tgt).clamp(-1.0, 1.0);
+                let delta_rad = cross_z.atan2(dot_z);
+                if delta_rad.abs() > 1e-3 {
+                    let span_len = s_hi - s_lo;
+                    for k in 0..=n_steps {
+                        let w = if !s_is_xt {
+                            // 시작단이 XT가 아니면 전체 구간을 끝단 극성축에 고정(불필요한 비틀림 없음)
+                            1.0
+                        } else if span_len <= 20.0 {
+                            0.0
+                        } else {
+                            let s = s_lo + span_len * (k as f64) / (n_steps as f64);
+                            let pad = 6.0_f64.min(span_len * 0.2);
+                            let raw_t = ((s - (s_lo + pad)) / (span_len - 2.0 * pad).max(1.0)).clamp(0.0, 1.0);
+                            raw_t * raw_t * (3.0 - 2.0 * raw_t)
+                        };
+                        if w > 1e-5 {
+                            sample_us[k] = vec_norm(rotate_vec_around_unit_axis(
+                                sample_us[k],
+                                sample_ts[k],
+                                (delta_rad * w).to_degrees(),
+                            ))
+                            .unwrap_or(sample_us[k]);
+                        }
+                    }
+                }
+            }
             // v1.15.1: 평평한 쪽(-x_ax) = + 빨강(Pos_Red), 모따기 쪽(+x_ax) = - 검정(Neg_Blk)
             // 본선 구간은 두 선이 빈틈 없이 밀착(wire_od * 0.50), 양단 커넥터 부트 근처(14mm)에서만 핀 간격(pitch/2)으로 부드럽게 맞춤!
             let snug_half = wire_od * 0.50;
@@ -8341,11 +8374,17 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         effective_strip_flag || has_military_auto,
         p.jacket_wall_mm,
     )?;
+    let mil_s_part_auto = crate::specs::format_military_part_code(&p.terminal_finish, &p.start_conn_gender, bundle_od, p.wire_count);
+    let mil_e_part_auto = crate::specs::format_military_part_code(end_fin_preview_check, &p.end_conn_gender, bundle_od, p.wire_count);
     if has_military_auto && !effective_strip_flag {
+        let mut pnote = Vec::new();
+        if let Some(ref c) = mil_s_part_auto { pnote.push(format!("시작={c}")); }
+        if let Some(ref c) = mil_e_part_auto { pnote.push(format!("끝={c}")); }
+        let pstr = if pnote.is_empty() { String::new() } else { format!(" | 품번 {}", pnote.join(", ")) };
         log_msg(
             Level::Info,
             &format!(
-                "[Harness-Military] 방산용 연결기 감지 → 심선 수({}C)와 무관하게 외피 강제 적용(Ø{bundle_od:.2}mm, 심선 Ø{single_core_od:.2}mm) 및 외피 OD 기준 곡률반경 산정",
+                "[Harness-Military] 방산용 연결기 감지 → 심선 수({}C)와 무관하게 외피 강제 적용(Ø{bundle_od:.2}mm, 심선 Ø{single_core_od:.2}mm) 및 외피 OD 기준 곡률반경 산정{pstr}",
                 p.wire_count
             ),
         );
@@ -9993,6 +10032,11 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             "to_port": to_port_val,
             "vg95234_start_shell": start_mount.vg_out.as_ref().map(|v| v.shell_size),
             "vg95234_end_shell": end_mount.vg_out.as_ref().map(|v| v.shell_size),
+            "mil_start_part": mil_s_part_auto,
+            "mil_end_part": mil_e_part_auto,
+            "start_conn_gender": p.start_conn_gender,
+            "end_conn_gender": p.end_conn_gender,
+            "twin_polarized_built": is_twin_built,
             "vg_start_bodies": start_mount.vg_out.as_ref().map(|v| v.all_bodies.clone()).unwrap_or_default(),
             "vg_start_features": start_mount.vg_out.as_ref().map(|v| v.owned_features.clone()).unwrap_or_default(),
             "vg_start_sketches": start_mount.vg_out.as_ref().map(|v| v.owned_sketches.clone()).unwrap_or_default(),
@@ -15007,19 +15051,26 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         .get("measured_length_mm")
         .and_then(|v| v.as_f64())
         .unwrap_or(measured_len);
+    let is_twin_final_edit = built.jacket_body.is_none()
+        && built.all_bodies.iter().any(|bn| bn.ends_with("_Pos_Red"));
     let new_sleeves = if !old_sleeves.is_empty() && p.delete_old_body {
         let sl_pts = built.cable_curve_pts.as_deref().unwrap_or(&pts);
         let sl_kind = built
             .cable_curve_kind
             .as_deref()
             .unwrap_or(edit_route_kind_for_sample);
+        let sl_bundle_od = if is_twin_final_edit {
+            crate::specs::effective_twin_sleeve_base_od(single_core_od, bundle_od)
+        } else {
+            bundle_od
+        };
         let (uslv, sbodies, sfeats, ssks) = crate::branch_sleeve_mod::rebuild_sleeves_on_path(
             &hid,
             &old_sleeves,
             old_total_len,
             sl_pts,
             sl_kind,
-            bundle_od,
+            sl_bundle_od,
             run_id,
         );
         for b in sbodies {
@@ -15228,6 +15279,11 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "start_conn_gender": p.start_conn_gender,
         "end_conn_gender": p.end_conn_gender,
         "twin_polarized_no_jacket": p.twin_polarized_no_jacket,
+        "start_conn_gender": p.start_conn_gender,
+        "end_conn_gender": p.end_conn_gender,
+        "mil_start_part": crate::specs::format_military_part_code(&p.terminal_finish, &p.start_conn_gender, bundle_od, p.wire_count),
+        "mil_end_part": crate::specs::format_military_part_code(new_e_fin_eff, &p.end_conn_gender, bundle_od, p.wire_count),
+        "twin_polarized_built": is_twin_final_edit,
         "start_term_angle_deg": p.start_term_angle_deg,
         "end_term_angle_deg": p.end_term_angle_deg,
         "start_flip_face": p.start_flip_face,

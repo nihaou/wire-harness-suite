@@ -2641,26 +2641,29 @@ fn plan_jeono_terminal_at_tip(
                         push_ext("M38999_Knurl", 1.0, 7.8, make_knurled_ring(shell_od * 0.56, shell_od * 0.49, 12), "#2f3b2c");
                         push_cyl("M38999_Face", 7.4, 9.0, shell_od * 0.76, "#111827", planned_wires);
                     }
+                    let skip_mil_pins = crate::harness_mod::is_preview_mode();
                     let pin_r = (shell_od * 0.19).clamp(2.2, 5.2);
                     let pin_od = (shell_od * 0.085).clamp(1.0, 2.2);
-                    for k in 0..3 {
-                        let ang = (k as f64) * std::f64::consts::TAU / 3.0 - std::f64::consts::FRAC_PI_2;
-                        let off = vec_add(vec_scale(x_ax, pin_r * ang.cos()), vec_scale(y_ax, pin_r * ang.sin()));
-                        let (s0, s1, col, suf, od_k) = if gender == "female" {
-                            (8.4, 11.4, "#f59e0b", "Pin", pin_od)
-                        } else {
-                            (8.3, 9.2, "#334155", "Sock", pin_od * 1.05)
-                        };
-                        planned_wires.push(PlannedCoreWire {
-                            is_start,
-                            is_terminal: true,
-                            is_marker: false,
-                            core_idx,
-                            body_name: format!("Harness_R{run_id}_{end_tag}_C{}_M38999_{suf}{}", core_idx + 1, k + 1),
-                            od_mm: od_k,
-                            color_hex: Some(col),
-                            pts: vec![vec_add(vec_add(p_tip, off), vec_scale(t_c, s0)), vec_add(vec_add(p_tip, off), vec_scale(t_c, s1))],
-                        });
+                    if !skip_mil_pins {
+                        for k in 0..3 {
+                            let ang = (k as f64) * std::f64::consts::TAU / 3.0 - std::f64::consts::FRAC_PI_2;
+                            let off = vec_add(vec_scale(x_ax, pin_r * ang.cos()), vec_scale(y_ax, pin_r * ang.sin()));
+                            let (s0, s1, col, suf, od_k) = if gender == "female" {
+                                (8.4, 11.4, "#f59e0b", "Pin", pin_od)
+                            } else {
+                                (8.3, 9.2, "#334155", "Sock", pin_od * 1.05)
+                            };
+                            planned_wires.push(PlannedCoreWire {
+                                is_start,
+                                is_terminal: true,
+                                is_marker: false,
+                                core_idx,
+                                body_name: format!("Harness_R{run_id}_{end_tag}_C{}_M38999_{suf}{}", core_idx + 1, k + 1),
+                                od_mm: od_k,
+                                color_hex: Some(col),
+                                pts: vec![vec_add(vec_add(p_tip, off), vec_scale(t_c, s0)), vec_add(vec_add(p_tip, off), vec_scale(t_c, s1))],
+                            });
+                        }
                     }
                 }
                 "conn_mil26482" => {
@@ -2679,24 +2682,26 @@ fn plan_jeono_terminal_at_tip(
                     }
                     let pin_r = (shell_od * 0.18).clamp(2.0, 4.4);
                     let pin_od = (shell_od * 0.085).clamp(0.95, 2.0);
-                    for k in 0..3 {
-                        let ang = (k as f64) * std::f64::consts::TAU / 3.0 - std::f64::consts::FRAC_PI_2;
-                        let off = vec_add(vec_scale(x_ax, pin_r * ang.cos()), vec_scale(y_ax, pin_r * ang.sin()));
-                        let (s0, s1, col, suf) = if gender == "female" {
-                            (6.9, 9.6, "#f59e0b", "Pin")
-                        } else {
-                            (6.8, 7.7, "#334155", "Sock")
-                        };
-                        planned_wires.push(PlannedCoreWire {
-                            is_start,
-                            is_terminal: true,
-                            is_marker: false,
-                            core_idx,
-                            body_name: format!("Harness_R{run_id}_{end_tag}_C{}_M26482_{suf}{}", core_idx + 1, k + 1),
-                            od_mm: pin_od,
-                            color_hex: Some(col),
-                            pts: vec![vec_add(vec_add(p_tip, off), vec_scale(t_c, s0)), vec_add(vec_add(p_tip, off), vec_scale(t_c, s1))],
-                        });
+                    if !crate::harness_mod::is_preview_mode() {
+                        for k in 0..3 {
+                            let ang = (k as f64) * std::f64::consts::TAU / 3.0 - std::f64::consts::FRAC_PI_2;
+                            let off = vec_add(vec_scale(x_ax, pin_r * ang.cos()), vec_scale(y_ax, pin_r * ang.sin()));
+                            let (s0, s1, col, suf) = if gender == "female" {
+                                (6.9, 9.6, "#f59e0b", "Pin")
+                            } else {
+                                (6.8, 7.7, "#334155", "Sock")
+                            };
+                            planned_wires.push(PlannedCoreWire {
+                                is_start,
+                                is_terminal: true,
+                                is_marker: false,
+                                core_idx,
+                                body_name: format!("Harness_R{run_id}_{end_tag}_C{}_M26482_{suf}{}", core_idx + 1, k + 1),
+                                od_mm: pin_od,
+                                color_hex: Some(col),
+                                pts: vec![vec_add(vec_add(p_tip, off), vec_scale(t_c, s0)), vec_add(vec_add(p_tip, off), vec_scale(t_c, s1))],
+                            });
+                        }
                     }
                 }
                 "conn_mil5015" => {
@@ -2716,24 +2721,26 @@ fn plan_jeono_terminal_at_tip(
                     }
                     let pin_r = (shell_od * 0.21).clamp(2.8, 6.2);
                     let pin_od = (shell_od * 0.085).clamp(1.15, 2.6);
-                    for k in 0..4 {
-                        let ang = (k as f64) * std::f64::consts::FRAC_PI_2 + std::f64::consts::FRAC_PI_4;
-                        let off = vec_add(vec_scale(x_ax, pin_r * ang.cos()), vec_scale(y_ax, pin_r * ang.sin()));
-                        let (s0, s1, col, suf) = if gender == "female" {
-                            (9.8, 13.0, "#f59e0b", "Pin")
-                        } else {
-                            (9.6, 10.7, "#334155", "Sock")
-                        };
-                        planned_wires.push(PlannedCoreWire {
-                            is_start,
-                            is_terminal: true,
-                            is_marker: false,
-                            core_idx,
-                            body_name: format!("Harness_R{run_id}_{end_tag}_C{}_M5015_{suf}{}", core_idx + 1, k + 1),
-                            od_mm: pin_od,
-                            color_hex: Some(col),
-                            pts: vec![vec_add(vec_add(p_tip, off), vec_scale(t_c, s0)), vec_add(vec_add(p_tip, off), vec_scale(t_c, s1))],
-                        });
+                    if !crate::harness_mod::is_preview_mode() {
+                        for k in 0..4 {
+                            let ang = (k as f64) * std::f64::consts::FRAC_PI_2 + std::f64::consts::FRAC_PI_4;
+                            let off = vec_add(vec_scale(x_ax, pin_r * ang.cos()), vec_scale(y_ax, pin_r * ang.sin()));
+                            let (s0, s1, col, suf) = if gender == "female" {
+                                (9.8, 13.0, "#f59e0b", "Pin")
+                            } else {
+                                (9.6, 10.7, "#334155", "Sock")
+                            };
+                            planned_wires.push(PlannedCoreWire {
+                                is_start,
+                                is_terminal: true,
+                                is_marker: false,
+                                core_idx,
+                                body_name: format!("Harness_R{run_id}_{end_tag}_C{}_M5015_{suf}{}", core_idx + 1, k + 1),
+                                od_mm: pin_od,
+                                color_hex: Some(col),
+                                pts: vec![vec_add(vec_add(p_tip, off), vec_scale(t_c, s0)), vec_add(vec_add(p_tip, off), vec_scale(t_c, s1))],
+                            });
+                        }
                     }
                 }
                 "conn_microd" => {
@@ -2761,25 +2768,27 @@ fn plan_jeono_terminal_at_tip(
                             pts: vec![p0, p1],
                         });
                     }
-                    // 전면 3핀 또는 3소켓
+                    // 전면 3핀 또는 3소켓 (미리보기에서는 호스트 호출 절감을 위해 생략)
                     let pin_od = (h * 0.13).clamp(0.9, 1.5);
-                    for (idx, sgn) in [-1.0_f64, 0.0_f64, 1.0_f64].into_iter().enumerate() {
-                        let off = vec_scale(x_ax, sgn * w * 0.22);
-                        let (s0, s1, col, suf) = if gender == "female" {
-                            (4.8, 6.8, "#f59e0b", "Pin")
-                        } else {
-                            (4.8, 5.75, "#334155", "Sock")
-                        };
-                        planned_wires.push(PlannedCoreWire {
-                            is_start,
-                            is_terminal: true,
-                            is_marker: false,
-                            core_idx,
-                            body_name: format!("Harness_R{run_id}_{end_tag}_C{}_MicroD_{suf}{}", core_idx + 1, idx + 1),
-                            od_mm: pin_od,
-                            color_hex: Some(col),
-                            pts: vec![vec_add(vec_add(p_tip, off), vec_scale(t_c, s0)), vec_add(vec_add(p_tip, off), vec_scale(t_c, s1))],
-                        });
+                    if !crate::harness_mod::is_preview_mode() {
+                        for (idx, sgn) in [-1.0_f64, 0.0_f64, 1.0_f64].into_iter().enumerate() {
+                            let off = vec_scale(x_ax, sgn * w * 0.22);
+                            let (s0, s1, col, suf) = if gender == "female" {
+                                (4.8, 6.8, "#f59e0b", "Pin")
+                            } else {
+                                (4.8, 5.75, "#334155", "Sock")
+                            };
+                            planned_wires.push(PlannedCoreWire {
+                                is_start,
+                                is_terminal: true,
+                                is_marker: false,
+                                core_idx,
+                                body_name: format!("Harness_R{run_id}_{end_tag}_C{}_MicroD_{suf}{}", core_idx + 1, idx + 1),
+                                od_mm: pin_od,
+                                color_hex: Some(col),
+                                pts: vec![vec_add(vec_add(p_tip, off), vec_scale(t_c, s0)), vec_add(vec_add(p_tip, off), vec_scale(t_c, s1))],
+                            });
+                        }
                     }
                 }
                 _ => {}

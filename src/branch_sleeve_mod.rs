@@ -1631,7 +1631,27 @@ fn remove_sleeve_entries(
                 .and_then(|v| v.as_str())
                 .unwrap_or("auto_spline_3d")
                 .to_string();
-            let base_od = rec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(8.0);
+            let raw_base_od = rec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(8.0);
+    let single_od_rec = rec.get("single_core_od_mm").and_then(|v| v.as_f64()).unwrap_or(raw_base_od);
+    let is_twin_rec = rec
+        .get("twin_polarized_built")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| {
+            rec.get("all_bodies")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().any(|x| x.as_str().map(|s| s.ends_with("_Pos_Red")).unwrap_or(false)))
+                .unwrap_or(false)
+        });
+    let base_od = if is_twin_rec {
+        let env = crate::specs::effective_twin_sleeve_base_od(single_od_rec, raw_base_od);
+        log_msg(
+            Level::Info,
+            &format!("[Harness-Sleeve] 무외피 2선(적/흑) 폭 보정: 등가 배선 외경 Ø{raw_base_od:.1} → Ø{env:.1}mm"),
+        );
+        env
+    } else {
+        raw_base_od
+    };
             let run_id = next_harness_run_id();
             if rebuild_coaxial_parent_jacket_in_place(
                 hid,
@@ -2753,7 +2773,27 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
         return Err(invalid_input("start_pct", "지정한 구간이 너무 짧습니다."));
     }
 
-    let base_od = rec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(8.0);
+    let raw_base_od = rec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(8.0);
+    let single_od_rec = rec.get("single_core_od_mm").and_then(|v| v.as_f64()).unwrap_or(raw_base_od);
+    let is_twin_rec = rec
+        .get("twin_polarized_built")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| {
+            rec.get("all_bodies")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().any(|x| x.as_str().map(|s| s.ends_with("_Pos_Red")).unwrap_or(false)))
+                .unwrap_or(false)
+        });
+    let base_od = if is_twin_rec {
+        let env = crate::specs::effective_twin_sleeve_base_od(single_od_rec, raw_base_od);
+        log_msg(
+            Level::Info,
+            &format!("[Harness-Sleeve] 무외피 2선(적/흑) 폭 보정: 등가 배선 외경 Ø{raw_base_od:.1} → Ø{env:.1}mm"),
+        );
+        env
+    } else {
+        raw_base_od
+    };
     let mut wall = p.wall_thickness_mm.clamp(0.1, 10.0);
     let mut sleeve_od = base_od + 2.0 * wall;
     let mut pipe_od = sleeve_od;
