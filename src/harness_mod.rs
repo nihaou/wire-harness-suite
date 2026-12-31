@@ -14236,7 +14236,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         path_sketch = sk_ref.clone();
         let sk_label = value_to_label(&sk_ref);
         let req_body = format!("Harness_R{run_id}_{tag}_Sk{sk_label}");
-        let mut b = build_nonstripped_cable_with_terminals_kind(
+        let first_try = build_nonstripped_cable_with_terminals_kind(
             Some(PipePath::Sketch {
                 sketch: &sk_ref,
                 curves: &curves,
@@ -14261,8 +14261,85 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
             p.strip_jacket,
             p.assign_colors,
             true,
-            term_opts,
-        )?;
+            term_opts.clone(),
+        );
+        let mut b = match first_try {
+            Ok(built_ok) => built_ok,
+            Err(e) if {
+                let msg = format!("{e:?}");
+                pts.len() >= 4
+                    && (msg.contains("NonMonotonic")
+                        || msg.contains("CurveCusp")
+                        || msg.contains("SMLib sweep"))
+            } => {
+                // v1.10.4: 수직 커넥터(Molex/M12/VG95234 등) 직후 급반전(145°+)으로 SMLib 실패 시
+                // 내부 제어점을 부드럽게 3패스 완화 후 자동 재시도!
+                if let Some(old_sk_id) = sk_ref.as_u64() {
+                    let _ = run_cmd("timeline.delete", json!({ "features": [old_sk_id] }));
+                }
+                let mut smooth_pts = pts.clone();
+                let n = smooth_pts.len();
+                for _ in 0..3 {
+                    let prev = smooth_pts.clone();
+                    for i in 1..(n - 1) {
+                        for k in 0..3 {
+                            smooth_pts[i][k] =
+                                prev[i][k] * 0.50 + (prev[i - 1][k] + prev[i + 1][k]) * 0.25;
+                        }
+                    }
+                }
+                sanitize_control_points_for_smlib_pipe(&mut smooth_pts, bundle_od * 0.5, 1, 1);
+                pts = smooth_pts;
+                log_msg(
+                    Level::Warn,
+                    "[Harness-Edit] SMLib 자가교차/꺾임 감지 → 제어점 부드럽게 완화 후 자동 재시도합니다.",
+                );
+                let sk_name2 = format!("Harness3D_R{run_id}_{tag}_EditFix");
+                let sk_res2 = run_cmd("sketch.create3d", json!({ "name": sk_name2 }))?;
+                let mut sk_ref2 = extract_scalar_sketch_ref(&sk_res2).unwrap_or_else(|| json!(sk_name2));
+                let pts_json2: Vec<Value> = pts.iter().map(|pt| json!([pt[0], pt[1], pt[2]])).collect();
+                let sp_res2 = run_cmd("sketch.spline3d.control_point", json!({ "points": pts_json2 }))?;
+                let curves2 = extract_created_curves_3d(&sp_res2);
+                let fin_res2 = run_cmd("sketch.finish", json!({}))?;
+                if sk_ref2.is_string() {
+                    if let Some(fin_id) = extract_scalar_sketch_ref(&fin_res2).filter(|v| v.is_number()) {
+                        sk_ref2 = fin_id;
+                    }
+                }
+                sk_ref = sk_ref2.clone();
+                path_sketch = sk_ref2.clone();
+                let sk_label2 = value_to_label(&sk_ref2);
+                let req_body2 = format!("Harness_R{run_id}_{tag}_Sk{sk_label2}");
+                build_nonstripped_cable_with_terminals_kind(
+                    Some(PipePath::Sketch {
+                        sketch: &sk_ref2,
+                        curves: &curves2,
+                    }),
+                    &pts,
+                    "control_spline_3d",
+                    false,
+                    false,
+                    if saved_auto_bend { req_r_mm } else { 0.0 },
+                    true,
+                    &req_body2,
+                    run_id,
+                    &tag,
+                    bundle_od,
+                    single_core_od,
+                    &p.harness_style,
+                    p.tube_wall_mm,
+                    p.add_clamps,
+                    &p.clamp_mode,
+                    p.clamp_width_mm,
+                    p.clamp_thickness_mm,
+                    p.strip_jacket,
+                    p.assign_colors,
+                    true,
+                    term_opts,
+                )?
+            }
+            Err(e) => return Err(e),
+        };
         if let Some(sk_id) = sk_ref.as_u64() {
             push_unique_u64(&mut b.owned_features, sk_id);
         }
