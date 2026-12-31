@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.8.3, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.9.0, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.8.3");
+        assert_eq!(manifest["version"], "1.9.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -14370,5 +14370,76 @@ mod tests {
         let cp = rec["cable_points"].as_array().unwrap();
         assert!((cp[1][2].as_f64().unwrap() - 11.5).abs() < 1e-4, "pts[1] straight stub must stay pinned!");
         assert!((cp[cp.len() - 2][2].as_f64().unwrap() - 11.5).abs() < 1e-4, "pts[n-2] straight stub must stay pinned!");
+    }
+
+    #[test]
+    fn test_v190_cross_over_existing_harness_lifts_smoothly_and_filters_helpers() {
+        use std::collections::HashSet;
+        let excl: HashSet<&str> = ["Harness_R2_Jacket"].into_iter().collect();
+        let (found, _) = host::with_mock_host(
+            |cmd, _args| match cmd {
+                "document.inspect" => Ok(json!({
+                    "bodies": [
+                        "Flange",
+                        "Harness_R1_Jacket",
+                        "Harness_R2_Jacket",
+                        "WH_Marker_1",
+                        "Flat_R3_H_R1",
+                        "H_R1_Loom_R2"
+                    ]
+                }).to_string()),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || crate::harness_mod::collect_other_harness_body_names(&excl),
+        );
+        assert_eq!(found, vec!["Harness_R1_Jacket".to_string(), "H_R1_Loom_R2".to_string()]);
+
+        let mut pts = vec![
+            [0.0, 0.0, 11.5],
+            [15.0, 0.0, 11.5],
+            [30.0, 0.0, 11.5],
+            [45.0, 0.0, 11.5],
+            [60.0, 0.0, 11.5],
+        ];
+        let other = vec!["Harness_R1_Jacket".to_string()];
+        let (lifted, _) = host::with_mock_host(
+            |cmd, args| match cmd {
+                "inspect.distance_to_body" => {
+                    let v: Value = serde_json::from_str(args).unwrap();
+                    let qpts = v["points"].as_array().unwrap();
+                    let results: Vec<Value> = qpts
+                        .iter()
+                        .map(|p| {
+                            let x = p[0].as_f64().unwrap();
+                            let z = p[2].as_f64().unwrap();
+                            // Grey wire runs along x=30.0 at z=11.5 with radius 1.5mm
+                            let d = ((x - 30.0).powi(2) + (z - 11.5).powi(2)).sqrt() - 1.5;
+                            json!({ "distance_mm": d, "closest": [30.0, 0.0, 11.5] })
+                        })
+                        .collect();
+                    Ok(json!({ "results": results }).to_string())
+                }
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || {
+                crate::harness_mod::lift_over_existing_harnesses(
+                    &mut pts,
+                    &other,
+                    [0.0, 0.0, 1.0],
+                    1.5,
+                    0.5,
+                    1,
+                    1,
+                )
+            },
+        );
+        assert!(lifted > 0, "crossing node over existing grey cable must be lifted");
+        assert!((pts[0][2] - 11.5).abs() < 1e-4, "start endpoint must stay pinned");
+        assert!((pts[4][2] - 11.5).abs() < 1e-4, "end endpoint must stay pinned");
+        assert!(
+            pts[2][2] >= 14.5,
+            "crossing center at x=30 must rise cleanly above grey wire top (got z={:.2})",
+            pts[2][2]
+        );
     }
 }

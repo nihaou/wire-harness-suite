@@ -5893,6 +5893,231 @@ fn is_harness_or_helper_body_name(name: &str) -> bool {
         || name.starts_with("H_R")
 }
 
+/// v1.9.0: 다른 기존 하네스 바디 목록 수집 (자기 자신, 마커 구체, 전개 바디 제외)
+pub(crate) fn collect_other_harness_body_names(exclude_bodies: &HashSet<&str>) -> Vec<String> {
+    let Ok(doc) = run_cmd("document.inspect", json!({ "bodies": "names" })) else {
+        return Vec::new();
+    };
+    let Some(arr) = doc.get("bodies").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for item in arr {
+        let bname = item
+            .as_str()
+            .or_else(|| item.get("name").and_then(|v| v.as_str()));
+        if let Some(bn) = bname {
+            if bn.is_empty() || exclude_bodies.contains(bn) {
+                continue;
+            }
+            if bn.starts_with("Flat_")
+                || bn.starts_with("WH_Marker")
+                || bn.contains("_Marker")
+                || bn.ends_with("_Helper")
+            {
+                continue;
+            }
+            if (bn.starts_with("Harness_") || bn.starts_with("H_R"))
+                && !out.iter().any(|x| x == bn)
+            {
+                out.push(bn.to_string());
+                if out.len() >= 16 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// v1.9.0: 다른 기존 하네스와 교차·관통할 때 반중력 방향(`up_hat`)으로
+/// 부드러운 코사인 벨 아치를 만들어 기존 배선 위로 자연스럽게 넘어가게 합니다.
+pub(crate) fn lift_over_existing_harnesses(
+    nodes: &mut Vec<[f64; 3]>,
+    other_harness_bodies: &[String],
+    up_hat: [f64; 3],
+    new_radius: f64,
+    clearance_mm: f64,
+    pin_start: usize,
+    pin_end: usize,
+) -> usize {
+    if other_harness_bodies.is_empty() || nodes.len() <= pin_start + pin_end {
+        return 0;
+    }
+    let n = nodes.len();
+    let lo = pin_start.min(n.saturating_sub(1));
+    let hi = n.saturating_sub(pin_end);
+    if lo >= hi {
+        return 0;
+    }
+    let req_dist = (new_radius + clearance_mm.max(0.0) + 0.5).max(1.0);
+    let mut total_lifted = 0usize;
+
+    for _pass in 0..2 {
+        let probes_json: Vec<Value> = nodes[lo..hi].iter().map(|q| json!([q[0], q[1], q[2]])).collect();
+        let mut min_dists = vec![f64::INFINITY; probes_json.len()];
+        let mut any_api = false;
+        for bname in other_harness_bodies {
+            let dist_results: Option<Vec<Value>> = run_cmd(
+                "inspect.distance_to_body",
+                json!({ "body": bname, "points": probes_json }),
+            )
+            .ok()
+            .and_then(|v| v.get("results").and_then(|r| r.as_array()).cloned())
+            .filter(|arr| !arr.is_empty());
+            if let Some(dresults) = dist_results {
+                for (i, item) in dresults.iter().take(min_dists.len()).enumerate() {
+                    if let Some(d) = item.get("distance_mm").and_then(|v| v.as_f64()).filter(|d| d.is_finite()) {
+                        any_api = true;
+                        if d < min_dists[i] {
+                            min_dists[i] = d;
+                        }
+                    }
+                }
+            }
+        }
+        if !any_api {
+            break;
+        }
+        // 누적 호장 계산 (부드러운 종형 곡선 분배용)
+        let mut cum = vec![0.0f64; n];
+        for i in 1..n {
+            cum[i] = cum[i - 1] + dist3(nodes[i - 1], nodes[i]);
+        }
+        let mut lifts = vec![0.0f64; n];
+        let mut pass_hits = 0usize;
+        let bell_half_mm = (new_radius * 8.0).clamp(10.0, 18.0);
+        for (k, &md) in min_dists.iter().enumerate() {
+            if md.is_finite() && md < req_dist - 0.1 {
+                let idx = lo + k;
+                let need = (req_dist - md).clamp(0.0, 40.0);
+                if need < 0.15 {
+                    continue;
+                }
+                pass_hits += 1;
+                let s0 = cum[idx];
+                for j in lo..hi {
+                    let ds = (cum[j] - s0).abs();
+                    if ds <= bell_half_mm {
+                        let w = 0.5 * (1.0 + (std::f64::consts::PI * ds / bell_half_mm).cos());
+                        let cand = need * w;
+                        if cand > lifts[j] {
+                            lifts[j] = cand;
+                        }
+                    }
+                }
+            }
+        }
+        if pass_hits == 0 {
+            break;
+        }
+        for j in lo..hi {
+            if lifts[j] > 1e-4 {
+                nodes[j] = vec_add(nodes[j], vec_scale(up_hat, lifts[j]));
+            }
+        }
+        total_lifted += pass_hits;
+    }
+    total_lifted
+}
+
+/// v1.9.0: 부착면 평면 내에서 벡터 `v`를 단위 법선 `axis` 기준으로 `angle_deg` 회전 (로드리게스 공식)
+fn rotate_vec_around_unit_axis(v: [f64; 3], axis: [f64; 3], angle_deg: f64) -> [f64; 3] {
+    let rad = angle_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let kv = vec_cross(axis, v);
+    let kd = vec_dot(axis, v);
+    [
+        v[0] * c + kv[0] * s + axis[0] * kd * (1.0 - c),
+        v[1] * c + kv[1] * s + axis[1] * kd * (1.0 - c),
+        v[2] * c + kv[2] * s + axis[2] * kd * (1.0 - c),
+    ]
+}
+
+/// v1.9.0: 단자 진출 방향이 가운데 보스 등 장애물을 향할 때 부착면 평면 내에서
+/// 최대 ±60°(10° 간격) 범위로 최소 각도만큼 자동 회전해 자연스럽게 우회 진출시킵니다.
+#[allow(clippy::too_many_arguments)]
+fn auto_adjust_terminal_angle_away_from_obstacles(
+    base_pt: [f64; 3],
+    face_normal: Option<[f64; 3]>,
+    peer_pt: [f64; 3],
+    base_angle_deg: f64,
+    term_orient: &str,
+    probe_len_mm: f64,
+    bundle_od: f64,
+    obstacle_bodies: &[String],
+    clearance_mm: f64,
+) -> (f64, Option<f64>) {
+    if obstacle_bodies.is_empty() || (!term_orient.is_empty() && !term_orient.eq_ignore_ascii_case("auto")) {
+        return (base_angle_deg, None);
+    }
+    let Some(n_hat) = face_normal.and_then(vec_norm) else {
+        return (base_angle_deg, None);
+    };
+    let to_peer = vec_sub(peer_pt, base_pt);
+    let proj = vec_sub(to_peer, vec_scale(n_hat, vec_dot(to_peer, n_hat)));
+    let Some(base_dir0) = vec_norm(proj) else {
+        return (base_angle_deg, None);
+    };
+    let dir0 = if base_angle_deg.abs() > 1e-4 {
+        vec_norm(rotate_vec_around_unit_axis(base_dir0, n_hat, base_angle_deg)).unwrap_or(base_dir0)
+    } else {
+        base_dir0
+    };
+
+    let deltas: [f64; 13] = [
+        0.0, 10.0, -10.0, 20.0, -20.0, 30.0, -30.0, 40.0, -40.0, 50.0, -50.0, 60.0, -60.0,
+    ];
+    let p_len = probe_len_mm.clamp(10.0, 28.0);
+    let mut probes: Vec<[f64; 3]> = Vec::with_capacity(deltas.len() * 2);
+    for &d_deg in &deltas {
+        let dir = vec_norm(rotate_vec_around_unit_axis(dir0, n_hat, d_deg)).unwrap_or(dir0);
+        probes.push(vec_add(base_pt, vec_scale(dir, p_len * 0.65)));
+        probes.push(vec_add(base_pt, vec_scale(dir, p_len)));
+    }
+    let mut dist_unsupported: HashSet<String> = HashSet::new();
+    let mut mesh_skip: HashSet<String> = HashSet::new();
+    let req_d = (bundle_od * 0.5 + clearance_mm.max(0.0) + 2.0).max(3.5);
+    let (hits, any_api) = query_min_distance_across_bodies(
+        obstacle_bodies,
+        &probes,
+        &mut dist_unsupported,
+        &mut mesh_skip,
+        req_d,
+    );
+    if !any_api || hits.len() < deltas.len() * 2 {
+        return (base_angle_deg, None);
+    }
+
+    let score_of = |idx: usize| -> f64 {
+        let d1 = hits[idx * 2].min_dist;
+        let d2 = hits[idx * 2 + 1].min_dist;
+        d1.min(d2)
+    };
+    let d0 = score_of(0);
+    if !d0.is_finite() || d0 >= req_d {
+        return (base_angle_deg, None);
+    }
+    let mut best_idx = 0usize;
+    let mut best_d = d0;
+    for (idx, &d_deg) in deltas.iter().enumerate().skip(1) {
+        let s = score_of(idx);
+        if s.is_finite() && s >= req_d {
+            return (base_angle_deg + d_deg, Some(d_deg));
+        }
+        if s.is_finite() && s > best_d + 0.5 {
+            best_d = s;
+            best_idx = idx;
+        }
+    }
+    if best_idx > 0 {
+        let chosen = deltas[best_idx];
+        (base_angle_deg + chosen, Some(chosen))
+    } else {
+        (base_angle_deg, None)
+    }
+}
+
 /// 사용자가 뷰포트에서 선택한 장애물(`obstacle_targets`: 바디 또는 면)에서 중복 없는 바디 이름 목록을 추출합니다.
 pub(crate) fn extract_obstacle_body_names(picks: &[Value], exclude: &HashSet<&str>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -7062,6 +7287,32 @@ pub(crate) fn drape_cable_with_gravity(
         }
     }
 
+    // v1.9.0: 다른 기존 하네스(회색 선 등)와 교차 시 +반중력(up_hat) 방향으로 자연스럽게 아치 상승!
+    let other_harnesses = collect_other_harness_body_names(exclude_bodies);
+    if !other_harnesses.is_empty() {
+        let lifted = lift_over_existing_harnesses(
+            &mut nodes,
+            &other_harnesses,
+            up_hat,
+            bundle_od * 0.5,
+            clearance_mm,
+            1,
+            1,
+        );
+        if lifted > 0 {
+            contact_events += lifted;
+            log_msg(
+                Level::Info,
+                &format!(
+                    "[Harness-Cross] 기존 하네스 {}개 교차 감지 → 위로 넘어가기 아치 {}곳 보정 (이격 {:.1}mm)",
+                    other_harnesses.len(),
+                    lifted,
+                    clearance_mm.max(0.5)
+                ),
+            );
+        }
+    }
+
     // 4) 4점 공선 단자 스템 + 균일 간격 내부 제어점 조립
     //    (CableSk 트리밍 시 내부 밀착 제어점이 100% 그대로 보존되도록 정확한 4점 스템을 배치)
     let min_ctrl_gap = (bundle_od * 1.8).max(5.5);
@@ -7850,6 +8101,80 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         exit_dir: None,
         vg_out: None,
     };
+    let empty_exclude_early: HashSet<&str> = HashSet::new();
+    let early_selected_obstacles = extract_obstacle_body_names(&p.obstacle_targets, &empty_exclude_early);
+    let obstacle_avoid_active_early =
+        p.obstacle_mode != "ignore_gravity" && (!early_selected_obstacles.is_empty() || p.avoid_obstacles);
+    let mut term_angle_probe_bodies: Vec<String> = Vec::new();
+    if obstacle_avoid_active_early {
+        if !early_selected_obstacles.is_empty() {
+            term_angle_probe_bodies = early_selected_obstacles.clone();
+        } else if let Ok(doc_b) = run_cmd("document.inspect", json!({ "bodies": "names" })) {
+            if let Some(arr) = doc_b.get("bodies").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let bname = item.as_str().or_else(|| item.get("name").and_then(|v| v.as_str()));
+                    if let Some(bn) = bname.filter(|s| !s.is_empty() && !is_harness_or_helper_body_name(s)) {
+                        if !term_angle_probe_bodies.iter().any(|x| x == bn) {
+                            term_angle_probe_bodies.push(bn.to_string());
+                            if term_angle_probe_bodies.len() >= 8 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let eff_start_term_angle = if matches!(p.terminal_finish.as_str(), "ring_terminal" | "fork_terminal" | "pin_terminal" | "ferrule")
+        && !term_angle_probe_bodies.is_empty()
+    {
+        let peer_s = if n_wp >= 3 { resolved[1].point } else { raw_pn };
+        let (adj, d_opt) = auto_adjust_terminal_angle_away_from_obstacles(
+            resolved[0].point,
+            resolved[0].normal,
+            peer_s,
+            p.start_term_angle_deg,
+            &p.start_term_orient,
+            (bundle_od * 4.5).clamp(14.0, 26.0),
+            bundle_od,
+            &term_angle_probe_bodies,
+            p.obstacle_clearance_mm,
+        );
+        if let Some(d_deg) = d_opt {
+            log_msg(
+                Level::Info,
+                &format!("[Harness-TermAngle] 시작단 단자 각도 자동 보정: {d_deg:+.0}° (보스·장애물 회피)"),
+            );
+        }
+        adj
+    } else {
+        p.start_term_angle_deg
+    };
+    let eff_end_term_angle = if matches!(eff_end_finish_orig, "ring_terminal" | "fork_terminal" | "pin_terminal" | "ferrule")
+        && !term_angle_probe_bodies.is_empty()
+    {
+        let peer_e = if n_wp >= 3 { resolved[n_wp - 2].point } else { raw_p0 };
+        let (adj, d_opt) = auto_adjust_terminal_angle_away_from_obstacles(
+            resolved[n_wp - 1].point,
+            resolved[n_wp - 1].normal,
+            peer_e,
+            p.end_term_angle_deg,
+            &p.end_term_orient,
+            (bundle_od * 4.5).clamp(14.0, 26.0),
+            bundle_od,
+            &term_angle_probe_bodies,
+            p.obstacle_clearance_mm,
+        );
+        if let Some(d_deg) = d_opt {
+            log_msg(
+                Level::Info,
+                &format!("[Harness-TermAngle] 끝단 단자 각도 자동 보정: {d_deg:+.0}° (보스·장애물 회피)"),
+            );
+        }
+        adj
+    } else {
+        p.end_term_angle_deg
+    };
     let start_mount = if start_fanout_targets.is_empty() {
         resolve_end_termination_mount(
             "S",
@@ -7859,7 +8184,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             &p.start_mount_face,
             p.start_flip_face,
             &p.start_term_orient,
-            p.start_term_angle_deg,
+            eff_start_term_angle,
             p.start_term_offset_mm,
             area_sq,
             single_core_od,
@@ -7887,7 +8212,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             &p.end_mount_face,
             p.end_flip_face,
             &p.end_term_orient,
-            p.end_term_angle_deg,
+            eff_end_term_angle,
             p.end_term_offset_mm,
             area_sq,
             single_core_od,
@@ -8544,6 +8869,27 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
                         );
                         obstacles_avoided_hits += rehits;
                     }
+                }
+            }
+            let other_h = collect_other_harness_body_names(&empty_exclude);
+            if !other_h.is_empty() && spline_pts.len() >= 3 {
+                let up_v = vec_scale(sag_dir_vector(&p.gravity_dir), -1.0);
+                let lifted = lift_over_existing_harnesses(
+                    &mut spline_pts,
+                    &other_h,
+                    up_v,
+                    bundle_od * 0.5,
+                    eff_avoid_clear,
+                    prot_s,
+                    prot_e,
+                );
+                if lifted > 0 {
+                    obstacles_avoided_hits += lifted;
+                    use_control = true;
+                    log_msg(
+                        Level::Info,
+                        &format!("[Harness-Cross] 기존 하네스 {}개 교차 → 위로 넘어가기 {}곳 보정", other_h.len(), lifted),
+                    );
                 }
             }
         }
@@ -13386,6 +13732,27 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                         );
                         edit_obstacles_avoided += rehits;
                     }
+                }
+            }
+            let other_h = collect_other_harness_body_names(&self_body_exclude);
+            if !other_h.is_empty() && pts.len() >= 3 {
+                let up_v = vec_scale(sag_dir_vector(&p.gravity_dir), -1.0);
+                let lifted = lift_over_existing_harnesses(
+                    &mut pts,
+                    &other_h,
+                    up_v,
+                    bundle_od * 0.5,
+                    eff_avoid_clear,
+                    prot_s,
+                    prot_e,
+                );
+                if lifted > 0 {
+                    edit_obstacles_avoided += lifted;
+                    is_control_spline = true;
+                    log_msg(
+                        Level::Info,
+                        &format!("[Harness-Cross] 기존 하네스 {}개 교차 → 위로 넘어가기 {}곳 보정", other_h.len(), lifted),
+                    );
                 }
             }
         }
