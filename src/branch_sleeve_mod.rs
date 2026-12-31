@@ -2242,13 +2242,16 @@ fn sample_dense_sleeve_subcurve(
 }
 
 /// 주름관/두꺼운 피복 적용 구간(`[lo_pct, hi_pct]`)에 맞춰 부모 케이블 중심선 제어점을
-/// 양단 단자 위치(`0%`, `100%`)는 고정한 채 코사인 완충 구간으로 부드럽게 상승 보정합니다.
+/// 양단 단자 위치(`0%`, `100%`) 및 직선 진출점(`pin_start`, `pin_end`)은 고정한 채
+/// 코사인 완충 구간으로 부드럽게 상승 보정합니다.
 fn lift_cable_curve_for_sleeve(
     pts: &[[f64; 3]],
     lo_pct: f64,
     hi_pct: f64,
     up: [f64; 3],
     lift: f64,
+    pin_start: usize,
+    pin_end: usize,
 ) -> Vec<[f64; 3]> {
     if pts.len() < 3 || lift <= 1e-4 {
         return pts.to_vec();
@@ -2263,13 +2266,14 @@ fn lift_cable_curve_for_sleeve(
     if total < 1e-3 {
         return pts.to_vec();
     }
+    let n = pts.len();
     let ramp = 8.0_f64;
     let lo_start = (lo_pct - ramp).max(0.0);
     let hi_end = (hi_pct + ramp).min(100.0);
     pts.iter()
         .enumerate()
         .map(|(i, &pt)| {
-            if i == 0 || i + 1 == pts.len() {
+            if i < pin_start || i + pin_end >= n {
                 return pt;
             }
             let pct = (cum[i] / total) * 100.0;
@@ -2289,12 +2293,14 @@ fn lift_cable_curve_for_sleeve(
         .collect()
 }
 
-/// 양단 단자 위치(`pts[0]`, `pts[last]`)는 고정한 채, 곡률반경이 `req_r_mm`보다 좁은 급꺾임 구간을
-/// 국부 완충 스무딩(최대 24회)으로 부드럽게 완화해 주름관/두꺼운 피복의 급꺾임을 실제로 개선합니다.
+/// 양단 단자 위치 및 직선 진출점(`pin_start`, `pin_end`)은 고정한 채, 곡률반경이 `req_r_mm`보다 좁은
+/// 급꺾임 구간을 국부 완충 스무딩(최대 24회)으로 부드럽게 완화합니다.
 fn relax_curve_to_min_radius(
     pts: &[[f64; 3]],
     req_r_mm: f64,
     max_iters: usize,
+    pin_start: usize,
+    pin_end: usize,
 ) -> (Vec<[f64; 3]>, bool, Option<f64>, Option<f64>) {
     let n = pts.len();
     if n < 3 || !req_r_mm.is_finite() || req_r_mm < 2.0 {
@@ -2356,7 +2362,7 @@ fn relax_curve_to_min_radius(
         let mut next = cur.clone();
         let mut max_move = 0.0_f64;
         for i in 1..(n - 1) {
-            if tight[i] <= 0.0 {
+            if i < pin_start || i + pin_end >= n || tight[i] <= 0.0 {
                 continue;
             }
             let mid = vec_scale(vec_add(cur[i - 1], cur[i + 1]), 0.5);
@@ -2786,6 +2792,22 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
     let mut work_pts = pts.clone();
     let mut need_cable_rebuild = false;
 
+    let has_start_term = rec
+        .get("terminal_finish")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s != "none" && !s.is_empty());
+    let has_end_term_raw = rec
+        .get("terminal_end_finish")
+        .and_then(|v| v.as_str())
+        .unwrap_or("same");
+    let has_end_term = if has_end_term_raw == "same" {
+        has_start_term
+    } else {
+        has_end_term_raw != "none" && !has_end_term_raw.is_empty()
+    };
+    let pin_s: usize = if has_start_term && work_pts.len() >= 5 { 2 } else { 1 };
+    let pin_e: usize = if has_end_term && work_pts.len() >= 5 { 2 } else { 1 };
+
     let want_floor_lift = p.auto_adjust_floor_height
         && obs_mode_rec == "gravity_flush"
         && is_pipe_sleeve_kind(&p.sleeve_kind)
@@ -2800,13 +2822,15 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             "px" => [-1.0, 0.0, 0.0],
             _ => [0.0, 0.0, 1.0],
         };
-        work_pts = lift_cable_curve_for_sleeve(&work_pts, lo_pct, hi_pct, up, lift);
+        work_pts = lift_cable_curve_for_sleeve(&work_pts, lo_pct, hi_pct, up, lift, pin_s, pin_e);
         need_cable_rebuild = true;
         (lift * 100.0).round() / 100.0
     } else {
         0.0
     };
 
+    // v1.8.2: 장애물이 있는 경우(ignore_gravity가 아닌 경우) 무검사 중점 스무딩은 곡선을 보스 내부로
+    // 당겨 파고듦을 유발하므로 비활성화하고, 대신 주름관 외경(sleeve_od) 기준 수평 장애물 회피를 수행합니다.
     let mut curve_relaxed = false;
     let sleeve_req_r_target = if p.apply_sleeve_bend_radius
         && is_pipe_sleeve_kind(&p.sleeve_kind)
@@ -2822,9 +2846,20 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
     } else {
         0.0
     };
-    if sleeve_req_r_target >= 5.0 && work_pts.len() >= 3 {
+    let obs_bodies_rec: Vec<String> = rec
+        .get("obstacle_bodies")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let obs_clear_rec = rec
+        .get("obstacle_clearance_mm")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let allow_blind_smooth = obs_mode_rec == "ignore_gravity" && obs_bodies_rec.is_empty();
+    if allow_blind_smooth && sleeve_req_r_target >= 5.0 && work_pts.len() >= 3 {
         let (relaxed, did_relax, r_before, r_after) =
-            relax_curve_to_min_radius(&work_pts, sleeve_req_r_target, 24);
+            relax_curve_to_min_radius(&work_pts, sleeve_req_r_target, 24, pin_s, pin_e);
         if did_relax {
             work_pts = relaxed;
             curve_relaxed = true;
@@ -2835,6 +2870,36 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
                     "[Harness-Loom] 주름관/피복 곡률반경 완화 적용(목표 R={sleeve_req_r_target:.1}mm): R_min {:.1}mm → {:.1}mm",
                     r_before.unwrap_or(0.0),
                     r_after.unwrap_or(0.0)
+                ),
+            );
+        }
+    } else if want_floor_lift && !in_preview && work_pts.len() >= 3 {
+        use std::collections::HashSet;
+        let own_bodies: Vec<String> = rec
+            .get("all_bodies")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let self_excl: HashSet<&str> = own_bodies.iter().map(String::as_str).collect();
+        let use_ctrl_avoid = route_kind == "control_spline_3d" && work_pts.len() >= 3;
+        let (_chk, hits, _) = crate::harness_mod::avoid_scene_obstacles(
+            &mut work_pts,
+            use_ctrl_avoid,
+            sleeve_od,
+            &obs_bodies_rec,
+            &self_excl,
+            obs_clear_rec,
+            pin_s,
+            pin_e,
+            if pin_s >= 2 { 6.0 } else { 3.5 },
+            if pin_e >= 2 { 6.0 } else { 3.5 },
+        );
+        if hits > 0 {
+            need_cable_rebuild = true;
+            log_msg(
+                Level::Info,
+                &format!(
+                    "[Harness-Loom] 주름관 외경(Ø{sleeve_od:.1}mm) 기준 수평 장애물 회피 적용: {hits}곳 보정"
                 ),
             );
         }

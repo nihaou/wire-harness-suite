@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.8.1, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.8.2, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.8.1");
+        assert_eq!(manifest["version"], "1.8.2");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -14237,5 +14237,125 @@ mod tests {
             *dist_calls.borrow() > 0,
             "with avoid_obstacles defaulting to true, inspect.distance_to_body MUST run even without obstacle_targets!"
         );
+    }
+
+    #[test]
+    fn test_v182_pin_terminal_stubs_and_horizontal_sleeve_obstacle_avoidance() {
+        let dist_calls = Rc::new(RefCell::new(0usize));
+        let dc = dist_calls.clone();
+        let saved_patches: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
+        let sp = saved_patches.clone();
+        let next_id = Rc::new(RefCell::new(11000u64));
+        let nid = next_id.clone();
+
+        // Simulate ring terminals at both ends (pts.len()==6 => pin_s=2, pin_e=2) wrapping around Flange boss
+        let doc = json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "run_id": 1,
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "bundle_od_mm": 3.0,
+                        "jacket_body": "Harness_R1_Jacket",
+                        "body": "Harness_R1_Jacket",
+                        "all_bodies": ["Harness_R1_Jacket"],
+                        "measured_length_mm": 120.0,
+                        "obstacle_mode": "gravity_flush",
+                        "gravity_dir": "nz",
+                        "obstacle_bodies": ["Flange"],
+                        "obstacle_clearance_mm": 0.0,
+                        "terminal_finish": "ring_terminal",
+                        "terminal_end_finish": "ring_terminal",
+                        "route_kind": "auto_spline_3d",
+                        "points": [
+                            [-35.0, 0.0, 11.5],
+                            [-32.0, -5.0, 11.5],
+                            [-15.0, -25.0, 11.5],
+                            [15.0, -25.0, 11.5],
+                            [32.0, -5.0, 11.5],
+                            [35.0, 0.0, 11.5]
+                        ],
+                        "cable_points": [
+                            [-35.0, 0.0, 11.5],
+                            [-32.0, -5.0, 11.5],
+                            [-15.0, -25.0, 11.5],
+                            [15.0, -25.0, 11.5],
+                            [32.0, -5.0, 11.5],
+                            [35.0, 0.0, 11.5]
+                        ],
+                        "sleeves": []
+                    }
+                }
+            }
+        });
+        let (r, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(doc.to_string()),
+                    "storage.patch" => {
+                        sp.borrow_mut().push(v["patch"].clone());
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "document.inspect" => Ok(json!({ "bodies": ["Flange"], "timeline": [], "sketches": [] }).to_string()),
+                    "inspect.distance_to_body" => {
+                        *dc.borrow_mut() += 1;
+                        Ok(json!({ "distance_mm": 0.5, "closest": [0.0, -20.0, 15.0], "normal": [0.0, -1.0, 0.0] }).to_string())
+                    }
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d" | "sketch.line3d" | "sketch.circle.center" | "sketch.line" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" => {
+                        let fid = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        let bn = v["body_name"].as_str().unwrap_or("pipe");
+                        Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
+                    }
+                    "solid.revolve" => {
+                        let fid = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        let nm = v["name"].as_str().unwrap_or("rib");
+                        Ok(json!({ "feature": fid, "created_bodies": [nm] }).to_string())
+                    }
+                    "browser.group" => Ok(json!({ "group": 444 }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "add-sleeve-cover",
+                    &json!({
+                        "action": "add",
+                        "harness_id": "H_R1",
+                        "sleeve_kind": "corrugated_loom",
+                        "corrugated_spec": "col_7",
+                        "auto_adjust_floor_height": true,
+                        "apply_sleeve_bend_radius": true,
+                        "include_ties_on_sleeve": false
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        let out: Value = serde_json::from_str(&r.expect("v1.8.2 loom must succeed")).unwrap();
+        // 1) Blind smoothing MUST NOT run when obstacles exist
+        assert_eq!(out["curve_relaxed"], json!(false), "blind smoothing must be disabled when obstacle_bodies exist!");
+        // 2) Horizontal obstacle avoidance MUST inspect distance_to_body using sleeve_od
+        assert!(*dist_calls.borrow() > 0, "horizontal sleeve obstacle avoidance must check inspect.distance_to_body");
+        // 3) Terminal straight-exit points pts[1] and pts[n-2] MUST stay pinned at z=11.5mm!
+        let rec = saved_patches
+            .borrow()
+            .iter()
+            .find_map(|p| p.pointer("/harnesses/H_R1").cloned())
+            .expect("updated H_R1 record must be saved");
+        let cp = rec["cable_points"].as_array().unwrap();
+        assert!((cp[1][2].as_f64().unwrap() - 11.5).abs() < 1e-4, "pts[1] straight stub must stay pinned!");
+        assert!((cp[cp.len() - 2][2].as_f64().unwrap() - 11.5).abs() < 1e-4, "pts[n-2] straight stub must stay pinned!");
     }
 }
