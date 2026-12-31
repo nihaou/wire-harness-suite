@@ -61,6 +61,9 @@ struct AddSleeveParams {
     /// 주름관·두꺼운 피복 적용 시 피복 외경 기준 최소 굽힘반경(4.0×OD / 3.5×OD)을 계산·경고하고 DRC에 반영 (기본 true)
     #[serde(default = "default_true_sleeve")]
     apply_sleeve_bend_radius: bool,
+    /// 주름관·피복 최소 곡률반경 수동 입력 (mm, 0=자동 4.0×OD / 3.5×OD, 5~500mm 직접 입력)
+    #[serde(default)]
+    sleeve_bend_radius_mm: f64,
     /// 타이/스팟테이프 배치 방식: "pitch"(간격 자동) | "count"(개수 직접 지정)
     #[serde(default = "default_tie_layout")]
     tie_layout_mode: String,
@@ -1541,6 +1544,9 @@ fn remove_sleeve_entries(
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0)
                 > 0.05
+                || s.get("curve_relaxed")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
         });
     let remaining_sleeves: Vec<Value> = sleeves
         .into_iter()
@@ -1553,6 +1559,9 @@ fn remove_sleeve_entries(
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0)
             > 0.05
+            || s.get("curve_relaxed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
     });
     let remaining_bodies: Vec<String> = all_bodies
         .into_iter()
@@ -1772,6 +1781,7 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
             "wall_thickness_mm",
             "auto_adjust_floor_height",
             "apply_sleeve_bend_radius",
+            "sleeve_bend_radius_mm",
             "include_ties_on_sleeve",
             "tie_layout_mode",
             "add_ties_pitch_mm",
@@ -2260,6 +2270,97 @@ fn lift_cable_curve_for_sleeve(
         .collect()
 }
 
+/// 양단 단자 위치(`pts[0]`, `pts[last]`)는 고정한 채, 곡률반경이 `req_r_mm`보다 좁은 급꺾임 구간을
+/// 국부 완충 스무딩(최대 24회)으로 부드럽게 완화해 주름관/두꺼운 피복의 급꺾임을 실제로 개선합니다.
+fn relax_curve_to_min_radius(
+    pts: &[[f64; 3]],
+    req_r_mm: f64,
+    max_iters: usize,
+) -> (Vec<[f64; 3]>, bool, Option<f64>, Option<f64>) {
+    let n = pts.len();
+    if n < 3 || !req_r_mm.is_finite() || req_r_mm < 2.0 {
+        return (pts.to_vec(), false, None, None);
+    }
+    let discrete_r = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| -> f64 {
+        let ab = vec_sub(b, a);
+        let bc = vec_sub(c, b);
+        let ac = vec_sub(c, a);
+        let la = vec_len(ab);
+        let lb = vec_len(bc);
+        let lc = vec_len(ac);
+        let cross = [
+            ab[1] * bc[2] - ab[2] * bc[1],
+            ab[2] * bc[0] - ab[0] * bc[2],
+            ab[0] * bc[1] - ab[1] * bc[0],
+        ];
+        let area2 = vec_len(cross);
+        if area2 < 1e-6 || la < 1e-4 || lb < 1e-4 || lc < 1e-4 {
+            f64::INFINITY
+        } else {
+            (la * lb * lc) / (2.0 * area2)
+        }
+    };
+    let min_r_of = |cur: &[[f64; 3]]| -> Option<f64> {
+        let mut best = f64::INFINITY;
+        for i in 1..(cur.len() - 1) {
+            let r = discrete_r(cur[i - 1], cur[i], cur[i + 1]);
+            if r < best {
+                best = r;
+            }
+        }
+        if best.is_finite() { Some(best) } else { None }
+    };
+
+    let r_before = min_r_of(pts);
+    let mut cur = pts.to_vec();
+    let mut changed = false;
+
+    for _ in 0..max_iters {
+        let mut tight = vec![0.0_f64; n];
+        let mut any_tight = false;
+        for i in 1..(n - 1) {
+            let r = discrete_r(cur[i - 1], cur[i], cur[i + 1]);
+            if r < req_r_mm * 0.98 {
+                any_tight = true;
+                tight[i] = 1.0_f64;
+                if i > 1 {
+                    tight[i - 1] = tight[i - 1].max(0.5);
+                }
+                if i + 1 < n - 1 {
+                    tight[i + 1] = tight[i + 1].max(0.5);
+                }
+            }
+        }
+        if !any_tight {
+            break;
+        }
+        let mut next = cur.clone();
+        let mut max_move = 0.0_f64;
+        for i in 1..(n - 1) {
+            if tight[i] <= 0.0 {
+                continue;
+            }
+            let mid = vec_scale(vec_add(cur[i - 1], cur[i + 1]), 0.5);
+            let alpha = 0.35 * tight[i];
+            let delta = vec_scale(vec_sub(mid, cur[i]), alpha);
+            let dm = vec_len(delta);
+            if dm > max_move {
+                max_move = dm;
+            }
+            next[i] = vec_add(cur[i], delta);
+        }
+        if max_move > 0.02 {
+            changed = true;
+        }
+        cur = next;
+        if max_move < 0.02 {
+            break;
+        }
+    }
+    let r_after = min_r_of(&cur);
+    (cur, changed, r_before, r_after)
+}
+
 /// 상승 보정된 중심선(`lifted_pts`)으로 부모 케이블 외피 바디를 동축 재생성해
 /// 주름관/두꺼운 피복과 기존 케이블이 항상 정중앙 동축을 유지하도록 합니다.
 fn rebuild_coaxial_parent_jacket_in_place(
@@ -2650,9 +2751,8 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
         corr_pitch_eff = cp_eff;
     }
 
-    // v1.7.3: 중력 자연 안착(gravity_flush) 하네스에 주름관/두꺼운 피복 적용 시
-    // 피복만 따로 들어 올려 케이블이 편심되는 문제를 해결!
-    // 양단 단자는 고정한 채 부모 케이블 중심선과 피복 중심선을 함께 상승시켜 100% 동축 유지.
+    // v1.7.6: 바닥면 자동 상승 보정(floor_lift_mm)과 주름관·피복 최소 곡률반경 완화(sleeve_bend_radius_mm)를
+    // 단일 작업 중심선(work_pts)에 함께 적용한 뒤 부모 케이블과 피복을 1회 동축 재생성합니다.
     let obs_mode_rec = rec
         .get("obstacle_mode")
         .and_then(|v| v.as_str())
@@ -2664,12 +2764,14 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
         .unwrap_or("nz")
         .to_string();
     let run_id = next_harness_run_id();
-    let mut cable_lifted = false;
-    let floor_lift_mm = if p.auto_adjust_floor_height
+    let mut work_pts = pts.clone();
+    let mut need_cable_rebuild = false;
+
+    let want_floor_lift = p.auto_adjust_floor_height
         && obs_mode_rec == "gravity_flush"
         && is_pipe_sleeve_kind(&p.sleeve_kind)
-        && sleeve_od > base_od + 0.15
-    {
+        && sleeve_od > base_od + 0.15;
+    let floor_lift_mm = if want_floor_lift {
         let lift = ((sleeve_od - base_od) * 0.5).clamp(0.0, 100.0);
         let up = match grav_dir_rec.as_str() {
             "pz" => [0.0, 0.0, -1.0],
@@ -2679,47 +2781,89 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             "px" => [-1.0, 0.0, 0.0],
             _ => [0.0, 0.0, 1.0],
         };
+        work_pts = lift_cable_curve_for_sleeve(&work_pts, lo_pct, hi_pct, up, lift);
+        need_cable_rebuild = true;
+        (lift * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+
+    let mut curve_relaxed = false;
+    let sleeve_req_r_target = if p.apply_sleeve_bend_radius
+        && is_pipe_sleeve_kind(&p.sleeve_kind)
+        && (p.sleeve_bend_radius_mm >= 5.0 || sleeve_od > base_od + 0.15)
+    {
+        if p.sleeve_bend_radius_mm.is_finite() && p.sleeve_bend_radius_mm >= 5.0 {
+            p.sleeve_bend_radius_mm.clamp(5.0, 500.0)
+        } else {
+            let mult = if p.sleeve_kind == "corrugated_loom" { 4.0 } else { 3.5 };
+            let existing_r = rec.get("req_r_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            (sleeve_od * mult).max(existing_r)
+        }
+    } else {
+        0.0
+    };
+    if sleeve_req_r_target >= 5.0 && work_pts.len() >= 3 {
+        let (relaxed, did_relax, r_before, r_after) =
+            relax_curve_to_min_radius(&work_pts, sleeve_req_r_target, 24);
+        if did_relax {
+            work_pts = relaxed;
+            curve_relaxed = true;
+            need_cable_rebuild = true;
+            log_msg(
+                Level::Info,
+                &format!(
+                    "[Harness-Loom] 주름관/피복 곡률반경 완화 적용(목표 R={sleeve_req_r_target:.1}mm): R_min {:.1}mm → {:.1}mm",
+                    r_before.unwrap_or(0.0),
+                    r_after.unwrap_or(0.0)
+                ),
+            );
+        }
+    }
+
+    let mut cable_lifted = false;
+    let eff_floor_lift_mm = if need_cable_rebuild && !in_preview {
         if !rec.get("orig_cable_points").is_some_and(|v| v.is_array()) {
             rec["orig_cable_points"] = json!(pts);
         }
-        let lifted_cable_pts = lift_cable_curve_for_sleeve(&pts, lo_pct, hi_pct, up, lift);
-        if !in_preview
-            && rebuild_coaxial_parent_jacket_in_place(
-                &hid,
-                &mut rec,
-                &lifted_cable_pts,
-                &route_kind,
-                base_od,
-                run_id,
-                p.hide_helper_sketches,
-            )
-        {
+        if rebuild_coaxial_parent_jacket_in_place(
+            &hid,
+            &mut rec,
+            &work_pts,
+            &route_kind,
+            base_od,
+            run_id,
+            p.hide_helper_sketches,
+        ) {
             cable_lifted = true;
-            // 상승된 부모 케이블 중심선에서 span_pts를 다시 추출해 100.0% 정중앙 동축 보장
-            let (lsam, lcum) = sample_centerline_for_kind(&lifted_cable_pts, &route_kind);
+            let (lsam, lcum) = sample_centerline_for_kind(&work_pts, &route_kind);
             let lfrm = compute_bishop_frames(&lsam);
             let ltot = lcum.last().copied().unwrap_or(0.0);
             let ls0 = ltot * (lo_pct / 100.0);
             let ls1 = ltot * (hi_pct / 100.0);
             span_pts = if is_full_span && route_kind != "polyline_fillet" {
-                lifted_cable_pts.clone()
+                work_pts.clone()
             } else {
                 sample_dense_sleeve_subcurve(&lsam, &lcum, &lfrm, ls0, ls1)
             };
-            log_msg(
-                Level::Info,
-                &format!(
-                    "[Harness-Sleeve] 주름관·기존 케이블 동축 높이 보정(+{lift:.2}mm, 방향={grav_dir_rec}): 외경 Ø{sleeve_od:.1}mm vs 심선 Ø{base_od:.1}mm"
-                ),
-            );
-            (lift * 100.0).round() / 100.0
+            if floor_lift_mm > 0.0 {
+                log_msg(
+                    Level::Info,
+                    &format!(
+                        "[Harness-Sleeve] 주름관·기존 케이블 동축 높이 보정(+{floor_lift_mm:.2}mm, 방향={grav_dir_rec}): 외경 Ø{sleeve_od:.1}mm vs 심선 Ø{base_od:.1}mm"
+                    ),
+                );
+            }
+            floor_lift_mm
         } else {
-            // 미리보기 또는 외피 재생성 생략 시에도 피복이 케이블과 분리되지 않도록 동축 유지
+            curve_relaxed = false;
             0.0
         }
     } else {
+        curve_relaxed = false;
         0.0
     };
+    let floor_lift_mm = eff_floor_lift_mm;
     let (tag, default_color_hex, label_ko) = sleeve_style(&p.sleeve_kind);
     let color_hex = crate::specs::resolve_swatch_color_hex(&p.sleeve_color).unwrap_or(default_color_hex);
     let sk_name = format!("Harness3D_R{run_id}_{tag}_SleeveSk");
@@ -2834,27 +2978,21 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
     let span_frames = compute_bishop_frames(&span_samples);
     let span_total = span_cum_s.last().copied().unwrap_or(0.0);
 
-    let sleeve_req_r_mm = if p.apply_sleeve_bend_radius
-        && is_pipe_sleeve_kind(&p.sleeve_kind)
-        && sleeve_od > base_od + 0.15
-    {
-        let mult = if p.sleeve_kind == "corrugated_loom" { 4.0 } else { 3.5 };
-        let r_req = sleeve_od * mult;
-        let existing_r = rec.get("req_r_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let eff_r = r_req.max(existing_r);
+    let sleeve_req_r_mm = if sleeve_req_r_target >= 5.0 {
+        let eff_r = sleeve_req_r_target;
         if let Some((actual_r, _)) = crate::strip_engine::compute_min_curvature_radius(&span_samples) {
-            if actual_r < r_req {
+            if actual_r < eff_r * 0.95 {
                 log_msg(
                     Level::Warn,
                     &format!(
-                        "[Harness-Loom] 피복 굽힘반경 주의: 실측 R={actual_r:.1}mm < 권장 R_min={r_req:.1}mm ({mult:.1}×Ø{sleeve_od:.1}) → DRC 검사 시 자동 반영됩니다."
+                        "[Harness-Loom] 피복 굽힘반경 주의: 실측 R={actual_r:.1}mm < 권장/지정 R_min={eff_r:.1}mm → DRC 검사 시 자동 반영됩니다."
                     ),
                 );
             } else {
                 log_msg(
                     Level::Info,
                     &format!(
-                        "[Harness-Loom] 피복 굽힘반경 OK: 실측 R={actual_r:.1}mm >= 권장 R_min={r_req:.1}mm ({mult:.1}×Ø{sleeve_od:.1})"
+                        "[Harness-Loom] 피복 굽힘반경 OK: 실측 R={actual_r:.1}mm >= 권장/지정 R_min={eff_r:.1}mm"
                     ),
                 );
             }
@@ -3195,6 +3333,8 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             "floor_lift_mm": floor_lift_mm,
             "auto_adjust_floor_height": p.auto_adjust_floor_height,
             "apply_sleeve_bend_radius": p.apply_sleeve_bend_radius,
+            "sleeve_bend_radius_mm": p.sleeve_bend_radius_mm,
+            "curve_relaxed": curve_relaxed,
             "sleeve_req_r_mm": sleeve_req_r_mm
         }));
         rec["all_bodies"] = json!(all_bodies);
@@ -3235,6 +3375,7 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
         "sleeve_od_mm": sleeve_od,
         "floor_lift_mm": floor_lift_mm,
         "cable_lifted": cable_lifted,
+        "curve_relaxed": curve_relaxed,
         "sleeve_req_r_mm": sleeve_req_r_mm,
         "start_mm": s0,
         "end_mm": s1,

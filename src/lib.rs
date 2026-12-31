@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.7.5, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.7.6, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.7.5");
+        assert_eq!(manifest["version"], "1.7.6");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -13948,5 +13948,105 @@ mod tests {
             .expect("updated H_R1 record must be saved");
         assert!(rec.get("orig_cable_points").is_none(), "orig_cable_points must be cleared after restore");
         assert!((rec["cable_points"][1][2].as_f64().unwrap() - 11.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn test_v176_sleeve_bend_radius_actually_relaxes_curve_and_manual_override() {
+        let next_id = Rc::new(RefCell::new(10100u64));
+        let nid = next_id.clone();
+        let saved_patches: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
+        let sp = saved_patches.clone();
+        let doc = json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "run_id": 1,
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "bundle_od_mm": 3.0,
+                        "jacket_body": "Harness_R1_Jacket",
+                        "body": "Harness_R1_Jacket",
+                        "all_bodies": ["Harness_R1_Jacket"],
+                        "measured_length_mm": 120.0,
+                        "obstacle_mode": "ignore_gravity",
+                        "route_kind": "auto_spline_3d",
+                        "points": [
+                            [0.0, 0.0, 10.0],
+                            [30.0, 0.0, 10.0],
+                            [45.0, 0.0, 35.0],
+                            [55.0, 0.0, 35.0],
+                            [60.0, 0.0, 10.0]
+                        ],
+                        "cable_points": [
+                            [0.0, 0.0, 10.0],
+                            [30.0, 0.0, 10.0],
+                            [45.0, 0.0, 35.0],
+                            [55.0, 0.0, 35.0],
+                            [60.0, 0.0, 10.0]
+                        ],
+                        "sleeves": []
+                    }
+                }
+            }
+        });
+        let (r, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(doc.to_string()),
+                    "storage.patch" => {
+                        sp.borrow_mut().push(v["patch"].clone());
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d" | "sketch.line3d" | "sketch.circle.center" | "sketch.line" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.revolve" => {
+                        let fid = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        let bn = v["body_name"].as_str().unwrap_or("b");
+                        Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "add-sleeve-cover",
+                    &json!({
+                        "action": "add",
+                        "harness_id": "H_R1",
+                        "sleeve_kind": "corrugated_loom",
+                        "corrugated_spec": "col_7",
+                        "apply_sleeve_bend_radius": true,
+                        "sleeve_bend_radius_mm": 60.0,
+                        "include_ties_on_sleeve": false
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        let out: Value = serde_json::from_str(&r.expect("corrugated loom bend relaxation must succeed")).unwrap();
+        assert_eq!(out["curve_relaxed"], json!(true), "sharp corner MUST be relaxed when sleeve_bend_radius_mm=60.0");
+        assert_eq!(out["cable_lifted"], json!(true), "parent cable MUST rebuild coaxially with relaxed curve");
+        assert_eq!(out["sleeve_req_r_mm"], json!(60.0));
+        let rec = saved_patches
+            .borrow()
+            .iter()
+            .find_map(|p| p.pointer("/harnesses/H_R1").cloned())
+            .expect("updated H_R1 record must be saved");
+        assert!(rec.get("orig_cable_points").is_some(), "orig_cable_points must be saved so delete restores sharp original");
+        // Sharp peak at z=35.0 must be relaxed downward (<34.0) while endpoints stay pinned at z=10.0
+        let peak_z = rec["cable_points"][2][2].as_f64().unwrap();
+        assert!(peak_z < 34.0, "expected sharp peak z relaxed below 34.0mm, got {peak_z}");
+        assert!((rec["cable_points"][0][2].as_f64().unwrap() - 10.0).abs() < 1e-4);
+        assert!((rec["cable_points"][4][2].as_f64().unwrap() - 10.0).abs() < 1e-4);
     }
 }
