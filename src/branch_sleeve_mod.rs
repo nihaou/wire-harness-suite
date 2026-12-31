@@ -211,14 +211,12 @@ fn build_corrugated_ribs_on_curve(
     if samples.len() < 2 || span_total < 2.0 {
         return (bodies, feats, sks, 0);
     }
-    // v1.8.0: SMLib 불리언 join(O(N^2)) 속도 병목 해소
-    // - 미리보기(in_preview): 대표 사다리꼴 리브 최대 6개 + "new" (즉시 렌더링)
-    // - 실제 생성: 최대 14개 + "join" 통합 (단일 바디 유지 + 5~10배 고속화)
-    let in_prev = is_preview_mode();
-    let max_ribs: usize = if in_prev { 6 } else { 14 };
-    let eff_pitch = pitch_mm.max(2.0).max(span_total / (max_ribs as f64));
-    let n_ribs = ((span_total / eff_pitch).floor() as usize).clamp(1, max_ribs);
-    let mut joined_ok = 0usize;
+    // v1.8.1: 초고속 생성 & 미리보기 1:1 일치 + 깔끔한 브라우저 트리
+    // - SMLib의 느린 불리언 join(O(N^2))을 완전히 제거하고 검증된 "operation": "new" (최대 32개 사다리꼴 리브)로 복귀
+    // - 생성된 리브 바디들은 execute_add_sleeve에서 browser.group 단일 폴더로 깔끔하게 정리
+    let eff_pitch = pitch_mm.max(1.5).max(span_total / 32.0);
+    let n_ribs = ((span_total / eff_pitch).floor() as usize).clamp(1, 32);
+    let mut built_ok = 0usize;
     let rib_base_w = (eff_pitch * 0.72).clamp(1.2, 16.0);
     let rib_top_w = (rib_base_w * 0.44).clamp(0.6, 10.0);
     let rib_mid_w = (rib_base_w * 0.62).clamp(0.9, 13.0);
@@ -273,68 +271,32 @@ fn build_corrugated_ribs_on_curve(
                 }
             }
             if let (Ok(_), Ok(_)) = (&draw_res, &fin_res) {
-                // v1.8.0: 미리보기에서는 느린 불리언 join 대신 빠른 "new"로 즉시 표시하고,
-                // 실제 생성에서는 본체(label_prefix)에 "join" 통합해 단일 바디(1개)로 유지합니다.
-                let join_res = if in_prev {
-                    run_cmd(
-                        "solid.revolve",
-                        json!({
-                            "sketch": sk_ref,
-                            "profiles": [{ "point": [mid_r, 0.0] }],
-                            "exact_regions": true,
-                            "axis": "y",
-                            "angle": "360.0000 deg",
-                            "convention": "sketch_normal",
-                            "operation": "new",
-                            "name": rib_body,
-                            "body_name": rib_body
-                        }),
-                    )
-                } else {
-                    run_cmd(
-                        "solid.revolve",
-                        json!({
-                            "sketch": sk_ref,
-                            "profiles": [{ "point": [mid_r, 0.0] }],
-                            "exact_regions": true,
-                            "axis": "y",
-                            "angle": "360.0000 deg",
-                            "convention": "sketch_normal",
-                            "operation": "join",
-                            "target": label_prefix,
-                            "name": rib_body
-                        }),
-                    )
-                    .or_else(|_| {
-                        run_cmd(
-                            "solid.revolve",
-                            json!({
-                                "sketch": sk_ref,
-                                "profiles": [{ "point": [mid_r, 0.0] }],
-                                "exact_regions": true,
-                                "axis": "y",
-                                "angle": "360.0000 deg",
-                                "convention": "sketch_normal",
-                                "operation": "new",
-                                "name": rib_body,
-                                "body_name": rib_body
-                            }),
-                        )
-                    })
-                };
-                match join_res {
+                match run_cmd(
+                    "solid.revolve",
+                    json!({
+                        "sketch": sk_ref,
+                        "profiles": [{ "point": [mid_r, 0.0] }],
+                        "exact_regions": true,
+                        "axis": "y",
+                        "angle": "360.0000 deg",
+                        "convention": "sketch_normal",
+                        "operation": "new",
+                        "name": rib_body,
+                        "body_name": rib_body
+                    }),
+                ) {
                     Ok(rev_res) => {
-                        joined_ok += 1;
-                        if let Some(created) = rev_res
+                        built_ok += 1;
+                        let actual = rev_res
                             .get("created_bodies")
                             .and_then(|v| v.as_array())
                             .and_then(|a| a.first())
                             .and_then(|v| v.as_str())
                             .filter(|s| !s.is_empty())
-                        {
-                            if !bodies.iter().any(|b| b == created) {
-                                bodies.push(created.to_string());
-                            }
+                            .unwrap_or(&rib_body)
+                            .to_string();
+                        if !bodies.iter().any(|b| b == &actual) {
+                            bodies.push(actual);
                         }
                         if let Some(sid) = sk_ref.as_u64() { push_unique_u64(&mut feats, sid); }
                         if let Some(fid) = rev_res.get("feature").and_then(|v| v.as_u64()) { push_unique_u64(&mut feats, fid); }
@@ -377,7 +339,7 @@ fn build_corrugated_ribs_on_curve(
     if !bodies.is_empty() {
         let _ = run_cmd("appearance.assign", json!({ "bodies": bodies, "color": color_hex }));
     }
-    let cnt = joined_ok.max(bodies.len());
+    let cnt = built_ok.max(bodies.len());
     (bodies, feats, sks, cnt)
 }
 
@@ -1535,6 +1497,15 @@ fn remove_sleeve_entries(
                         push_unique_u64(&mut del_feats, fid);
                     }
                 }
+            }
+        }
+    }
+
+    // v1.8.1: 삭제되는 피복의 브라우저 그룹 폴더(있다면)를 먼저 해제해 잔여 빈 폴더 방지
+    for (i, sl) in sleeves.iter().enumerate() {
+        if rm_set.contains(&i) {
+            if let Some(gid) = sl.get("body_group").and_then(|v| v.as_u64()) {
+                let _ = run_cmd("browser.ungroup", json!({ "group": gid }));
             }
         }
     }
@@ -3314,6 +3285,12 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
 
     // 부모 하네스 레코드에 피복 정보·바디·피처 병합 (삭제 및 BOM 자동 연동)
     if !in_preview {
+        // v1.8.1: 리브/타이 등 바디가 4개 이상인 피복(주름관 등)은 browser.group 단일 폴더로 깔끔하게 묶기
+        let sleeve_body_group = if new_bodies.len() >= 4 {
+            crate::harness_mod::group_harness_bodies(&sleeve_body, &new_bodies, in_preview)
+        } else {
+            None
+        };
         let mut all_bodies: Vec<String> = rec
             .get("all_bodies")
             .and_then(|v| v.as_array())
@@ -3350,6 +3327,7 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             "label": label_ko,
             "color": p.sleeve_color,
             "body": sleeve_body,
+            "body_group": sleeve_body_group,
             "bodies": new_bodies,
             "features": new_feats,
             "sketches": new_sketches,

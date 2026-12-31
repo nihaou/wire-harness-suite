@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.8.0, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.8.1, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.8.0");
+        assert_eq!(manifest["version"], "1.8.1");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -2529,6 +2529,7 @@ mod tests {
                     "solid.pipe" | "solid.extrude" | "solid.revolve" => Ok(json!({ "feature": 860, "created_bodies": [v["body_name"]] }).to_string()),
                     "appearance.assign" => Ok(json!({ "ok": true }).to_string()),
                     "browser.visibility" => Ok(json!({ "visible": false }).to_string()),
+                    "browser.group" | "browser.ungroup" => Ok(json!({ "ok": true }).to_string()),
                     "storage.patch" => Ok(json!({ "ok": true }).to_string()),
                     other => panic!("unexpected cmd in sleeve: {other}"),
                 }
@@ -6145,7 +6146,7 @@ mod tests {
                             Ok(json!({ "feature": 701, "created_bodies": [v["body_name"]] }).to_string())
                         }
                     }
-                    "appearance.assign" | "browser.visibility" | "storage.patch" => {
+                    "appearance.assign" | "browser.visibility" | "browser.group" | "browser.ungroup" | "storage.patch" => {
                         Ok(json!({ "ok": true }).to_string())
                     }
                     other => panic!("unexpected cmd: {other}"),
@@ -6282,7 +6283,7 @@ mod tests {
                         }
                         Ok(json!({ "ok": true }).to_string())
                     }
-                    "solid.remove" | "appearance.assign" | "browser.visibility" => Ok(json!({ "ok": true }).to_string()),
+                    "solid.remove" | "appearance.assign" | "browser.visibility" | "browser.group" | "browser.ungroup" => Ok(json!({ "ok": true }).to_string()),
                     other => panic!("unexpected cmd in v1.0.8 sleeve test: {other}"),
                 }
             },
@@ -9903,8 +9904,8 @@ mod tests {
                 assert!((r1["sleeve_od_mm"].as_f64().unwrap() - 27.5).abs() < 0.05, "KS C 8454 CD/PF 22 OD must be 27.5mm");
                 let rib_revs: Vec<String> = rev_calls.borrow().iter().filter(|b| b.contains("_Rib")).cloned().collect();
                 assert!(
-                    rib_revs.is_empty() || (1..=14).contains(&rib_revs.len()),
-                    "corrugated loom must generate fast capped trapezoidal ribs (<=14), got {}",
+                    (10..=32).contains(&rib_revs.len()),
+                    "corrugated loom must generate fast trapezoidal ribs (10..=32), got {}",
                     rib_revs.len()
                 );
                 let tie_revs: Vec<String> = rev_calls.borrow().iter().filter(|b| b.contains("_Tie")).cloned().collect();
@@ -14062,6 +14063,8 @@ mod tests {
     fn test_v177_helical_single_body_loom_and_edit_harness_preserves_loom_height() {
         let rev_ops: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
         let ro = rev_ops.clone();
+        let group_calls: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let gc = group_calls.clone();
         let next_id = Rc::new(RefCell::new(10500u64));
         let nid = next_id.clone();
         let doc = json!({
@@ -14113,8 +14116,12 @@ mod tests {
                         let fid = { let mut n = nid.borrow_mut(); *n += 1; *n };
                         let nm = v["name"].as_str().unwrap_or("rib").to_string();
                         let op = v["operation"].as_str().unwrap_or("").to_string();
-                        ro.borrow_mut().push((nm, op));
-                        Ok(json!({ "feature": fid, "created_bodies": [] }).to_string())
+                        ro.borrow_mut().push((nm.clone(), op));
+                        Ok(json!({ "feature": fid, "created_bodies": [nm] }).to_string())
+                    }
+                    "browser.group" => {
+                        gc.borrow_mut().push(v["name"].as_str().unwrap_or("").to_string());
+                        Ok(json!({ "group": 321 }).to_string())
                     }
                     _ => Ok(json!({ "ok": true }).to_string()),
                 }
@@ -14133,13 +14140,18 @@ mod tests {
                 )
             },
         );
-        let out: Value = serde_json::from_str(&r.expect("trapezoidal joined corrugated loom must succeed")).unwrap();
+        let out: Value = serde_json::from_str(&r.expect("fast grouped corrugated loom must succeed")).unwrap();
         assert_eq!(out["sleeve_kind"], json!("corrugated_loom"));
         let revs = rev_ops.borrow();
         assert!(
-            !revs.is_empty() && revs.len() <= 14 && revs.iter().all(|(n, op)| n.contains("_Rib") && op == "join"),
-            "v1.8.0 corrugated loom MUST use fast <=14 trapezoidal solid.revolve ribs with operation=join (single body!), got {:?}",
+            (10..=32).contains(&revs.len()) && revs.iter().all(|(n, op)| n.contains("_Rib") && op == "new"),
+            "v1.8.1 corrugated loom MUST use fast operation=new trapezoidal ribs (10..=32), got {:?}",
             &revs[..revs.len().min(5)]
+        );
+        assert!(
+            group_calls.borrow().iter().any(|g| g.contains("_Loom_")),
+            "v1.8.1 corrugated loom ribs MUST be grouped in 1 browser.group folder, got {:?}",
+            group_calls.borrow()
         );
     }
 
