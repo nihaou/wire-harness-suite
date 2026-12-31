@@ -4995,15 +4995,23 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
         let (raw_samples, raw_cum) = sample_centerline_for_kind(centerline_pts, route_kind);
         let total_len = raw_cum.last().copied().unwrap_or(0.0);
         if total_len > 2.0 && raw_samples.len() >= 2 {
-            let frames = compute_bishop_frames(&raw_samples);
-            let s_trim = if crate::specs::is_twin_power_connector_finish(term_opts.start_finish) {
-                (crate::specs::builtin_connector_profile_mm(term_opts.start_finish).1 - 2.0).max(0.0)
+            let s_fin = term_opts.start_finish;
+            let e_fin = term_opts.effective_end();
+            let xt_ref = if matches!(s_fin, "conn_xt30" | "conn_xt60" | "conn_xt90") {
+                Some(s_fin)
+            } else if matches!(e_fin, "conn_xt30" | "conn_xt60" | "conn_xt90") {
+                Some(e_fin)
+            } else {
+                None
+            };
+            let s_trim = if crate::specs::is_twin_power_connector_finish(s_fin) {
+                (crate::specs::builtin_connector_profile_mm(s_fin).1 - 2.0).max(0.0)
             } else {
                 0.0
             }
             .min(total_len * 0.35);
-            let e_trim = if crate::specs::is_twin_power_connector_finish(term_opts.effective_end()) {
-                (crate::specs::builtin_connector_profile_mm(term_opts.effective_end()).1 - 2.0).max(0.0)
+            let e_trim = if crate::specs::is_twin_power_connector_finish(e_fin) {
+                (crate::specs::builtin_connector_profile_mm(e_fin).1 - 2.0).max(0.0)
             } else {
                 0.0
             }
@@ -5011,12 +5019,37 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
             let s_lo = s_trim;
             let s_hi = (total_len - e_trim).max(s_lo + 2.0);
             let n_steps = ((s_hi - s_lo) / 6.0).ceil().clamp(6.0, 28.0) as usize;
-            let wire_od = single_core_od.max(1.5);
-            let half_sep = (wire_od * 0.56).max(1.8);
+            let (wire_od, half_sep) = if let Some(xf) = xt_ref {
+                let (_, _, _, bh, pitch) = crate::specs::xt_connector_dims_mm(xf);
+                let max_w = (bh * 0.62).clamp(2.2, 5.2);
+                (single_core_od.clamp(1.6, max_w), pitch * 0.5)
+            } else {
+                let wo = single_core_od.max(1.5);
+                (wo, (wo * 0.56).max(1.8))
+            };
+            // 커넥터의 정확한 넓이축(xt_wide_axis)을 시작단에서 끝단까지 평행 투영해 두 선이 꼬이거나 겹치지 않게 정렬!
+            let init_t = vec_norm(vec_sub(raw_samples[1], raw_samples[0])).unwrap_or([0.0, 0.0, 1.0]);
+            let mut u_xt = crate::strip_engine::xt_wide_axis(vec_scale(init_t, -1.0));
+            let mut prev_u = u_xt;
             let mut all_bodies: Vec<String> = Vec::new();
             let mut owned_sketches: Vec<Value> = Vec::new();
             let mut owned_features: Vec<u64> = Vec::new();
             let mut primary_body = String::new();
+            let sample_us: Vec<[f64; 3]> = (0..=n_steps)
+                .map(|k| {
+                    let s = s_lo + (s_hi - s_lo) * (k as f64) / (n_steps as f64);
+                    let mut idx = 0usize;
+                    while idx + 1 < raw_cum.len() && raw_cum[idx + 1] < s {
+                        idx += 1;
+                    }
+                    let ni = (idx + 1).min(raw_samples.len() - 1);
+                    let tang = vec_norm(vec_sub(raw_samples[ni], raw_samples[idx])).unwrap_or(init_t);
+                    let proj = vec_sub(prev_u, vec_scale(tang, vec_dot(prev_u, tang)));
+                    u_xt = vec_norm(proj).unwrap_or(prev_u);
+                    prev_u = u_xt;
+                    u_xt
+                })
+                .collect();
             for (sgn, suf, hex) in [(1.0_f64, "Pos_Red", "#dc2626"), (-1.0_f64, "Neg_Blk", "#111827")] {
                 let mut wpts: Vec<[f64; 3]> = Vec::with_capacity(n_steps + 1);
                 for k in 0..=n_steps {
@@ -5033,8 +5066,7 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                         raw_samples[idx][1] + (raw_samples[ni][1] - raw_samples[idx][1]) * lt,
                         raw_samples[idx][2] + (raw_samples[ni][2] - raw_samples[idx][2]) * lt,
                     ];
-                    let u_v = frames[idx].0;
-                    wpts.push(vec_add(pm, vec_scale(u_v, sgn * half_sep)));
+                    wpts.push(vec_add(pm, vec_scale(sample_us[k], sgn * half_sep)));
                 }
                 let sk_nm = format!("Harness3D_R{run_id}_{tag}_{suf}_Sk");
                 let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_nm }))?;
@@ -12599,7 +12631,7 @@ pub(crate) fn update_harness_dialog_fields(
                 if matches!(
                     tf,
                     "none" | "ferrule" | "pin_terminal" | "ring_terminal" | "fork_terminal" | "bare_copper" | "crimp_sleeve" | "vg95234_straight" | "vg95234_angle90"
-                    | "conn_m12" | "conn_molex" | "conn_jst" | "conn_xt60" | "conn_xt90" | "conn_dsub" | "conn_anderson" | "conn_superseal"
+                    | "conn_m12" | "conn_molex" | "conn_jst" | "conn_xt30" | "conn_xt60" | "conn_xt90" | "conn_dsub" | "conn_anderson" | "conn_superseal"
                     | "conn_mil38999" | "conn_mil26482" | "conn_mil5015" | "conn_microd"
                 ) {
                     set_saved(&mut patch, "terminal_finish", json!(tf));
@@ -12609,7 +12641,7 @@ pub(crate) fn update_harness_dialog_fields(
                 if matches!(
                     te,
                     "same" | "none" | "ferrule" | "pin_terminal" | "ring_terminal" | "fork_terminal" | "bare_copper" | "crimp_sleeve" | "vg95234_straight" | "vg95234_angle90"
-                    | "conn_m12" | "conn_molex" | "conn_jst" | "conn_xt60" | "conn_xt90" | "conn_dsub" | "conn_anderson" | "conn_superseal"
+                    | "conn_m12" | "conn_molex" | "conn_jst" | "conn_xt30" | "conn_xt60" | "conn_xt90" | "conn_dsub" | "conn_anderson" | "conn_superseal"
                     | "conn_mil38999" | "conn_mil26482" | "conn_mil5015" | "conn_microd"
                 ) {
                     set_saved(&mut patch, "terminal_end_finish", json!(te));

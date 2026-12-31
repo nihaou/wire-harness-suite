@@ -17,6 +17,12 @@ pub(crate) fn set_active_conn_genders(start_g: &str, end_g: &str) {
     });
 }
 
+/// v1.15.0: XT30/XT60/XT90 커넥터 하우징과 극성 2선(+빨강/-검정)이 0.0mm 오차로 공유하는 넓이축(±X) 계산
+pub(crate) fn xt_wide_axis(t_c: [f64; 3]) -> [f64; 3] {
+    let ref_up = if t_c[0].abs() < 0.8 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    vec_norm(vec_cross(ref_up, t_c)).unwrap_or([1.0, 0.0, 0.0])
+}
+
 fn active_conn_gender(is_start: bool) -> String {
     ACTIVE_CONN_GENDERS.with(|cell| {
         let g = cell.borrow();
@@ -2272,6 +2278,7 @@ fn plan_jeono_terminal_at_tip(
         "conn_m12"
         | "conn_molex"
         | "conn_jst"
+        | "conn_xt30"
         | "conn_xt60"
         | "conn_xt90"
         | "conn_dsub"
@@ -2285,8 +2292,7 @@ fn plan_jeono_terminal_at_tip(
             // (XT60 D형, D-Sub 사다리꼴 플랜지, Molex/JST 사각+걸쇠, 앤더슨 듀얼 사각, Superseal 타원 방수, M12 육각 너트)
             let d = single_core_od_mm.max(1.8);
             let t_c = eff_t_out; // 전선 -> 커넥터 앞단 팁 방향 단위 벡터
-            let ref_up = if t_c[0].abs() < 0.8 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-            let x_ax = vec_norm(vec_cross(ref_up, t_c)).unwrap_or([1.0, 0.0, 0.0]);
+            let x_ax = xt_wide_axis(t_c);
             let y_ax = vec_norm(vec_cross(t_c, x_ax)).unwrap_or([0.0, 1.0, 0.0]);
 
             let make_rect = |w: f64, h: f64, cy: f64| -> Vec<[f64; 2]> {
@@ -2417,15 +2423,80 @@ fn plan_jeono_terminal_at_tip(
                     push_ext("JST_Hsg", -8.0, 3.5, make_rect((d + 5.2).max(8.0), (d + 3.4).max(5.8), 0.0), "#f3f4f6");
                     push_ext("JST_Flange", 3.0, 5.0, make_rect((d + 6.8).max(9.6), (d + 4.4).max(6.8), 0.0), "#d1d5db");
                 }
-                "conn_xt60" => {
-                    push_ext("XT60_Cap", -15.0, -8.0, make_chamfer_rect((d + 10.0).max(14.0), (d + 5.2).max(7.8), 1.4), "#1f2937");
-                    push_ext("XT60_Body", -8.0, 6.2, make_xt60_d((d + 12.2).max(16.2), (d + 6.0).max(8.8)), "#eab308");
-                    push_ext("XT60_Pin", 6.0, 8.0, make_xt60_d((d + 9.2).max(13.0), (d + 4.5).max(6.8)), "#f59e0b");
-                }
-                "conn_xt90" => {
-                    push_ext("XT90_Cap", -20.0, -10.5, make_chamfer_rect((d + 14.5).max(19.0), (d + 7.5).max(10.5), 1.9), "#1f2937");
-                    push_ext("XT90_Body", -10.5, 8.2, make_xt60_d((d + 17.5).max(22.0), (d + 8.6).max(12.0)), "#eab308");
-                    push_ext("XT90_Pin", 8.0, 10.5, make_xt60_d((d + 13.5).max(17.8), (d + 6.5).max(9.2)), "#f59e0b");
+                "conn_xt30" | "conn_xt60" | "conn_xt90" => {
+                    // v1.15.0: 실물 Amass XT30/XT60/XT90 외관 —
+                    // 후단 개별 검정 열수축 튜브 2개(+적/-흑 좌우 분리) + 노란 D-프로파일 하우징
+                    // 수(Male/Plug): 노란 이중 돌출 노즈 + 내부 금색 핀
+                    // 암(Female/Receptacle): 넓은 노란 D형 슈라우드 스커트 + 오목 접점 팁
+                    let (front_mm, rear_mm, bw, bh, pitch) = crate::specs::xt_connector_dims_mm(finish);
+                    let hp = pitch * 0.5;
+                    let boot_od = (bh * 0.72).clamp(2.8, 7.6);
+                    let pfx = match finish {
+                        "conn_xt30" => "XT30",
+                        "conn_xt90" => "XT90",
+                        _ => "XT60",
+                    };
+                    let gender = active_conn_gender(is_start);
+                    // 후단 개별 검정 열수축 튜브 2개 (+적=+x_ax, -흑=-x_ax)
+                    for (sgn, psuf) in [(1.0_f64, "BootP"), (-1.0_f64, "BootN")] {
+                        let c_off = vec_scale(x_ax, sgn * hp);
+                        let p0 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, -rear_mm));
+                        let p1 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, -rear_mm * 0.42));
+                        if dist3(p0, p1) >= 0.6 {
+                            planned_wires.push(PlannedCoreWire {
+                                is_start,
+                                is_terminal: true,
+                                is_marker: false,
+                                core_idx,
+                                body_name: format!("Harness_R{run_id}_{end_tag}_C{}_{pfx}_{psuf}", core_idx + 1),
+                                od_mm: boot_od,
+                                color_hex: Some("#111827"),
+                                pts: vec![p0, p1],
+                            });
+                        }
+                    }
+                    // 공통 노란 본체 뒷블록
+                    let body_back = -rear_mm * 0.48;
+                    if gender == "male" {
+                        // 수(Male/Plug): 뒤 블록 + 앞쪽으로 돌출된 노란 이중 원통 배럴 노즈 + 금색 내부 핀
+                        push_ext(&format!("{pfx}_Body"), body_back, front_mm * 0.12, make_xt60_d(bw, bh), "#eab308");
+                        for (sgn, nsuf) in [(1.0_f64, "NoseP"), (-1.0_f64, "NoseN")] {
+                            let c_off = vec_scale(x_ax, sgn * hp);
+                            let p0 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, front_mm * 0.05));
+                            let p1 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, front_mm));
+                            planned_wires.push(PlannedCoreWire {
+                                is_start,
+                                is_terminal: true,
+                                is_marker: false,
+                                core_idx,
+                                body_name: format!("Harness_R{run_id}_{end_tag}_C{}_{pfx}_{nsuf}", core_idx + 1),
+                                od_mm: bh * 0.88,
+                                color_hex: Some("#eab308"),
+                                pts: vec![p0, p1],
+                            });
+                            let g0 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, front_mm - 1.2));
+                            let g1 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, front_mm + 0.1));
+                            planned_wires.push(PlannedCoreWire {
+                                is_start,
+                                is_terminal: true,
+                                is_marker: false,
+                                core_idx,
+                                body_name: format!("Harness_R{run_id}_{end_tag}_C{}_{pfx}_Pin{}", core_idx + 1, if sgn > 0.0 { "P" } else { "N" }),
+                                od_mm: bh * 0.46,
+                                color_hex: Some("#f59e0b"),
+                                pts: vec![g0, g1],
+                            });
+                        }
+                    } else if gender == "female" {
+                        // 암(Female/Receptacle): 넓은 노란 D형 슈라우드 전체 스커트 + 오목 다크 골드 접점
+                        push_ext(&format!("{pfx}_Body"), body_back, front_mm * 0.18, make_xt60_d(bw, bh), "#eab308");
+                        push_ext(&format!("{pfx}_Shroud"), front_mm * 0.10, front_mm, make_xt60_d(bw * 1.12, bh * 1.12), "#eab308");
+                        push_ext(&format!("{pfx}_Face"), front_mm - 0.8, front_mm + 0.05, make_xt60_d(bw * 0.90, bh * 0.86), "#ca8a04");
+                    } else {
+                        // 기본(Auto): 깔끔한 노란 D-프로파일 하우징 + 금색 전면 접점
+                        push_ext(&format!("{pfx}_Body"), body_back, front_mm * 0.88, make_xt60_d(bw, bh), "#eab308");
+                        push_ext(&format!("{pfx}_Face"), front_mm * 0.82, front_mm, make_xt60_d(bw * 0.84, bh * 0.80), "#f59e0b");
+                    }
                 }
                 "conn_dsub" => {
                     push_ext("DSub_Hood", -18.0, -4.0, make_chamfer_rect((d + 16.0).max(20.0), (d + 8.0).max(11.5), 1.8), "#1f2937");
@@ -2484,10 +2555,9 @@ fn plan_jeono_terminal_at_tip(
                 }
                 _ => {}
             }
-            // v1.12.1: 암수(Male/Female) 선택 시 바닥면에 가려지지 않는 상·중단 외관 식별 형상 추가!
-            // - 수(Male/Plug): 상단 주황 식별 밴드(MaleBand) + 결합면 돌출 핀(MalePin)
-            // - 암(Female/Receptacle): 더 넓은 청색 잠금 칼라·리브(FemCollar) + 결합면 슈라우드(FemShroud)
-            if finish != "conn_anderson" {
+            // v1.15.0: XT30/XT60/XT90은 실물 Amass 형상(노란 돌출 노즈 / 넓은 슈라우드)으로 암수를 구분하므로
+            // 인위적인 주황/청색 띠를 붙이지 않고, 그 외 커넥터만 상·중단 식별 형상을 추가합니다.
+            if !matches!(finish, "conn_anderson" | "conn_xt30" | "conn_xt60" | "conn_xt90") {
                 let gender = active_conn_gender(is_start);
                 let (front_mm, rear_mm) = crate::specs::builtin_connector_profile_mm(finish);
                 if gender == "male" {

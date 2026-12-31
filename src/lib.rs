@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.14.1, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.15.0, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.14.1");
+        assert_eq!(manifest["version"], "1.15.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -14554,6 +14554,7 @@ mod tests {
             "conn_m12",
             "conn_molex",
             "conn_jst",
+            "conn_xt30",
             "conn_xt60",
             "conn_xt90",
             "conn_dsub",
@@ -14633,9 +14634,9 @@ mod tests {
         );
         r.expect("auto-spline-harness with conn_xt60 must succeed");
         let bodies = pipe_bodies.borrow();
-        assert!(bodies.iter().any(|b| b.contains("XT60_Cap")), "XT60_Cap missing: {:?}", bodies);
+        assert!(bodies.iter().any(|b| b.contains("XT60_BootP")), "XT60_BootP missing: {:?}", bodies);
         assert!(bodies.iter().any(|b| b.contains("XT60_Body")), "XT60_Body missing: {:?}", bodies);
-        assert!(bodies.iter().any(|b| b.contains("XT60_Pin")), "XT60_Pin missing: {:?}", bodies);
+        assert!(bodies.iter().any(|b| b.contains("XT60_Face")), "XT60_Face missing: {:?}", bodies);
     }
 
     #[test]
@@ -14700,10 +14701,11 @@ mod tests {
         r.expect("auto-spline-harness with XT90 male/female must succeed");
         let bodies = created.borrow();
         assert!(bodies.iter().any(|b| b.contains("XT90_Body")), "XT90_Body missing: {:?}", bodies);
-        assert!(bodies.iter().any(|b| b.contains("MaleBand")), "MaleBand missing for male end: {:?}", bodies);
-        assert!(bodies.iter().any(|b| b.contains("MalePin1")), "MalePin1 missing for male end: {:?}", bodies);
-        assert!(bodies.iter().any(|b| b.contains("FemCollar")), "FemCollar missing for female end: {:?}", bodies);
-        assert!(bodies.iter().any(|b| b.contains("FemShroud")), "FemShroud missing for female end: {:?}", bodies);
+        assert!(bodies.iter().any(|b| b.contains("XT90_BootP")), "XT90_BootP missing: {:?}", bodies);
+        assert!(bodies.iter().any(|b| b.contains("XT90_BootN")), "XT90_BootN missing: {:?}", bodies);
+        assert!(bodies.iter().any(|b| b.contains("XT90_NoseP")), "XT90_NoseP missing for male end: {:?}", bodies);
+        assert!(bodies.iter().any(|b| b.contains("XT90_Shroud")), "XT90_Shroud missing for female end: {:?}", bodies);
+        assert!(!bodies.iter().any(|b| b.contains("MaleBand") || b.contains("FemCollar")), "XT must NOT use artificial orange/blue collar bands: {:?}", bodies);
     }
 
     #[test]

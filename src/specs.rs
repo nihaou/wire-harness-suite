@@ -919,6 +919,7 @@ pub fn format_terminal_label(
         "conn_m12" => "M12 원형 커넥터".to_string(),
         "conn_molex" => "Molex Mini-Fit Jr.".to_string(),
         "conn_jst" => "JST XH/SM".to_string(),
+        "conn_xt30" => "XT30 소형 전원 커넥터".to_string(),
         "conn_xt60" => "XT60 고전류 커넥터".to_string(),
         "conn_xt90" => "XT90 대형 고전류 커넥터".to_string(),
         "conn_dsub" => "D-Sub 커넥터".to_string(),
@@ -939,6 +940,7 @@ pub fn is_builtin_connector_finish(finish: &str) -> bool {
         "conn_m12"
             | "conn_molex"
             | "conn_jst"
+            | "conn_xt30"
             | "conn_xt60"
             | "conn_xt90"
             | "conn_dsub"
@@ -951,18 +953,29 @@ pub fn is_builtin_connector_finish(finish: &str) -> bool {
     )
 }
 
-/// v1.13.0: 2극 극성 전원 커넥터(XT60/XT90/앤더슨 파워폴) 여부 판정
+/// v1.15.0: 2극 극성 전원 커넥터(XT30/XT60/XT90/앤더슨 파워폴) 여부 판정
 pub fn is_twin_power_connector_finish(finish: &str) -> bool {
-    matches!(finish, "conn_xt60" | "conn_xt90" | "conn_anderson")
+    matches!(finish, "conn_xt30" | "conn_xt60" | "conn_xt90" | "conn_anderson")
 }
 
-/// v1.13.0: 내장 커넥터의 (front_tip_mm, rear_boot_mm) 반환 —
+/// v1.15.0: XT30/XT60/XT90 실물 Amass 치수 반환: (front_mm, rear_mm, body_w, body_h, pin_pitch)
+pub fn xt_connector_dims_mm(finish: &str) -> (f64, f64, f64, f64, f64) {
+    match finish {
+        "conn_xt30" => (6.2, 11.0, 10.2, 5.2, 5.0),
+        "conn_xt60" => (8.0, 15.0, 15.6, 8.1, 7.2),
+        "conn_xt90" => (10.5, 20.0, 21.2, 10.8, 9.8),
+        _ => (0.0, 0.0, 0.0, 0.0, 0.0),
+    }
+}
+
+/// v1.15.0: 내장 커넥터의 (front_tip_mm, rear_boot_mm) 반환 —
 /// 장착면에 front_tip_mm 만큼 세워 붙이고, 전선은 rear_boot_mm 뒤에서 직선으로 진출시킵니다.
 pub fn builtin_connector_profile_mm(finish: &str) -> (f64, f64) {
     match finish {
         "conn_m12" => (7.5, 18.0),
         "conn_molex" => (5.5, 14.0),
         "conn_jst" => (5.0, 8.0),
+        "conn_xt30" => (6.2, 11.0),
         "conn_xt60" => (8.0, 15.0),
         "conn_xt90" => (10.5, 20.0),
         "conn_dsub" => (5.5, 18.0),
