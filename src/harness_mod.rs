@@ -5700,8 +5700,11 @@ pub(crate) fn resolve_end_termination_mount(
     };
 
     let off = offset_mm.clamp(-2000.0, 2000.0);
-    let p_mount = match face_nrm {
-        Some(nf) if off.abs() > 1e-9 => vec_add(base_mount_pt, vec_scale(nf, off)),
+    let offset_dir = face_nrm
+        .or_else(|| auto_cyl.and_then(|(_, ax)| vec_norm(ax)))
+        .or_else(|| vec_norm(vec_sub(other_pt, base_mount_pt)));
+    let p_mount = match offset_dir {
+        Some(dir) if off.abs() > 1e-9 => vec_add(base_mount_pt, vec_scale(dir, off)),
         _ => base_mount_pt,
     };
 
@@ -12797,6 +12800,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     let recompute_end_mount = |old_pt: [f64; 3],
                                saved_mp: Option<[f64; 3]>,
                                saved_nf: Option<[f64; 3]>,
+                               saved_exit_dir: Option<[f64; 3]>,
                                new_face_pick: &[Value],
                                old_off_mm: f64,
                                new_off_mm: f64,
@@ -12817,7 +12821,10 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
             .as_ref()
             .and_then(|wp| wp.normal.or(wp.edge_tangent))
             .and_then(vec_norm);
-        let eff_nf = picked_nf.or_else(|| saved_nf.and_then(vec_norm));
+        // 부착면 법선이 없으면(구멍 원형 모서리·직선 진출 끝단 등) 저장된 직선 진출 축(exit_dir)을 오프셋 축으로 사용
+        let eff_nf = picked_nf
+            .or_else(|| saved_nf.and_then(vec_norm))
+            .or_else(|| saved_exit_dir.and_then(vec_norm));
 
         let p_mount_base_opt: Option<[f64; 3]> = if let (Some(fwp), Some(nf)) = (&picked_wp, eff_nf) {
             if fwp.is_planar_face {
@@ -12914,10 +12921,14 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         old_e_off_mm
     };
 
+    let saved_start_exit_pre = old_rec.get("start_exit_dir").and_then(parse_vec3).and_then(vec_norm);
+    let saved_end_exit_pre = old_rec.get("end_exit_dir").and_then(parse_vec3).and_then(vec_norm);
+
     let (new_s_anchor, resolved_s_mount_pt, resolved_s_nf) = recompute_end_mount(
         base_pts[0],
         old_rec.get("start_mount_point").and_then(parse_vec3),
         old_rec.get("start_face_normal").and_then(parse_vec3),
+        saved_start_exit_pre,
         &p.start_mount_face,
         old_s_off_mm,
         new_s_off_mm,
@@ -12936,6 +12947,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         base_pts[last_bp_idx],
         old_rec.get("end_mount_point").and_then(parse_vec3),
         old_rec.get("end_face_normal").and_then(parse_vec3),
+        saved_end_exit_pre,
         &p.end_mount_face,
         old_e_off_mm,
         new_e_off_mm,
@@ -12995,8 +13007,6 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         || old_term_e != p.terminal_end_finish
         || (old_term_st - p.terminal_straight_mm).abs() > 0.1;
 
-    let saved_start_exit_pre = old_rec.get("start_exit_dir").and_then(parse_vec3).and_then(vec_norm);
-    let saved_end_exit_pre = old_rec.get("end_exit_dir").and_then(parse_vec3).and_then(vec_norm);
     let saved_start_stub_mm = old_rec.get("start_stub_mm").and_then(|v| v.as_f64()).unwrap_or(15.0).max(0.0);
     let saved_end_stub_mm = old_rec.get("end_stub_mm").and_then(|v| v.as_f64()).unwrap_or(15.0).max(0.0);
     let saved_start_min_stub = old_rec.get("start_min_stub_mm").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);

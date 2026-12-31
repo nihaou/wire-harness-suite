@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.7.2, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.7.3, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.7.2");
+        assert_eq!(manifest["version"], "1.7.3");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -13613,6 +13613,9 @@ mod tests {
                             "wire_spec": "kiv_1.5sq",
                             "wire_count": 1,
                             "bundle_od_mm": 3.0,
+                            "jacket_body": "Harness_R1_Jacket",
+                            "body": "Harness_R1_Jacket",
+                            "all_bodies": ["Harness_R1_Jacket"],
                             "measured_length_mm": 100.0,
                             "obstacle_mode": obs_mode,
                             "gravity_dir": "nz",
@@ -13678,14 +13681,15 @@ mod tests {
             (out, captured)
         };
 
-        // 1) gravity_flush + auto_adjust_floor_height=true: lift = (10.7 - 3.0) / 2 = 3.85mm -> z = 11.5 + 3.85 = 15.35mm
+        // 1) gravity_flush + auto_adjust_floor_height=true: lift = (10.7 - 3.0) / 2 = 3.85mm -> BOTH cable & loom lift coaxially!
         let (out_on, zs_on) = run_case("gravity_flush", true);
         let lift_on = out_on["floor_lift_mm"].as_f64().unwrap();
         assert!((lift_on - 3.85).abs() < 0.05, "expected lift ~3.85mm, got {lift_on}");
+        assert_eq!(out_on["cable_lifted"], json!(true), "parent cable MUST be rebuilt coaxially with loom!");
         assert!(
-            !zs_on.is_empty() && zs_on.iter().all(|&z| (z - 15.35).abs() < 0.1),
-            "expected lifted z ~15.35mm, got {:?}",
-            &zs_on[..zs_on.len().min(5)]
+            !zs_on.is_empty() && zs_on.iter().any(|&z| (z - 15.35).abs() < 0.1),
+            "expected lifted interior z ~15.35mm, got {:?}",
+            &zs_on[..zs_on.len().min(8)]
         );
 
         // 2) ignore_gravity: NEVER lifts even when auto_adjust_floor_height=true
@@ -13699,5 +13703,92 @@ mod tests {
         // 3) auto_adjust_floor_height=false: NEVER lifts
         let (out_off, _) = run_case("gravity_flush", false);
         assert_eq!(out_off["floor_lift_mm"], json!(0.0));
+    }
+
+    #[test]
+    fn test_v173_edit_harness_hole_offset_uses_exit_dir_when_no_face_normal() {
+        let saved_patches: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
+        let sp = saved_patches.clone();
+        let next_id = Rc::new(RefCell::new(9950u64));
+        let nid = next_id.clone();
+        let doc = json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "sizing_mode": "wire",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "bundle_od_mm": 3.0,
+                        "single_core_od_mm": 3.0,
+                        "measured_length_mm": 100.0,
+                        "route_kind": "auto_spline_3d",
+                        "obstacle_mode": "ignore_gravity",
+                        "terminal_finish": "none",
+                        "terminal_end_finish": "none",
+                        "start_exit_dir": [0.0, 0.0, 1.0],
+                        "end_exit_dir": [0.0, 0.0, 1.0],
+                        "start_term_offset_mm": 0.0,
+                        "end_term_offset_mm": 0.0,
+                        "points": [[0.0, 0.0, 10.0], [50.0, 0.0, 30.0], [100.0, 0.0, 10.0]],
+                        "raw_guide_waypoints": [[0.0, 0.0, 10.0], [50.0, 0.0, 30.0], [100.0, 0.0, 10.0]]
+                    }
+                }
+            }
+        });
+        let (ed_res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(doc.to_string()),
+                    "storage.patch" => {
+                        sp.borrow_mut().push(v["patch"].clone());
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d" | "sketch.line3d" | "sketch.circle.center" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" => {
+                        let fid = { let mut n = nid.borrow_mut(); *n += 1; *n };
+                        let bn = v["body_name"].as_str().unwrap_or("pipe");
+                        Ok(json!({ "feature": fid, "created_bodies": [bn] }).to_string())
+                    }
+                    "inspect.measure" => Ok(json!({ "length": 100.0 }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "edit-harness",
+                    &json!({
+                        "harness_id": "H_R1",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "obstacle_mode": "ignore_gravity",
+                        "terminal_finish": "none",
+                        "terminal_end_finish": "none",
+                        "start_term_offset_mm": 0.0,
+                        "end_term_offset_mm": -8.0,
+                        "delete_old_body": false
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        assert!(ed_res.is_ok(), "hole offset edit failed: {ed_res:?}");
+        let rec = saved_patches
+            .borrow()
+            .iter()
+            .find_map(|p| p.pointer("/harnesses/H_R1").cloned())
+            .expect("updated H_R1 record must be saved");
+        let emp_z = rec["end_mount_point"][2].as_f64().unwrap();
+        assert!((emp_z - 2.0).abs() < 1e-4, "expected end_mount_point z=2.0 (inserted 8mm into hole along +Z exit_dir), got {emp_z}");
     }
 }

@@ -2158,6 +2158,201 @@ fn sample_dense_sleeve_subcurve(
     dedup_preserve_endpoints(&pts, 0.5)
 }
 
+/// 주름관/두꺼운 피복 적용 구간(`[lo_pct, hi_pct]`)에 맞춰 부모 케이블 중심선 제어점을
+/// 양단 단자 위치(`0%`, `100%`)는 고정한 채 코사인 완충 구간으로 부드럽게 상승 보정합니다.
+fn lift_cable_curve_for_sleeve(
+    pts: &[[f64; 3]],
+    lo_pct: f64,
+    hi_pct: f64,
+    up: [f64; 3],
+    lift: f64,
+) -> Vec<[f64; 3]> {
+    if pts.len() < 3 || lift <= 1e-4 {
+        return pts.to_vec();
+    }
+    let mut cum = Vec::with_capacity(pts.len());
+    cum.push(0.0_f64);
+    for i in 1..pts.len() {
+        let d = vec_len(vec_sub(pts[i], pts[i - 1]));
+        cum.push(cum[i - 1] + d);
+    }
+    let total = *cum.last().unwrap_or(&0.0);
+    if total < 1e-3 {
+        return pts.to_vec();
+    }
+    let ramp = 8.0_f64;
+    let lo_start = (lo_pct - ramp).max(0.0);
+    let hi_end = (hi_pct + ramp).min(100.0);
+    pts.iter()
+        .enumerate()
+        .map(|(i, &pt)| {
+            if i == 0 || i + 1 == pts.len() {
+                return pt;
+            }
+            let pct = (cum[i] / total) * 100.0;
+            let w = if pct >= lo_pct && pct <= hi_pct {
+                1.0
+            } else if pct > lo_start && pct < lo_pct {
+                let t = ((pct - lo_start) / (lo_pct - lo_start).max(1e-3)).clamp(0.0, 1.0);
+                0.5 - 0.5 * (t * std::f64::consts::PI).cos()
+            } else if pct > hi_pct && pct < hi_end {
+                let t = ((hi_end - pct) / (hi_end - hi_pct).max(1e-3)).clamp(0.0, 1.0);
+                0.5 - 0.5 * (t * std::f64::consts::PI).cos()
+            } else {
+                0.0
+            };
+            vec_add(pt, vec_scale(up, lift * w))
+        })
+        .collect()
+}
+
+/// 상승 보정된 중심선(`lifted_pts`)으로 부모 케이블 외피 바디를 동축 재생성해
+/// 주름관/두꺼운 피복과 기존 케이블이 항상 정중앙 동축을 유지하도록 합니다.
+fn rebuild_coaxial_parent_jacket_in_place(
+    hid: &str,
+    rec: &mut Value,
+    lifted_pts: &[[f64; 3]],
+    route_kind: &str,
+    base_od: f64,
+    run_id: u64,
+    hide_sketches: bool,
+) -> bool {
+    let Some(old_jb) = rec
+        .get("jacket_body")
+        .or_else(|| rec.get("body"))
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let old_j_sk = rec.get("jacket_sketch").cloned().filter(|v| !v.is_null());
+    let sk_name = format!("Harness3D_R{run_id}_{hid}_LiftCableSk");
+    let body_name = format!("{old_jb}_L{run_id}");
+    let Ok(sk_res) = run_cmd("sketch.create3d", json!({ "name": sk_name })) else {
+        return false;
+    };
+    let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
+    let pts_json: Vec<Value> = lifted_pts.iter().map(|q| json!([q[0], q[1], q[2]])).collect();
+    let use_ctrl = route_kind == "control_spline_3d" && lifted_pts.len() >= 3;
+    let draw_res = if use_ctrl {
+        run_cmd("sketch.spline3d", json!({ "points": pts_json, "kind": "control" }))
+            .or_else(|_| run_cmd("sketch.spline3d", json!({ "points": pts_json })))
+    } else {
+        run_cmd("sketch.spline3d", json!({ "points": pts_json }))
+    };
+    let fin_res = run_cmd("sketch.finish", json!({}));
+    if sk_ref.is_string() {
+        if let Ok(ref fin) = fin_res {
+            if let Some(id) = extract_scalar_sketch_ref(fin).filter(|v| v.is_number()) {
+                sk_ref = id;
+            }
+        }
+    }
+    let (Ok(crv), Ok(_)) = (draw_res, fin_res) else {
+        discard_orphan_sketch(&sk_ref);
+        return false;
+    };
+    let curves = extract_created_curves_3d(&crv);
+    if curves.is_empty() {
+        discard_orphan_sketch(&sk_ref);
+        return false;
+    }
+    let Ok(pr) = run_cmd(
+        "solid.pipe",
+        json!({
+            "path_sketch": sk_ref,
+            "path": curves,
+            "diameter": mm_expr(base_od.max(0.5)),
+            "operation": "new",
+            "name": format!("{body_name} Pipe"),
+            "body_name": body_name
+        }),
+    ) else {
+        discard_orphan_sketch(&sk_ref);
+        return false;
+    };
+    let new_body = pr
+        .get("created_bodies")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .unwrap_or(&body_name)
+        .to_string();
+    let new_fid = pr.get("feature").and_then(|v| v.as_u64());
+    let jcol_raw = rec.get("jacket_color").and_then(|v| v.as_str()).unwrap_or("auto");
+    let jcol_hex = crate::specs::resolve_swatch_color_hex(jcol_raw).unwrap_or("#b8bcc4");
+    let _ = run_cmd("appearance.assign", json!({ "bodies": [&new_body], "color": jcol_hex }));
+    if hide_sketches {
+        hide_sketches_in_browser(std::slice::from_ref(&sk_ref));
+    }
+
+    // 이전 외피 바디 피처 및 스케치 정리
+    let mut del_feats: Vec<u64> = Vec::new();
+    if let Ok(insp) = run_cmd("document.inspect", json!({ "bodies": "none" })) {
+        if let Some(tl) = insp.get("timeline").and_then(|v| v.as_array()) {
+            for item in tl {
+                let creates_old = item
+                    .get("created_bodies")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().any(|b| b.as_str() == Some(old_jb.as_str())))
+                    .unwrap_or(false);
+                if creates_old {
+                    if let Some(fid) = item.get("id").and_then(|v| v.as_u64()) {
+                        push_unique_u64(&mut del_feats, fid);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ref osk) = old_j_sk {
+        if let Some(sid) = osk.as_u64() {
+            push_unique_u64(&mut del_feats, sid);
+        }
+    }
+    if !del_feats.is_empty() {
+        del_feats.sort_unstable();
+        del_feats.reverse();
+        let _ = run_cmd("timeline.delete", json!({ "features": del_feats }));
+    }
+
+    let mut all_b: Vec<String> = rec
+        .get("all_bodies")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).filter(|s| *s != old_jb.as_str()).map(String::from).collect())
+        .unwrap_or_default();
+    if !all_b.iter().any(|b| b == &new_body) {
+        all_b.push(new_body.clone());
+    }
+    let mut own_f: Vec<u64> = rec
+        .get("owned_features")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_u64()).filter(|id| !del_feats.contains(id)).collect())
+        .unwrap_or_default();
+    if let Some(sid) = sk_ref.as_u64() {
+        push_unique_u64(&mut own_f, sid);
+    }
+    if let Some(fid) = new_fid {
+        push_unique_u64(&mut own_f, fid);
+    }
+    let mut own_sk: Vec<Value> = rec
+        .get("owned_sketches")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter(|s| old_j_sk.as_ref() != Some(*s)).cloned().collect())
+        .unwrap_or_default();
+    push_unique_val(&mut own_sk, &sk_ref);
+
+    rec["jacket_body"] = json!(new_body);
+    rec["body"] = json!(new_body);
+    rec["jacket_sketch"] = sk_ref;
+    rec["all_bodies"] = json!(all_b);
+    rec["owned_features"] = json!(own_f);
+    rec["owned_sketches"] = json!(own_sk);
+    rec["cable_points"] = json!(lifted_pts);
+    rec["spline_points"] = json!(lifted_pts);
+    true
+}
+
 pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
     let p: AddSleeveParams = serde_json::from_str(params)
         .map_err(|e| invalid_input("params", format!("입력 파라미터 오류: {e}")))?;
@@ -2401,23 +2596,28 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
         corr_pitch_eff = cp_eff;
     }
 
-    // v1.7.2: 중력 자연 안착(gravity_flush) 하네스에 주름관/두꺼운 피복 적용 시
-    // 외경 증가분((sleeve_od - base_od) / 2)만큼 -중력 방향으로 자동 상승시켜 바닥 파고듦 방지
+    // v1.7.3: 중력 자연 안착(gravity_flush) 하네스에 주름관/두꺼운 피복 적용 시
+    // 피복만 따로 들어 올려 케이블이 편심되는 문제를 해결!
+    // 양단 단자는 고정한 채 부모 케이블 중심선과 피복 중심선을 함께 상승시켜 100% 동축 유지.
     let obs_mode_rec = rec
         .get("obstacle_mode")
         .and_then(|v| v.as_str())
-        .unwrap_or("avoid_only");
+        .unwrap_or("avoid_only")
+        .to_string();
     let grav_dir_rec = rec
         .get("gravity_dir")
         .and_then(|v| v.as_str())
-        .unwrap_or("nz");
+        .unwrap_or("nz")
+        .to_string();
+    let run_id = next_harness_run_id();
+    let mut cable_lifted = false;
     let floor_lift_mm = if p.auto_adjust_floor_height
         && obs_mode_rec == "gravity_flush"
         && is_pipe_sleeve_kind(&p.sleeve_kind)
         && sleeve_od > base_od + 0.15
     {
         let lift = ((sleeve_od - base_od) * 0.5).clamp(0.0, 100.0);
-        let up = match grav_dir_rec {
+        let up = match grav_dir_rec.as_str() {
             "pz" => [0.0, 0.0, -1.0],
             "ny" => [0.0, 1.0, 0.0],
             "py" => [0.0, -1.0, 0.0],
@@ -2425,22 +2625,49 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             "px" => [-1.0, 0.0, 0.0],
             _ => [0.0, 0.0, 1.0],
         };
-        for pt in &mut span_pts {
-            *pt = vec_add(*pt, vec_scale(up, lift));
+        if !rec.get("orig_cable_points").is_some_and(|v| v.is_array()) {
+            rec["orig_cable_points"] = json!(pts);
         }
-        log_msg(
-            Level::Info,
-            &format!(
-                "[Harness-Sleeve] 바닥면 자동 높이 보정(+{lift:.2}mm, 방향={grav_dir_rec}): 외경 Ø{sleeve_od:.1}mm vs 심선 Ø{base_od:.1}mm"
-            ),
-        );
-        (lift * 100.0).round() / 100.0
+        let lifted_cable_pts = lift_cable_curve_for_sleeve(&pts, lo_pct, hi_pct, up, lift);
+        if !in_preview
+            && rebuild_coaxial_parent_jacket_in_place(
+                &hid,
+                &mut rec,
+                &lifted_cable_pts,
+                &route_kind,
+                base_od,
+                run_id,
+                p.hide_helper_sketches,
+            )
+        {
+            cable_lifted = true;
+            // 상승된 부모 케이블 중심선에서 span_pts를 다시 추출해 100.0% 정중앙 동축 보장
+            let (lsam, lcum) = sample_centerline_for_kind(&lifted_cable_pts, &route_kind);
+            let lfrm = compute_bishop_frames(&lsam);
+            let ltot = lcum.last().copied().unwrap_or(0.0);
+            let ls0 = ltot * (lo_pct / 100.0);
+            let ls1 = ltot * (hi_pct / 100.0);
+            span_pts = if is_full_span && route_kind != "polyline_fillet" {
+                lifted_cable_pts.clone()
+            } else {
+                sample_dense_sleeve_subcurve(&lsam, &lcum, &lfrm, ls0, ls1)
+            };
+            log_msg(
+                Level::Info,
+                &format!(
+                    "[Harness-Sleeve] 주름관·기존 케이블 동축 높이 보정(+{lift:.2}mm, 방향={grav_dir_rec}): 외경 Ø{sleeve_od:.1}mm vs 심선 Ø{base_od:.1}mm"
+                ),
+            );
+            (lift * 100.0).round() / 100.0
+        } else {
+            // 미리보기 또는 외피 재생성 생략 시에도 피복이 케이블과 분리되지 않도록 동축 유지
+            0.0
+        }
     } else {
         0.0
     };
     let (tag, default_color_hex, label_ko) = sleeve_style(&p.sleeve_kind);
     let color_hex = crate::specs::resolve_swatch_color_hex(&p.sleeve_color).unwrap_or(default_color_hex);
-    let run_id = next_harness_run_id();
     let sk_name = format!("Harness3D_R{run_id}_{tag}_SleeveSk");
 
     if p.sleeve_kind == "spiral_wrap" {
@@ -2921,6 +3148,7 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
         "sleeve_kind": p.sleeve_kind,
         "sleeve_od_mm": sleeve_od,
         "floor_lift_mm": floor_lift_mm,
+        "cable_lifted": cable_lifted,
         "start_mm": s0,
         "end_mm": s1,
         "length_mm": s1 - s0,
