@@ -245,13 +245,22 @@ fn build_bom_rows(
             .get("estimated_cut_length_mm")
             .and_then(|v| v.as_f64())
             .unwrap_or(measured + 2.0 * end_slack);
+        let is_twin_built = rec
+            .get("twin_polarized_built")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| {
+                rec.get("all_bodies")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().any(|x| x.as_str().map(|s| s.ends_with("_Pos_Red")).unwrap_or(false)))
+                    .unwrap_or(false)
+            });
         let (unit_g_per_m, est_weight_g) = estimate_harness_weight_g(
             wire_spec,
             wire_count,
             jacket_od,
             core_od,
             cut,
-            strip_on || wire_count > 1,
+            strip_on || (wire_count > 1 && !is_twin_built),
         );
         let clamp_count = rec
             .get("clamps")

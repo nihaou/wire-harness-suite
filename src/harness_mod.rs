@@ -101,6 +101,20 @@ struct HarnessParams {
     group_timeline: bool,
     #[serde(default)]
     own_component: bool,
+    #[serde(default)]
+    custom_name: String,
+    #[serde(default = "default_auto")]
+    start_conn_gender: String,
+    #[serde(default = "default_auto")]
+    end_conn_gender: String,
+    #[serde(default = "default_true")]
+    twin_polarized_no_jacket: bool,
+    #[serde(default = "default_auto")]
+    jacket_color: String,
+    #[serde(default)]
+    start_term_angle_deg: f64,
+    #[serde(default)]
+    end_term_angle_deg: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4755,6 +4769,33 @@ fn active_twin_polarized() -> bool {
     ACTIVE_TWIN_POLARIZED.with(|c| c.get())
 }
 
+/// v1.19.0: `thread_local!` 빌드 상태(암수·회전각·무외피 2선)를 함수 종료 시 자동 초기화해
+/// 동일 WASM 세션 내 다음 명령으로 상태가 누수되지 않도록 보장하는 RAII 가드
+pub(crate) struct ActiveBuildStateGuard;
+
+impl ActiveBuildStateGuard {
+    pub(crate) fn enter(
+        start_gender: &str,
+        end_gender: &str,
+        start_angle_deg: f64,
+        end_angle_deg: f64,
+        twin_polarized: bool,
+    ) -> Self {
+        crate::strip_engine::set_active_conn_genders(start_gender, end_gender);
+        crate::strip_engine::set_active_term_angles(start_angle_deg, end_angle_deg);
+        set_active_twin_polarized(twin_polarized);
+        Self
+    }
+}
+
+impl Drop for ActiveBuildStateGuard {
+    fn drop(&mut self) {
+        crate::strip_engine::set_active_conn_genders("auto", "auto");
+        crate::strip_engine::set_active_term_angles(0.0, 0.0);
+        set_active_twin_polarized(false);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_nonstripped_cable_with_terminals_kind(
     fallback_path: Option<PipePath<'_>>,
@@ -5023,14 +5064,33 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
             let s_lo = s_trim;
             let s_hi = (total_len - e_trim).max(s_lo + 2.0);
             let n_steps = ((s_hi - s_lo) / 6.0).ceil().clamp(6.0, 28.0) as usize;
-            let (wire_od, half_sep) = if let Some(xf) = xt_ref {
-                let (_, _, _, bh, pitch) = crate::specs::xt_connector_dims_mm(xf);
-                let max_w = (bh * 0.62).clamp(2.2, 5.2);
-                (single_core_od.clamp(1.6, max_w), pitch * 0.5)
+            let s_is_xt_sz = matches!(s_fin, "conn_xt30" | "conn_xt60" | "conn_xt90");
+            let e_is_xt_sz = matches!(e_fin, "conn_xt30" | "conn_xt60" | "conn_xt90");
+            let wire_od = if let Some(xf) = xt_ref {
+                let (_, _, _, bh_s, _) = crate::specs::xt_connector_dims_mm(xf);
+                let bh_min = if s_is_xt_sz && e_is_xt_sz {
+                    bh_s.min(crate::specs::xt_connector_dims_mm(e_fin).3)
+                } else {
+                    bh_s
+                };
+                let max_w = (bh_min * 0.62).clamp(2.2, 5.2);
+                single_core_od.clamp(1.6, max_w)
             } else {
-                let wo = single_core_od.max(1.5);
-                (wo, (wo * 0.56).max(1.8))
+                single_core_od.max(1.5)
             };
+            let snug_half = wire_od * 0.50;
+            // v1.19.0: 양단 개별 핀 간격(XT30↔XT90 혼합 시 각각 5.0/2 vs 8.0/2 일치, 비XT 단자는 snug_half로 수렴!)
+            let sep_for_end = |fin: &str| -> f64 {
+                if matches!(fin, "conn_xt30" | "conn_xt60" | "conn_xt90") {
+                    crate::specs::xt_connector_dims_mm(fin).4 * 0.5
+                } else if fin == "conn_anderson" {
+                    (wire_od * 0.56).max(1.8)
+                } else {
+                    snug_half
+                }
+            };
+            let half_sep_s = sep_for_end(s_fin);
+            let half_sep_e = sep_for_end(e_fin);
             // v1.17.0: 양단 XT30/60/90 회전각(start_term_angle_deg → end_term_angle_deg) 부드러운 twist slerp 보간!
             let init_t = vec_norm(vec_sub(raw_samples[1], raw_samples[0])).unwrap_or([0.0, 0.0, 1.0]);
             let s_is_xt = matches!(s_fin, "conn_xt30" | "conn_xt60" | "conn_xt90");
@@ -5094,9 +5154,8 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                     }
                 }
             }
-            // v1.15.1: 평평한 쪽(-x_ax) = + 빨강(Pos_Red), 모따기 쪽(+x_ax) = - 검정(Neg_Blk)
-            // 본선 구간은 두 선이 빈틈 없이 밀착(wire_od * 0.50), 양단 커넥터 부트 근처(14mm)에서만 핀 간격(pitch/2)으로 부드럽게 맞춤!
-            let snug_half = wire_od * 0.50;
+            // v1.19.0: 평평한 쪽(-x_ax) = + 빨강(Pos_Red), 모따기 쪽(+x_ax) = - 검정(Neg_Blk)
+            // 본선 구간은 두 선이 빈틈 없이 밀착(snug_half), 양단 커넥터 부트 근처(14mm)에서만 각 단의 실제 핀 간격으로 부드럽게 맞춤!
             let flare_dist = 14.0_f64;
             for (sgn, suf, hex) in [(-1.0_f64, "Pos_Red", "#dc2626"), (1.0_f64, "Neg_Blk", "#111827")] {
                 let mut wpts: Vec<[f64; 3]> = Vec::with_capacity(n_steps + 1);
@@ -5114,14 +5173,19 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                         raw_samples[idx][1] + (raw_samples[ni][1] - raw_samples[idx][1]) * lt,
                         raw_samples[idx][2] + (raw_samples[ni][2] - raw_samples[idx][2]) * lt,
                     ];
-                    let d_end = (s - s_lo).min(s_hi - s);
-                    let flare = if d_end < flare_dist {
-                        let t = 1.0 - (d_end / flare_dist);
-                        t * t * (3.0 - 2.0 * t)
-                    } else {
-                        0.0
+                    let d_s = s - s_lo;
+                    let d_e = s_hi - s;
+                    let flare_fn = |d: f64| -> f64 {
+                        if d < flare_dist {
+                            let t = 1.0 - (d / flare_dist);
+                            t * t * (3.0 - 2.0 * t)
+                        } else {
+                            0.0
+                        }
                     };
-                    let cur_sep = snug_half + (half_sep - snug_half) * flare;
+                    let cur_sep = snug_half
+                        + (half_sep_s - snug_half) * flare_fn(d_s)
+                        + (half_sep_e - snug_half) * flare_fn(d_e);
                     wpts.push(vec_add(pm, vec_scale(sample_us[k], sgn * cur_sep)));
                 }
                 sanitize_control_points_for_smlib_pipe(&mut wpts, wire_od * 0.5, 1, 1);
@@ -9456,9 +9520,13 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
     );
 
     // 1) 발급된 run_id로 3D 스케치 및 스플라인 작성
-    crate::strip_engine::set_active_conn_genders(&p.start_conn_gender, &p.end_conn_gender);
-    crate::strip_engine::set_active_term_angles(eff_start_term_angle, eff_end_term_angle);
-    set_active_twin_polarized(p.twin_polarized_no_jacket && !has_military_auto);
+    let _build_state_guard = ActiveBuildStateGuard::enter(
+        &p.start_conn_gender,
+        &p.end_conn_gender,
+        eff_start_term_angle,
+        eff_end_term_angle,
+        p.twin_polarized_no_jacket && !has_military_auto,
+    );
     let sk_name = format!("Harness3D_R{run_id}_{tag}");
     let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_name }))?;
     let mut path_sketch = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
@@ -10036,6 +10104,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             "mil_end_part": mil_e_part_auto,
             "start_conn_gender": p.start_conn_gender,
             "end_conn_gender": p.end_conn_gender,
+            "twin_polarized_no_jacket": p.twin_polarized_no_jacket,
             "twin_polarized_built": is_twin_built,
             "vg_start_bodies": start_mount.vg_out.as_ref().map(|v| v.all_bodies.clone()).unwrap_or_default(),
             "vg_start_features": start_mount.vg_out.as_ref().map(|v| v.owned_features.clone()).unwrap_or_default(),
@@ -10570,7 +10639,15 @@ fn route_harness(p: &HarnessParams) -> Result<String, PluginError> {
             let run_id = next_harness_run_id();
             let req_body = format!("Harness_R{run_id}_{tag}_Edge");
             let hid = format!("H_R{run_id}");
-            let _comp_scope = ComponentScope::enter(p.own_component, &format!("{hid} · {tag}"), in_preview);
+            let route_disp = if p.custom_name.trim().is_empty() { hid.clone() } else { p.custom_name.trim().to_string() };
+            let _comp_scope = ComponentScope::enter(p.own_component, &format!("{route_disp} · {tag}"), in_preview);
+            let _route_state_guard = ActiveBuildStateGuard::enter(
+                &p.start_conn_gender,
+                &p.end_conn_gender,
+                p.start_term_angle_deg,
+                p.end_term_angle_deg,
+                p.twin_polarized_no_jacket && !has_military_route,
+            );
             let term_opts = TerminalOptions {
                 start_finish: &p.terminal_finish,
                 end_finish: &p.terminal_end_finish,
@@ -10687,6 +10764,15 @@ fn route_harness(p: &HarnessParams) -> Result<String, PluginError> {
                         "clamps": clamps_created,
                         "all_bodies": built.all_bodies,
                         "sizing_mode": p.sizing_mode,
+                        "display_name": p.custom_name.trim(),
+                        "start_conn_gender": p.start_conn_gender,
+                        "end_conn_gender": p.end_conn_gender,
+                        "twin_polarized_no_jacket": p.twin_polarized_no_jacket,
+                        "jacket_color": p.jacket_color,
+                        "start_term_angle_deg": p.start_term_angle_deg,
+                        "end_term_angle_deg": p.end_term_angle_deg,
+                        "mil_start_part": crate::specs::format_military_part_code(&p.terminal_finish, &p.start_conn_gender, bundle_od, p.wire_count),
+                        "mil_end_part": crate::specs::format_military_part_code(resolve_effective_end_finish(&p.terminal_finish, &p.terminal_end_finish), &p.end_conn_gender, bundle_od, p.wire_count),
                         "wire_spec": p.wire_spec,
                         "custom_wire_spec_id": p.custom_wire_spec_id.trim(),
                         "wire_count": p.wire_count,
@@ -10820,7 +10906,15 @@ fn route_harness(p: &HarnessParams) -> Result<String, PluginError> {
             let run_id = next_harness_run_id();
             let req_body = format!("Harness_R{run_id}_{tag}_Sk{sk_label}");
             let hid = format!("H_R{run_id}");
-            let _comp_scope = ComponentScope::enter(p.own_component, &format!("{hid} · {tag}"), in_preview);
+            let route_disp = if p.custom_name.trim().is_empty() { hid.clone() } else { p.custom_name.trim().to_string() };
+            let _comp_scope = ComponentScope::enter(p.own_component, &format!("{route_disp} · {tag}"), in_preview);
+            let _route_state_guard = ActiveBuildStateGuard::enter(
+                &p.start_conn_gender,
+                &p.end_conn_gender,
+                p.start_term_angle_deg,
+                p.end_term_angle_deg,
+                p.twin_polarized_no_jacket && !has_military_route,
+            );
             let term_opts = TerminalOptions {
                 start_finish: &p.terminal_finish,
                 end_finish: &p.terminal_end_finish,
@@ -10964,6 +11058,15 @@ fn route_harness(p: &HarnessParams) -> Result<String, PluginError> {
                         "clamps": clamps_created,
                         "all_bodies": built.all_bodies,
                         "sizing_mode": p.sizing_mode,
+                        "display_name": p.custom_name.trim(),
+                        "start_conn_gender": p.start_conn_gender,
+                        "end_conn_gender": p.end_conn_gender,
+                        "twin_polarized_no_jacket": p.twin_polarized_no_jacket,
+                        "jacket_color": p.jacket_color,
+                        "start_term_angle_deg": p.start_term_angle_deg,
+                        "end_term_angle_deg": p.end_term_angle_deg,
+                        "mil_start_part": crate::specs::format_military_part_code(&p.terminal_finish, &p.start_conn_gender, bundle_od, p.wire_count),
+                        "mil_end_part": crate::specs::format_military_part_code(resolve_effective_end_finish(&p.terminal_finish, &p.terminal_end_finish), &p.end_conn_gender, bundle_od, p.wire_count),
                         "wire_spec": p.wire_spec,
                         "custom_wire_spec_id": p.custom_wire_spec_id.trim(),
                         "wire_count": p.wire_count,
@@ -12616,7 +12719,7 @@ pub(crate) fn update_harness_dialog_fields(
 
     if matches!(entry, "auto-spline-harness" | "route-harness" | "connect-points") {
         let mut patch = serde_json::Map::new();
-        let (conn_conflict, _conn_fallback) =
+        let (conn_conflict, conn_fallback) =
             crate::specs::apply_wire_family_dialog_patch_with_connectors(&mut patch, &vals, None, false);
         let s_fin_hk = vals.get("terminal_finish").and_then(|v| v.as_str()).unwrap_or("none");
         let e_fin_hk = vals.get("terminal_end_finish").and_then(|v| v.as_str()).unwrap_or("same");
@@ -12707,9 +12810,11 @@ pub(crate) fn update_harness_dialog_fields(
                 s_gender_hk,
                 e_gender_hk,
             );
+            let fb_note = if conn_fallback { " | ⚠이 전선종류에 허용굵기 없음(전체표시·KIV/AWG권장)" } else { "" };
             let combined = match sizing_info {
-                Some(si) if conn_conflict => format!("{si} | {len_info}"),
-                Some(si) => format!("{len_info} | {si}"),
+                Some(si) if conn_conflict => format!("{si}{fb_note} | {len_info}"),
+                Some(si) => format!("{len_info} | {si}{fb_note}"),
+                None if conn_fallback => format!("{len_info}{fb_note}"),
                 None => len_info,
             };
             patch.insert(
@@ -13950,7 +14055,11 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     let old_cod = old_rec.get("custom_od_mm").and_then(|v| v.as_f64()).unwrap_or(8.0);
     let old_sj = old_rec.get("strip_jacket").and_then(|v| v.as_bool()).unwrap_or(false);
     let old_jw = old_rec.get("jacket_wall_mm").and_then(|v| v.as_f64()).unwrap_or(0.8);
-    let (_, old_bundle_od, old_single_od) = resolve_strip_specs(old_sizing_mode, old_ws_key, old_wc, old_cod, old_sj, old_jw)
+    let old_s_fin_pre = old_rec.get("terminal_finish").and_then(|v| v.as_str()).unwrap_or("none");
+    let old_e_fin_pre = resolve_effective_end_finish(old_s_fin_pre, old_rec.get("terminal_end_finish").and_then(|v| v.as_str()).unwrap_or("same"));
+    let old_has_military = crate::specs::is_military_connector_finish(old_s_fin_pre)
+        || crate::specs::is_military_connector_finish(old_e_fin_pre);
+    let (_, old_bundle_od, old_single_od) = resolve_strip_specs(old_sizing_mode, old_ws_key, old_wc, old_cod, old_sj || old_has_military, old_jw)
         .unwrap_or_else(|_| ("OLD".to_string(), bundle_od, single_core_od));
     let old_term_od = if old_sj { old_single_od } else { old_bundle_od.max(old_single_od) };
     let old_area_sq = estimate_area_sq(old_ws_key, old_single_od);
@@ -13960,7 +14069,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     let old_e_fin_raw = old_rec.get("terminal_end_finish").and_then(|v| v.as_str()).unwrap_or("same");
     let old_e_fin_eff = resolve_effective_end_finish(old_s_fin_raw, old_e_fin_raw);
     let new_e_fin_eff = resolve_effective_end_finish(&p.terminal_finish, &p.terminal_end_finish);
-    let new_term_od = if p.strip_jacket { single_core_od } else { bundle_od.max(single_core_od) };
+    let new_term_od = if p.strip_jacket && !has_military_edit { single_core_od } else { bundle_od.max(single_core_od) };
     let new_area_sq = estimate_area_sq(spec_key, single_core_od);
 
     let old_s_off_mm = old_rec
@@ -14852,9 +14961,13 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         end_core_targets: &[],
         straight_margin_mm: Some(p.terminal_straight_mm),
     };
-    crate::strip_engine::set_active_conn_genders(&p.start_conn_gender, &p.end_conn_gender);
-    crate::strip_engine::set_active_term_angles(p.start_term_angle_deg, p.end_term_angle_deg);
-    set_active_twin_polarized(p.twin_polarized_no_jacket && !has_military_edit);
+    let _edit_state_guard = ActiveBuildStateGuard::enter(
+        &p.start_conn_gender,
+        &p.end_conn_gender,
+        p.start_term_angle_deg,
+        p.end_term_angle_deg,
+        p.twin_polarized_no_jacket && !has_military_edit,
+    );
 
     let mut built = if do_strip {
         let kind = if is_polyline_route {
@@ -15370,8 +15483,6 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "start_conn_gender": p.start_conn_gender,
         "end_conn_gender": p.end_conn_gender,
         "twin_polarized_no_jacket": p.twin_polarized_no_jacket,
-        "start_conn_gender": p.start_conn_gender,
-        "end_conn_gender": p.end_conn_gender,
         "mil_start_part": crate::specs::format_military_part_code(&p.terminal_finish, &p.start_conn_gender, bundle_od, p.wire_count),
         "mil_end_part": crate::specs::format_military_part_code(new_e_fin_eff, &p.end_conn_gender, bundle_od, p.wire_count),
         "twin_polarized_built": is_twin_final_edit,

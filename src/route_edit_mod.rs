@@ -2493,6 +2493,20 @@ fn rebuild_single_harness_route(
         } else {
             format!("Harness_R{run_id}_{tag}_Sk{sk_label}")
         };
+        let re_s_gender = old_rec.get("start_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
+        let re_e_gender = old_rec.get("end_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
+        let re_s_ang = old_rec.get("start_term_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let re_e_ang = old_rec.get("end_term_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let re_twin_pref = old_rec.get("twin_polarized_no_jacket").and_then(|v| v.as_bool()).unwrap_or(true);
+        let re_has_mil = crate::specs::is_military_connector_finish(&terminal_finish)
+            || crate::specs::is_military_connector_finish(crate::specs::resolve_effective_end_finish(&terminal_finish, &terminal_end_finish));
+        let _re_state_guard = crate::harness_mod::ActiveBuildStateGuard::enter(
+            re_s_gender,
+            re_e_gender,
+            re_s_ang,
+            re_e_ang,
+            re_twin_pref && !re_has_mil,
+        );
         let pipe_try = build_nonstripped_cable_with_terminals(
             Some(PipePath::Sketch {
                 sketch: &sk_ref,
@@ -2521,13 +2535,22 @@ fn rebuild_single_harness_route(
         );
         match pipe_try {
             Ok(mut b) => {
-                path_sketch = sk_ref.clone();
-                if let Some(sk_id) = sk_ref.as_u64() {
-                    push_unique_u64(&mut b.owned_features, sk_id);
-                }
-                push_unique_val(&mut b.owned_sketches, &sk_ref);
-                if b.jacket_sketch.is_none() {
-                    b.jacket_sketch = Some(sk_ref);
+                let is_twin_re = b.jacket_body.is_none()
+                    && b.all_bodies.iter().any(|bn| bn.ends_with("_Pos_Red"));
+                if is_twin_re {
+                    if let Some(sk_id) = sk_ref.as_u64() {
+                        let _ = run_cmd("timeline.delete", json!({ "features": [sk_id] }));
+                    }
+                    path_sketch = b.jacket_sketch.clone().unwrap_or(Value::Null);
+                } else {
+                    path_sketch = sk_ref.clone();
+                    if let Some(sk_id) = sk_ref.as_u64() {
+                        push_unique_u64(&mut b.owned_features, sk_id);
+                    }
+                    push_unique_val(&mut b.owned_sketches, &sk_ref);
+                    if b.jacket_sketch.is_none() {
+                        b.jacket_sketch = Some(sk_ref);
+                    }
                 }
                 b
             }
@@ -2601,12 +2624,21 @@ fn rebuild_single_harness_route(
             est_calls += 1;
         }
     }
+    let re_has_mil_color = crate::specs::is_military_connector_finish(&terminal_finish)
+        || crate::specs::is_military_connector_finish(crate::specs::resolve_effective_end_finish(&terminal_finish, &terminal_end_finish));
     let jacket_color_tag = old_rec
         .get("jacket_color")
         .and_then(|v| v.as_str())
         .unwrap_or("auto")
         .to_string();
-    if let Some(jhex) = crate::specs::resolve_swatch_color_hex(&jacket_color_tag) {
+    let re_jhex = crate::specs::resolve_swatch_color_hex(&jacket_color_tag).or_else(|| {
+        if re_has_mil_color && jacket_color_tag == "auto" {
+            Some("#1f2937")
+        } else {
+            None
+        }
+    });
+    if let Some(jhex) = re_jhex {
         let target_b = built
             .jacket_body
             .as_deref()
@@ -2658,13 +2690,20 @@ fn rebuild_single_harness_route(
     let new_sleeves = if !old_sleeves.is_empty() {
         let sl_pts = built.cable_curve_pts.as_deref().unwrap_or(&pts);
         let sl_kind = built.cable_curve_kind.as_deref().unwrap_or(final_route_kind);
+        let is_twin_for_slv = built.jacket_body.is_none()
+            && built.all_bodies.iter().any(|bn| bn.ends_with("_Pos_Red"));
+        let slv_bundle_od = if is_twin_for_slv {
+            crate::specs::effective_twin_sleeve_base_od(single_core_od, bundle_od)
+        } else {
+            bundle_od
+        };
         let (uslv, sbodies, sfeats, ssks) = rebuild_sleeves_on_path(
             hid,
             &old_sleeves,
             old_total_len,
             sl_pts,
             sl_kind,
-            bundle_od,
+            slv_bundle_od,
             run_id,
         );
         est_calls += uslv.len() * 5;
@@ -2829,6 +2868,23 @@ fn rebuild_single_harness_route(
         "core_index": old_rec.get("core_index").cloned().unwrap_or(Value::Null),
         "core_color": core_color_tag,
         "core_color_hex": core_color_hex,
+        "display_name": old_rec.get("display_name").cloned().unwrap_or(Value::Null),
+        "start_conn_gender": old_rec.get("start_conn_gender").cloned().unwrap_or_else(|| json!("auto")),
+        "end_conn_gender": old_rec.get("end_conn_gender").cloned().unwrap_or_else(|| json!("auto")),
+        "twin_polarized_no_jacket": old_rec.get("twin_polarized_no_jacket").cloned().unwrap_or_else(|| json!(true)),
+        "twin_polarized_built": built.jacket_body.is_none() && built.all_bodies.iter().any(|bn| bn.ends_with("_Pos_Red")),
+        "mil_start_part": crate::specs::format_military_part_code(
+            &terminal_finish,
+            old_rec.get("start_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto"),
+            bundle_od,
+            wire_count,
+        ),
+        "mil_end_part": crate::specs::format_military_part_code(
+            crate::specs::resolve_effective_end_finish(&terminal_finish, &terminal_end_finish),
+            old_rec.get("end_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto"),
+            bundle_od,
+            wire_count,
+        ),
         "jacket_color": jacket_color_tag,
         "own_component": old_rec.get("own_component").cloned().unwrap_or(json!(false)),
         "component_id": old_rec.get("component_id").cloned().unwrap_or(Value::Null),

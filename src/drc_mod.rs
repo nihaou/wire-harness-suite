@@ -545,6 +545,24 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
         let mut vdrop_status = "SKIPPED";
         let mut recommended_wire: Option<String> = None;
 
+        let s_fin_for_amp = rec.get("terminal_finish").and_then(|v| v.as_str()).unwrap_or("none");
+        let e_fin_for_amp = rec.get("terminal_end_finish").and_then(|v| v.as_str()).unwrap_or("same");
+        let s_gen_drc = rec.get("start_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
+        let e_gen_drc = rec.get("end_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
+        let mil_s_drc = rec
+            .get("mil_start_part")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .or_else(|| crate::specs::format_military_part_code(s_fin_for_amp, s_gen_drc, od, wire_count));
+        let mil_e_drc = rec
+            .get("mil_end_part")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .or_else(|| {
+                let eff_e = crate::specs::resolve_effective_end_finish(s_fin_for_amp, e_fin_for_amp);
+                crate::specs::format_military_part_code(eff_e, e_gen_drc, od, wire_count)
+            });
+
         if p.load_current_a > 0.0 {
             if let (Some(ref ws), Some(eff_amp)) = (&spec_resolved, derated_ampacity) {
                 if p.load_current_a > eff_amp {
@@ -565,6 +583,29 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                     ));
                 } else {
                     ampacity_status = "OK";
+                }
+            }
+            if let Some((_, _, _, _, Some(conn_amp))) =
+                crate::specs::effective_connector_wire_range(s_fin_for_amp, e_fin_for_amp)
+            {
+                if p.load_current_a > conn_amp {
+                    h_status = "NG";
+                    ampacity_status = "OVERLOAD";
+                    issues.push(format!(
+                        "커넥터 정격 전류 초과: 부하 {:.1}A > 커넥터 정격 {:.1}A",
+                        p.load_current_a, conn_amp
+                    ));
+                } else if p.load_current_a > conn_amp * 0.8 && ampacity_status != "OVERLOAD" {
+                    if h_status == "PASS" {
+                        h_status = "WARN";
+                    }
+                    if ampacity_status == "SKIPPED" || ampacity_status == "OK" {
+                        ampacity_status = "HIGH_LOAD";
+                    }
+                    issues.push(format!(
+                        "커넥터 전류 부하율 80% 초과: {:.1}A / 정격 {:.1}A",
+                        p.load_current_a, conn_amp
+                    ));
                 }
             }
             if measured_len > 1.0 && p.system_voltage_v > 0.5 {
@@ -700,6 +741,9 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
 
         let drc_summary = json!({
             "harness_id": hid,
+            "display_name": crate::harness_mod::harness_display_label(&hid, &rec),
+            "mil_start_part": mil_s_drc,
+            "mil_end_part": mil_e_drc,
             "status": h_status,
             "drc_glow_applied": glow_wire_applied,
             "req_r_mm": (req_r_mm * 100.0).round() / 100.0,

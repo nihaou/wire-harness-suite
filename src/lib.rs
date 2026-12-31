@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.18.0, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.19.0, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.18.0");
+        assert_eq!(manifest["version"], "1.19.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -15296,5 +15296,117 @@ mod tests {
         let drc_out: Value = serde_json::from_str(&drc_r.expect("DRC must succeed")).unwrap();
         let drc_s = drc_out.to_string();
         assert!(drc_s.contains("부적합") && drc_s.contains("심수 불일치"), "DRC must warn on XT90 0.5SQ 1C: {drc_s}");
+    }
+
+    #[test]
+    fn test_v1190_all_three_priorities() {
+        // 1) ActiveBuildStateGuard resets thread-local state on Drop (no leak across calls)
+        {
+            let _g = crate::harness_mod::ActiveBuildStateGuard::enter("female", "male", 180.0, 90.0, true);
+            assert!((crate::strip_engine::active_term_angle_deg(true) - 180.0).abs() < 1e-6);
+        }
+        assert!((crate::strip_engine::active_term_angle_deg(true) - 0.0).abs() < 1e-6);
+        assert!((crate::strip_engine::active_term_angle_deg(false) - 0.0).abs() < 1e-6);
+
+        // 2) Plugin manifest P3 parity across route-harness, branch-harness, route-between-ports
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let entries = manifest["runtime"]["entries"].as_array().unwrap();
+        for (en, reqs) in [
+            ("route-harness", vec!["custom_name", "start_conn_gender", "end_conn_gender", "twin_polarized_no_jacket", "jacket_color", "start_term_angle_deg", "end_term_angle_deg"]),
+            ("branch-harness", vec!["custom_name", "start_conn_gender", "end_conn_gender", "twin_polarized_no_jacket", "jacket_color", "terminal_end_finish", "start_term_angle_deg"]),
+            ("route-between-ports", vec!["custom_name", "start_conn_gender", "end_conn_gender", "twin_polarized_no_jacket", "jacket_color", "start_term_angle_deg", "end_term_angle_deg"]),
+        ] {
+            let props = entries.iter().find(|e| e["name"] == en).unwrap()["input_schema"]["properties"].as_object().unwrap();
+            for r in reqs {
+                assert!(props.contains_key(r), "{en} missing P3 parity field {r}");
+            }
+        }
+
+        // 3) Mixed XT30 <-> XT90 twin wire build succeeds cleanly & saves twin_polarized_no_jacket
+        let nid = std::rc::Rc::new(std::cell::Cell::new(900u64));
+        let nid_c = std::rc::Rc::clone(&nid);
+        let saved = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let sv = std::rc::Rc::clone(&saved);
+        let (xr, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(json!({ "document": { "harnesses": {} } }).to_string()),
+                    "storage.patch" => {
+                        *sv.borrow_mut() = args.to_string();
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "document.inspect" => Ok(json!({ "timeline": [], "bodies": [], "sketches": [] }).to_string()),
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = nid_c.get();
+                        nid_c.set(id + 1);
+                        Ok(json!({ "sketch": id, "id": id }).to_string())
+                    }
+                    "sketch.spline3d.control_point" | "sketch.spline3d" | "sketch.line3d" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "solid.pipe" | "solid.extrude" => {
+                        let id = nid_c.get();
+                        nid_c.set(id + 1);
+                        let bn = v["body_name"].as_str().unwrap_or("b").to_string();
+                        Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "custom_name": "PWR-MAIN-01",
+                        "waypoints": [
+                            { "kind": "point", "point": [0.0, 0.0, 10.0] },
+                            { "kind": "point", "point": [120.0, 0.0, 10.0] }
+                        ],
+                        "terminal_finish": "conn_xt30",
+                        "terminal_end_finish": "conn_xt90",
+                        "twin_polarized_no_jacket": true,
+                        "obstacle_mode": "ignore_gravity",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 2
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        assert!(xr.is_ok(), "mixed XT30<->XT90 failed: {xr:?}");
+        assert!(saved.borrow().contains("\"twin_polarized_no_jacket\":true"), "auto-spline-harness must persist twin_polarized_no_jacket");
+
+        // 4) DRC flags MIL-DTL-38999 connector rated current (23A) overload at 30A load
+        let (drc_r, _) = host::with_mock_host(
+            |cmd, _| match cmd {
+                "storage.get" => Ok(json!({
+                    "document": {
+                        "harnesses": {
+                            "H_R9": {
+                                "harness_id": "H_R9",
+                                "display_name": "MIL-PWR-9",
+                                "wire_spec": "kiv_4.0sq",
+                                "wire_count": 2,
+                                "bundle_od_mm": 11.2,
+                                "single_core_od_mm": 4.2,
+                                "terminal_finish": "conn_mil38999",
+                                "terminal_end_finish": "conn_mil38999",
+                                "base_waypoints": [[0,0,0],[100,0,0]],
+                                "all_bodies": []
+                            }
+                        }
+                    }
+                })
+                .to_string()),
+                "document.inspect" => Ok(json!({ "bodies": [], "timeline": [] }).to_string()),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || execute_entry("check-harness-drc", &json!({ "harness_id": "H_R9", "load_current_a": 30.0, "check_interference": false, "check_bend_radius": false }).to_string()),
+        );
+        let drc_s = drc_r.expect("DRC must succeed");
+        assert!(drc_s.contains("커넥터 정격 전류 초과"), "DRC must detect connector current overload: {drc_s}");
+        assert!(drc_s.contains("MIL-PWR-9") && drc_s.contains("D38999/26-"), "DRC must include display_name and MIL part code: {drc_s}");
     }
 }

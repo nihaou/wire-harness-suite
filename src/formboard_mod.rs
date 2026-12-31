@@ -421,7 +421,7 @@ fn build_node_from_record(hid: &str, rec: &Value) -> FormboardNode {
     }
 
     FormboardNode {
-        harness_id: hid.to_string(),
+        harness_id: crate::harness_mod::harness_display_label(hid, rec),
         attach_mode,
         breakout_mm,
         from_port,

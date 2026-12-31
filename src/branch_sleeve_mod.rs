@@ -1653,7 +1653,13 @@ fn remove_sleeve_entries(
         raw_base_od
     };
             let run_id = next_harness_run_id();
-            if rebuild_coaxial_parent_jacket_in_place(
+            if is_twin_rec {
+                // v1.19.0: 무외피 2선(적/흑) 하네스는 피복 삭제 시 단일 동축 외피 파이프로 덮어쓰지 않고 기존 2선을 보존!
+                log_msg(
+                    Level::Info,
+                    &format!("[Harness-Sleeve] {hid} 무외피 2선(적/흑) 보존 — 동축 외피 복원 생략"),
+                );
+            } else if rebuild_coaxial_parent_jacket_in_place(
                 hid,
                 rec,
                 &orig_pts,
@@ -3593,6 +3599,20 @@ struct BranchHarnessParams {
     terminal_anchor: String,
     #[serde(default = "default_terminal_len")]
     terminal_length_mm: f64,
+    #[serde(default)]
+    custom_name: String,
+    #[serde(default = "default_auto")]
+    start_conn_gender: String,
+    #[serde(default = "default_auto")]
+    end_conn_gender: String,
+    #[serde(default = "default_true")]
+    twin_polarized_no_jacket: bool,
+    #[serde(default = "default_auto")]
+    jacket_color: String,
+    #[serde(default = "default_same")]
+    terminal_end_finish: String,
+    #[serde(default)]
+    start_term_angle_deg: f64,
     #[serde(default = "default_auto")]
     end_term_orient: String,
     #[serde(default)]
@@ -4079,6 +4099,15 @@ pub(crate) fn execute_branch_harness(params: &str) -> Result<String, PluginError
         } else {
             format!("Harness_R{run_id}_{tag}_Sub")
         };
+        let br_has_mil = crate::specs::is_military_connector_finish(&p.terminal_finish)
+            || crate::specs::is_military_connector_finish(&p.terminal_end_finish);
+        let _br_state_guard = crate::harness_mod::ActiveBuildStateGuard::enter(
+            &p.start_conn_gender,
+            &p.end_conn_gender,
+            p.start_term_angle_deg,
+            p.end_term_angle_deg,
+            p.twin_polarized_no_jacket && !br_has_mil,
+        );
         let b = build_nonstripped_cable_with_terminals(
             None,
             &branch_pts,
@@ -4102,6 +4131,13 @@ pub(crate) fn execute_branch_harness(params: &str) -> Result<String, PluginError
             true,
             branch_term_opts,
         )?;
+        let br_jhex_opt = crate::specs::resolve_swatch_color_hex(&p.jacket_color).or_else(|| {
+            if br_has_mil && p.jacket_color == "auto" { Some("#1f2937") } else { None }
+        });
+        if let Some(jhex) = br_jhex_opt {
+            let tb = b.jacket_body.as_deref().unwrap_or(b.primary_body.as_str());
+            let _ = run_cmd("appearance.assign", json!({ "bodies": [tb], "color": jhex }));
+        }
         // 단심(1심) 인출선은 표준 심선 색상(RED/BLK/GRN...) 자동 적용
         if is_single_core && p.assign_colors {
             let _ = run_cmd(
@@ -4331,6 +4367,13 @@ pub(crate) fn execute_branch_harness(params: &str) -> Result<String, PluginError
         "jacket_wall_mm": p.jacket_wall_mm,
         "strip_spread_mm": p.strip_spread_mm,
         "assign_colors": p.assign_colors,
+        "display_name": p.custom_name.trim(),
+        "start_conn_gender": p.start_conn_gender,
+        "end_conn_gender": p.end_conn_gender,
+        "twin_polarized_no_jacket": p.twin_polarized_no_jacket,
+        "jacket_color": p.jacket_color,
+        "start_term_angle_deg": p.start_term_angle_deg,
+        "mil_end_part": crate::specs::format_military_part_code(&p.terminal_finish, &p.end_conn_gender, branch_od, p.wire_count),
         "terminal_finish": "none",
         "terminal_end_finish": p.terminal_finish,
         "ring_bolt_size": p.ring_bolt_size,
@@ -5042,6 +5085,20 @@ struct RouteBetweenPortsParams {
     terminal_length_mm: f64,
     #[serde(default)]
     add_marker_sleeves: bool,
+    #[serde(default)]
+    custom_name: String,
+    #[serde(default = "default_auto")]
+    start_conn_gender: String,
+    #[serde(default = "default_auto")]
+    end_conn_gender: String,
+    #[serde(default = "default_true")]
+    twin_polarized_no_jacket: bool,
+    #[serde(default = "default_auto")]
+    jacket_color: String,
+    #[serde(default)]
+    start_term_angle_deg: f64,
+    #[serde(default)]
+    end_term_angle_deg: f64,
     #[serde(default = "default_true")]
     assign_colors: bool,
     #[serde(default)]
@@ -5425,7 +5482,16 @@ pub(crate) fn execute_route_between_ports(params: &str) -> Result<String, Plugin
         }
     }
 
-    let out = route_between_ports_core(
+    let rp_has_mil = crate::specs::is_military_connector_finish(&p.terminal_finish)
+        || crate::specs::is_military_connector_finish(crate::specs::resolve_effective_end_finish(&p.terminal_finish, &p.terminal_end_finish));
+    let _rp_state_guard = crate::harness_mod::ActiveBuildStateGuard::enter(
+        &p.start_conn_gender,
+        &p.end_conn_gender,
+        p.start_term_angle_deg,
+        p.end_term_angle_deg,
+        p.twin_polarized_no_jacket && !rp_has_mil,
+    );
+    let mut out = route_between_ports_core(
         &from_id,
         &from_rec,
         &to_id,
@@ -5454,5 +5520,37 @@ pub(crate) fn execute_route_between_ports(params: &str) -> Result<String, Plugin
         p.group_bodies,
         p.group_timeline,
     )?;
+    if let Some(hid) = out.get("harness_id").and_then(|v| v.as_str()).map(String::from) {
+        let mut hmap = load_harness_records();
+        if let Some(rec) = hmap.get_mut(&hid) {
+            let bod = rec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(6.0);
+            rec["display_name"] = json!(p.custom_name.trim());
+            rec["start_conn_gender"] = json!(p.start_conn_gender);
+            rec["end_conn_gender"] = json!(p.end_conn_gender);
+            rec["twin_polarized_no_jacket"] = json!(p.twin_polarized_no_jacket);
+            rec["jacket_color"] = json!(p.jacket_color);
+            rec["start_term_angle_deg"] = json!(p.start_term_angle_deg);
+            rec["end_term_angle_deg"] = json!(p.end_term_angle_deg);
+            rec["mil_start_part"] = json!(crate::specs::format_military_part_code(&p.terminal_finish, &p.start_conn_gender, bod, p.wire_count));
+            rec["mil_end_part"] = json!(crate::specs::format_military_part_code(
+                crate::specs::resolve_effective_end_finish(&p.terminal_finish, &p.terminal_end_finish),
+                &p.end_conn_gender,
+                bod,
+                p.wire_count
+            ));
+            let jhex_opt = crate::specs::resolve_swatch_color_hex(&p.jacket_color).or_else(|| {
+                if rp_has_mil && p.jacket_color == "auto" { Some("#1f2937") } else { None }
+            });
+            if let Some(jhex) = jhex_opt {
+                if let Some(tb) = rec.get("jacket_body").or_else(|| rec.get("body")).and_then(|v| v.as_str()) {
+                    let _ = run_cmd("appearance.assign", json!({ "bodies": [tb], "color": jhex }));
+                }
+            }
+            if !is_preview_mode() {
+                save_harness_record_inner(&hid, rec.clone(), false);
+            }
+        }
+        out["display_name"] = json!(p.custom_name.trim());
+    }
     Ok(out.to_string())
 }
