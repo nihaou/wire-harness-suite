@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.7.3, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.7.4, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.7.3");
+        assert_eq!(manifest["version"], "1.7.4");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -13790,5 +13790,62 @@ mod tests {
             .expect("updated H_R1 record must be saved");
         let emp_z = rec["end_mount_point"][2].as_f64().unwrap();
         assert!((emp_z - 2.0).abs() < 1e-4, "expected end_mount_point z=2.0 (inserted 8mm into hole along +Z exit_dir), got {emp_z}");
+    }
+
+    #[test]
+    fn test_v174_sleeve_bend_radius_toggle_and_drc() {
+        let run_drc = |apply_r: bool| -> Value {
+            let doc = json!({
+                "document": {
+                    "harnesses": {
+                        "H_R1": {
+                            "harness_id": "H_R1",
+                            "wire_spec": "kiv_1.5sq",
+                            "wire_count": 1,
+                            "bundle_od_mm": 3.0,
+                            "measured_length_mm": 100.0,
+                            "route_kind": "auto_spline_3d",
+                            "points": [[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [100.0, 20.0, 0.0]],
+                            "sleeves": [
+                                {
+                                    "kind": "corrugated_loom",
+                                    "apply_sleeve_bend_radius": apply_r,
+                                    "sleeve_req_r_mm": 42.8
+                                }
+                            ]
+                        }
+                    }
+                }
+            });
+            let (r, _) = host::with_mock_host(
+                move |cmd, _| match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(doc.to_string()),
+                    "storage.patch" => Ok(json!({ "ok": true }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                },
+                || {
+                    execute_entry(
+                        "check-harness-drc",
+                        &json!({
+                            "harness_id": "H_R1",
+                            "check_all_harnesses": false,
+                            "show_violation_markers": false
+                        })
+                        .to_string(),
+                    )
+                },
+            );
+            serde_json::from_str(&r.expect("DRC must succeed")).unwrap()
+        };
+
+        let out_on = run_drc(true);
+        let req_on = out_on["reports"][0]["req_r_mm"].as_f64().unwrap();
+        assert!((req_on - 42.8).abs() < 0.05, "expected corrugated loom req_r_mm=42.8, got {req_on}");
+
+        let out_off = run_drc(false);
+        let req_off = out_off["reports"][0]["req_r_mm"].as_f64().unwrap();
+        assert!(req_off < 20.0, "when apply_sleeve_bend_radius=false, DRC must keep bare wire req_r_mm (<20mm), got {req_off}");
     }
 }

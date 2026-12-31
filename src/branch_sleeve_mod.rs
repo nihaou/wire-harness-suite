@@ -58,6 +58,9 @@ struct AddSleeveParams {
     /// 중력 안착(gravity_flush) 하네스에 주름관·두꺼운 피복 적용 시 바닥 파고듦 방지를 위해 자동 상승 보정 (기본 true)
     #[serde(default = "default_true_sleeve")]
     auto_adjust_floor_height: bool,
+    /// 주름관·두꺼운 피복 적용 시 피복 외경 기준 최소 굽힘반경(4.0×OD / 3.5×OD)을 계산·경고하고 DRC에 반영 (기본 true)
+    #[serde(default = "default_true_sleeve")]
+    apply_sleeve_bend_radius: bool,
     /// 타이/스팟테이프 배치 방식: "pitch"(간격 자동) | "count"(개수 직접 지정)
     #[serde(default = "default_tie_layout")]
     tie_layout_mode: String,
@@ -1718,6 +1721,7 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
             "end_pct",
             "wall_thickness_mm",
             "auto_adjust_floor_height",
+            "apply_sleeve_bend_radius",
             "include_ties_on_sleeve",
             "tie_layout_mode",
             "add_ties_pitch_mm",
@@ -2780,6 +2784,36 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
     let span_frames = compute_bishop_frames(&span_samples);
     let span_total = span_cum_s.last().copied().unwrap_or(0.0);
 
+    let sleeve_req_r_mm = if p.apply_sleeve_bend_radius
+        && is_pipe_sleeve_kind(&p.sleeve_kind)
+        && sleeve_od > base_od + 0.15
+    {
+        let mult = if p.sleeve_kind == "corrugated_loom" { 4.0 } else { 3.5 };
+        let r_req = sleeve_od * mult;
+        let existing_r = rec.get("req_r_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let eff_r = r_req.max(existing_r);
+        if let Some((actual_r, _)) = crate::strip_engine::compute_min_curvature_radius(&span_samples) {
+            if actual_r < r_req {
+                log_msg(
+                    Level::Warn,
+                    &format!(
+                        "[Harness-Loom] 피복 굽힘반경 주의: 실측 R={actual_r:.1}mm < 권장 R_min={r_req:.1}mm ({mult:.1}×Ø{sleeve_od:.1}) → DRC 검사 시 자동 반영됩니다."
+                    ),
+                );
+            } else {
+                log_msg(
+                    Level::Info,
+                    &format!(
+                        "[Harness-Loom] 피복 굽힘반경 OK: 실측 R={actual_r:.1}mm >= 권장 R_min={r_req:.1}mm ({mult:.1}×Ø{sleeve_od:.1})"
+                    ),
+                );
+            }
+        }
+        (eff_r * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+
     let mut new_feats: Vec<u64> = Vec::new();
     let mut new_sketches: Vec<Value> = Vec::new();
     let mut new_bodies: Vec<String> = Vec::new();
@@ -3109,7 +3143,9 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
             "corrugated_pitch_mm": p.corrugated_pitch_mm,
             "valley_od_mm": pipe_od,
             "floor_lift_mm": floor_lift_mm,
-            "auto_adjust_floor_height": p.auto_adjust_floor_height
+            "auto_adjust_floor_height": p.auto_adjust_floor_height,
+            "apply_sleeve_bend_radius": p.apply_sleeve_bend_radius,
+            "sleeve_req_r_mm": sleeve_req_r_mm
         }));
         rec["all_bodies"] = json!(all_bodies);
         rec["owned_features"] = json!(owned_feats);
@@ -3149,6 +3185,7 @@ pub(crate) fn execute_add_sleeve(params: &str) -> Result<String, PluginError> {
         "sleeve_od_mm": sleeve_od,
         "floor_lift_mm": floor_lift_mm,
         "cable_lifted": cable_lifted,
+        "sleeve_req_r_mm": sleeve_req_r_mm,
         "start_mm": s0,
         "end_mm": s1,
         "length_mm": s1 - s0,

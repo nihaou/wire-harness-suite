@@ -335,7 +335,7 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
 
         let sizing_mode = rec.get("sizing_mode").and_then(|v| v.as_str()).unwrap_or("wire");
         let spec_resolved = find_wire_resolved(wire_spec);
-        let (req_r_mm, _) = crate::harness_mod::resolve_effective_bend_radius_ex(
+        let (base_req_r_mm, _) = crate::harness_mod::resolve_effective_bend_radius_ex(
             sizing_mode,
             wire_spec,
             od,
@@ -344,6 +344,23 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
             bend_r_mm,
             bend_factor,
         );
+        // v1.7.4: 주름관/두꺼운 피복에 `apply_sleeve_bend_radius`가 켜져 있으면 피복 기준 최소 굽힘반경을 DRC에 반영
+        let max_sleeve_req_r = rec
+            .get("sleeves")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|s| {
+                        s.get("apply_sleeve_bend_radius")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                    })
+                    .filter_map(|s| s.get("sleeve_req_r_mm").and_then(|v| v.as_f64()))
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .fold(0.0_f64, f64::max)
+            })
+            .unwrap_or(0.0);
+        let req_r_mm = base_req_r_mm.max(max_sleeve_req_r);
 
         let mut h_status = "PASS";
         let mut issues: Vec<String> = Vec::new();
