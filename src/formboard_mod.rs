@@ -2222,7 +2222,7 @@ fn render_formboard_html(
             format!("{}└─ ", "&nbsp;&nbsp;".repeat(seg.depth))
         };
         let color_badge = if let Some(ref tag) = it.core_color_tag {
-            let hex = it.core_color_hex.as_deref().unwrap_or("#64748b");
+            let hex = xml_escape(it.core_color_hex.as_deref().unwrap_or("#64748b"));
             format!(
                 "<span class=\"swatch\" style=\"background:{hex}\"></span>{}",
                 xml_escape(tag)
@@ -2235,7 +2235,7 @@ fn render_formboard_html(
         } else {
             it.sleeves
                 .iter()
-                .map(|s| format!("{} ({:.0}~{:.0}mm)", s.label, s.start_mm, s.end_mm))
+                .map(|s| format!("{} ({:.0}~{:.0}mm)", xml_escape(&s.label), s.start_mm, s.end_mm))
                 .collect::<Vec<_>>()
                 .join("<br/>")
         };
@@ -2356,13 +2356,14 @@ fn render_formboard_html(
          viewer.addEventListener('mousedown', e => {{ drag = true; sx = e.clientX - tx; sy = e.clientY - ty; }});\n\
          window.addEventListener('mouseup', () => {{ drag = false; }});\n\
          window.addEventListener('mousemove', e => {{ if (!drag) return; tx = e.clientX - sx; ty = e.clientY - sy; applyT(); }});\n\
+         function escH(s) {{ return String(s ?? '').replace(/[&<>\"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}}[c])); }}\n\
          function selectHid(hid) {{\n\
            document.querySelectorAll('.seg-group').forEach(g => g.classList.toggle('active', g.dataset.hid === hid));\n\
            document.querySelectorAll('tbody tr').forEach(r => r.classList.toggle('active-row', r.dataset.hid === hid));\n\
-           const g = document.querySelector(`.seg-group[data-hid=\"${{hid}}\"]`);\n\
+           const g = Array.from(document.querySelectorAll('.seg-group')).find(el => el.dataset.hid === hid);\n\
            if (!g) return;\n\
            insp.style.display = 'block';\n\
-           insp.innerHTML = `<b>${{g.dataset.hid}}</b> (${{g.dataset.spec}})<br/>From→To: ${{g.dataset.from}} → ${{g.dataset.to}}<br/>실측: <b>${{g.dataset.len}} mm</b> / 누적: ${{g.dataset.cum}} mm<br/>절단: <b>${{g.dataset.cut}} mm</b> (탈피 ${{g.dataset.strip}})<br/>외경: Ø${{g.dataset.od}} mm · 중량: ${{g.dataset.weight}}g<br/>단자: ${{g.dataset.term}}`;\n\
+           insp.innerHTML = `<b>${{escH(g.dataset.hid)}}</b> (${{escH(g.dataset.spec)}})<br/>From→To: ${{escH(g.dataset.from)}} → ${{escH(g.dataset.to)}}<br/>실측: <b>${{escH(g.dataset.len)}} mm</b> / 누적: ${{escH(g.dataset.cum)}} mm<br/>절단: <b>${{escH(g.dataset.cut)}} mm</b> (탈피 ${{escH(g.dataset.strip)}})<br/>외경: Ø${{escH(g.dataset.od)}} mm · 중량: ${{escH(g.dataset.weight)}}g<br/>단자: ${{escH(g.dataset.term)}}`;\n\
          }}\n\
          document.querySelectorAll('.seg-group').forEach(g => g.addEventListener('click', e => {{ e.stopPropagation(); selectHid(g.dataset.hid); }}));\n\
          document.querySelectorAll('tbody tr').forEach(r => r.addEventListener('click', () => selectHid(r.dataset.hid)));\n\
@@ -2827,7 +2828,7 @@ fn build_3d_flat_unfolded_solids(
             let add_markers = raw.get("add_marker_sleeves").and_then(|v| v.as_bool()).unwrap_or(false);
             let bolt_size = raw.get("ring_bolt_size").and_then(|v| v.as_str()).unwrap_or("auto");
             let term_len = raw.get("terminal_length_mm").and_then(|v| v.as_f64()).unwrap_or(8.0) * scale;
-            let multi_core_mode = raw.get("multi_core_mode").and_then(|v| v.as_str()).unwrap_or("per_core");
+            let multi_core_mode = raw.get("multi_core_end_mode").and_then(|v| v.as_str()).unwrap_or("per_core");
             let area_sq = estimate_area_sq(wire_spec, single_core_od);
 
             let start_f_eff = if vg_s_built || seg.depth > 0 { "none" } else { it.start_finish.as_str() };

@@ -1060,28 +1060,62 @@ pub fn apply_wire_family_dialog_patch_ex(
 
 pub const USER_SPECS_KEY: &str = "custom_wire_specs";
 
+/// 레코드에서 유효 전선 규격 키를 읽습니다 (`custom_wire_spec_id` 우선, 없으면 `wire_spec`).
+pub fn record_wire_spec_key<'a>(rec: &'a serde_json::Value, fallback: &'a str) -> &'a str {
+    rec.get("custom_wire_spec_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            rec.get("wire_spec")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(fallback)
+}
+
 pub fn find_wire(id: &str) -> Option<&'static WireSpec> {
     if let Some(found) = WIRE_TABLE.iter().find(|w| w.id == id) {
         return Some(found);
     }
-    let legacy = match id {
+    let low = id.trim().to_ascii_lowercase();
+    if let Some(found) = WIRE_TABLE.iter().find(|w| w.id.to_ascii_lowercase() == low) {
+        return Some(found);
+    }
+    let legacy = match low.as_str() {
+        "0.3sq" => "kiv_0.3sq",
         "0.5sq" => "kiv_0.5sq",
         "0.75sq" => "kiv_0.75sq",
+        "1.25sq" => "kiv_1.25sq",
         "1.5sq" => "kiv_1.5sq",
+        "2.0sq" | "2sq" => "kiv_2.0sq",
         "2.5sq" => "kiv_2.5sq",
-        "4.0sq" => "kiv_4.0sq",
-        "6sq" => "kiv_6sq",
+        "3.5sq" => "kiv_3.5sq",
+        "4.0sq" | "4sq" => "kiv_4.0sq",
+        "5.5sq" => "kiv_5.5sq",
+        "6.0sq" | "6sq" => "kiv_6sq",
+        "8.0sq" | "8sq" => "kiv_8sq",
         "10sq" => "kiv_10sq",
+        "14sq" => "kiv_14sq",
         "16sq" => "kiv_16sq",
+        "22sq" => "kiv_22sq",
         "25sq" => "kiv_25sq",
         "35sq" => "kiv_35sq",
+        "38sq" => "kiv_38sq",
         "50sq" => "kiv_50sq",
+        "60sq" => "kiv_60sq",
         "70sq" => "kiv_70sq",
         "95sq" => "kiv_95sq",
         "120sq" => "kiv_120sq",
         "150sq" => "kiv_150sq",
         "185sq" => "kiv_185sq",
         "240sq" => "kiv_240sq",
+        other if other.starts_with("awg") && other.len() > 3 && other[3..].chars().all(|c| c.is_ascii_digit()) => {
+            return WIRE_TABLE
+                .iter()
+                .find(|w| w.id.eq_ignore_ascii_case(other) || w.id.eq_ignore_ascii_case(&format!("awg_{}", &other[3..])));
+        }
         _ => return None,
     };
     WIRE_TABLE.iter().find(|w| w.id == legacy)

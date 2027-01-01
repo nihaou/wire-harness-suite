@@ -214,8 +214,8 @@ fn build_corrugated_ribs_on_curve(
     // v1.8.1: 초고속 생성 & 미리보기 1:1 일치 + 깔끔한 브라우저 트리
     // - SMLib의 느린 불리언 join(O(N^2))을 완전히 제거하고 검증된 "operation": "new" (최대 32개 사다리꼴 리브)로 복귀
     // - 생성된 리브 바디들은 execute_add_sleeve에서 browser.group 단일 폴더로 깔끔하게 정리
-    let eff_pitch = pitch_mm.max(1.5).max(span_total / 32.0);
-    let n_ribs = ((span_total / eff_pitch).floor() as usize).clamp(1, 32);
+    let eff_pitch = pitch_mm.max(1.5).max(span_total / 60.0);
+    let n_ribs = ((span_total / eff_pitch).floor() as usize).clamp(1, 60);
     let mut built_ok = 0usize;
     let rib_base_w = (eff_pitch * 0.72).clamp(1.2, 16.0);
     let rib_top_w = (rib_base_w * 0.44).clamp(0.6, 10.0);
@@ -3731,6 +3731,12 @@ pub(crate) fn update_branch_dialog_fields(values_str: &str) -> Result<String, Pl
     patch.insert("end_term_orient".to_string(), json!({ "visible": show_orient }));
     patch.insert("end_term_angle_deg".to_string(), json!({ "visible": show_orient && eorient == "custom" }));
     patch.insert("ring_bolt_size".to_string(), json!({ "visible": matches!(tfin, "ring_terminal" | "fork_terminal") }));
+    if matches!(tfin, "ring_terminal" | "fork_terminal") {
+        let br_spec = vals.get("wire_spec").and_then(|v| v.as_str()).unwrap_or("kiv_1.5sq");
+        let br_od = find_wire_resolved(br_spec).map(|w| w.od_mm).unwrap_or(2.8);
+        let br_area = crate::specs::estimate_area_sq(br_spec, br_od);
+        crate::specs::apply_terminal_bolt_dialog_patch(&mut patch, &vals, br_area, br_od, "none", tfin);
+    }
     patch.insert("vg_conn_kind".to_string(), json!({ "visible": is_vg }));
     patch.insert("vg_shell_size".to_string(), json!({ "visible": is_vg }));
     patch.insert("strip_end".to_string(), json!({ "visible": wc_val >= 2 }));
@@ -5212,6 +5218,15 @@ pub(crate) fn update_port_route_dialog_fields(values_str: &str) -> Result<String
     crate::harness_mod::merge_field_choices(&mut patch, "from_port_id", f_choices, 80);
     crate::harness_mod::merge_field_choices(&mut patch, "to_port_id", t_choices, 80);
     enforce_choices_and_value_bounds(&mut patch, "from_port_id", 80);
+    let rp_sfin = vals.get("terminal_finish").and_then(|v| v.as_str()).unwrap_or("none");
+    let rp_efin = crate::specs::resolve_effective_end_finish(
+        rp_sfin,
+        vals.get("terminal_end_finish").and_then(|v| v.as_str()).unwrap_or("same"),
+    );
+    let rp_spec = vals.get("wire_spec").and_then(|v| v.as_str()).unwrap_or("kiv_1.5sq");
+    let rp_od = find_wire_resolved(rp_spec).map(|w| w.od_mm).unwrap_or(2.8);
+    let rp_area = crate::specs::estimate_area_sq(rp_spec, rp_od);
+    crate::specs::apply_terminal_bolt_dialog_patch(&mut patch, &vals, rp_area, rp_od, rp_sfin, rp_efin);
     enforce_choices_and_value_bounds(&mut patch, "to_port_id", 80);
     crate::specs::apply_wire_family_dialog_patch(&mut patch, &vals, None);
     Ok(Value::Object(patch).to_string())

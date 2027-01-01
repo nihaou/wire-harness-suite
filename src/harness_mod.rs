@@ -13075,13 +13075,15 @@ pub(crate) fn update_harness_dialog_fields(
         let s_gender_hk = vals.get("start_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
         let e_gender_hk = vals.get("end_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
         let mut eff_wc_hk = vals.get("wire_count").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-        if matches!(entry, "auto-spline-harness" | "route-harness") {
-            if let Some((_, _, _, Some(fc), _)) =
-                crate::specs::effective_connector_wire_range(s_fin_hk, e_fin_hk)
-            {
-                if eff_wc_hk != fc {
-                    patch.insert("wire_count".to_string(), json!({ "value": fc }));
-                    eff_wc_hk = fc;
+        if matches!(entry, "auto-spline-harness" | "route-harness" | "connect-points") {
+            if entry != "connect-points" {
+                if let Some((_, _, _, Some(fc), _)) =
+                    crate::specs::effective_connector_wire_range(s_fin_hk, e_fin_hk)
+                {
+                    if eff_wc_hk != fc {
+                        patch.insert("wire_count".to_string(), json!({ "value": fc }));
+                        eff_wc_hk = fc;
+                    }
                 }
             }
             crate::specs::apply_terminal_bolt_dialog_patch(

@@ -102,7 +102,7 @@ fn build_bom_rows(
         }
         let Some(rec) = hmap.get(&hid) else { continue };
         let sizing_mode = rec.get("sizing_mode").and_then(|v| v.as_str()).unwrap_or("wire");
-        let wire_spec = rec.get("wire_spec").and_then(|v| v.as_str()).unwrap_or("custom");
+        let wire_spec = crate::specs::record_wire_spec_key(rec, "custom");
         let wire_count = rec.get("wire_count").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as u32;
         let jacket_od = rec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let spec_resolved = find_wire_resolved(wire_spec);

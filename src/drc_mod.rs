@@ -933,7 +933,7 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                         {
                             continue;
                         }
-                        let ospec = orec.get("wire_spec").and_then(|v| v.as_str()).unwrap_or("kiv_1.5sq");
+                        let ospec = crate::specs::record_wire_spec_key(orec, "kiv_1.5sq");
                         let o_res = find_wire_resolved(ospec);
                         let o_area = o_res.as_ref().map(|w| w.area_sq).unwrap_or(1.5);
                         let o_shield = o_res.as_ref().map(|w| w.shielded).unwrap_or(false);

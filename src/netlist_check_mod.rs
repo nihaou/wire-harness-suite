@@ -192,8 +192,9 @@ fn collect_cores(
             continue;
         }
         let (from, to) = harness_ends(id, map, ports, 0);
-        let custom = text(rec, "sizing_mode") == "custom" || text(rec, "wire_spec").is_empty();
-        let resolved = find_wire_resolved(text(rec, "wire_spec"));
+        let spec_key = crate::specs::record_wire_spec_key(rec, "");
+        let custom = text(rec, "sizing_mode") == "custom" || spec_key.is_empty();
+        let resolved = find_wire_resolved(spec_key);
         let parent = Some(text(rec, "parent_harness_id")).filter(|p| !p.is_empty()).map(String::from);
         let num = |key: &str| rec.get(key).and_then(|v| v.as_f64()).filter(|v| *v > 0.0);
         let mut notes = port_gap_notes(rec, ports);
@@ -209,11 +210,11 @@ fn collect_cores(
             label: harness_display_label(id, rec),
             from,
             to,
-            spec: (!custom).then(|| spec_id(text(rec, "wire_spec"))),
+            spec: (!custom).then(|| spec_id(spec_key)),
             spec_label: if custom {
                 format!("Ø{:.1}mm 직접 입력", num("bundle_od_mm").unwrap_or(0.0))
             } else {
-                resolved.map(|w| w.label).unwrap_or_else(|| text(rec, "wire_spec").to_string())
+                resolved.map(|w| w.label).unwrap_or_else(|| spec_key.to_string())
             },
             lengths: num("measured_length_mm").filter(|_| parent.is_none()).map(|m| {
                 let slack = rec.get("end_slack_mm").and_then(|v| v.as_f64()).unwrap_or(50.0);

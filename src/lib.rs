@@ -164,7 +164,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.34.0");
+        assert_eq!(manifest["version"], "1.34.1");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -16770,6 +16770,79 @@ mod tests {
             },
         );
         assert!(r_pol.is_ok(), "polarity panel/inspect failed: {r_pol:?}");
+    }
+
+    #[test]
+    fn test_v1341_p1_fixes_wire_aliases_custom_spec_key_formboard_xss_and_panel_none() {
+        // 1) specs::find_wire case-insensitive & missing sq/awg aliases
+        assert_eq!(specs::find_wire("0.5SQ").map(|w| w.id), Some("kiv_0.5sq"));
+        assert_eq!(specs::find_wire("KIV_1.5SQ").map(|w| w.id), Some("kiv_1.5sq"));
+        assert_eq!(specs::find_wire("1.25SQ").map(|w| w.id), Some("kiv_1.25sq"));
+        assert_eq!(specs::find_wire("5.5SQ").map(|w| w.id), Some("kiv_5.5sq"));
+        assert_eq!(specs::find_wire("8SQ").map(|w| w.id), Some("kiv_8sq"));
+
+        // 2) record_wire_spec_key prioritizes custom_wire_spec_id over stale wire_spec
+        let rec_c = json!({ "wire_spec": "kiv_1.5sq", "custom_wire_spec_id": "MY_SHIELD_22" });
+        assert_eq!(specs::record_wire_spec_key(&rec_c, "fallback"), "MY_SHIELD_22");
+        let rec_n = json!({ "wire_spec": "vctf_2.0sq", "custom_wire_spec_id": "  " });
+        assert_eq!(specs::record_wire_spec_key(&rec_n, "fallback"), "vctf_2.0sq");
+
+        // 3) panel-quick-edit with JSON string "none" must NOT collapse to UiValue::None (must remove terminal!)
+        let saved: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({
+            "document": {
+                "harnesses": {
+                    "H_T1": {
+                        "harness_id": "H_T1",
+                        "body": "Harness_T1_Body",
+                        "all_bodies": ["Harness_T1_Body"],
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "terminal_finish": "ring_terminal",
+                        "terminal_end_finish": "ring_terminal",
+                        "spline_points": [[0.0, 0.0, 5.0], [50.0, 0.0, 5.0], [100.0, 0.0, 5.0]],
+                        "raw_guide_waypoints": [[0.0, 0.0, 5.0], [50.0, 0.0, 5.0], [100.0, 0.0, 5.0]],
+                        "measured_length_mm": 100.0
+                    }
+                }
+            }
+        })));
+        let sr = saved.clone();
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(sr.borrow().to_string()),
+                    "storage.patch" => {
+                        if let Some(hm) = v.pointer("/patch/harnesses").and_then(|x| x.as_object()) {
+                            let mut d = sr.borrow_mut();
+                            for (k, val) in hm {
+                                d["document"]["harnesses"][k] = val.clone();
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [] }).to_string()),
+                    "sketch.create3d" | "sketch.create" => Ok(json!({ "sketch": 91 }).to_string()),
+                    "solid.pipe" => Ok(json!({ "body": "Harness_T1_New" }).to_string()),
+                    "inspect.measure" => Ok(json!({ "length_mm": 100.0 }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                let ev = json!({
+                    "event": "change",
+                    "path": "/quick/start_finish",
+                    "value": "none",
+                    "rows": ["H_T1"]
+                }).to_string();
+                let r: Value = serde_json::from_str(&execute_entry("panel-quick-edit", &ev)?).unwrap();
+                assert_eq!(r["ok"], json!(true));
+                assert_eq!(saved.borrow()["document"]["harnesses"]["H_T1"]["terminal_finish"], json!("none"));
+                Ok::<(), PluginError>(())
+            },
+        );
+        assert!(res.is_ok(), "panel-quick-edit none terminal failed: {res:?}");
     }
 }
 #[cfg(test)]

@@ -748,7 +748,6 @@ fn parse_ui_value_from_json(v: &Value) -> Option<UiValue> {
             .as_i64()
             .map(UiValue::Integer)
             .or_else(|| n.as_f64().map(UiValue::Number)),
-        Value::String(s) if s == "none" => Some(UiValue::None),
         Value::String(s) => Some(UiValue::Text(s.clone())),
         Value::Object(map) => {
             if let Some(b) = map.get("flag").and_then(|x| x.as_bool()) {
@@ -1787,14 +1786,17 @@ pub fn execute_panel_entry(entry: &str, params: &str) -> Result<String, PluginEr
         let matched_rows = source.as_ref().filter(|(_, sh, _)| h != 0 && *sh == h).map(|(_, _, n)| *n);
         if let Some(n) = matched_rows.filter(|n| !cached_rows_fit_sync_fuel(raw.len(), *n)) {
             // 목록이 길면 다시 그리다가 fuel 한도를 넘으므로 안내만 표시합니다.
-            let _ = host::ui_set_data(
+            if host::ui_set_data(
                 PANEL_ID,
                 &[UiDatum {
                     path: "/sel/summary".to_string(),
                     value: UiValue::Text(format!("총 {n}개 · 목록이 최신이 아니면 [새로고침]을 눌러 주세요")),
                 }],
-            );
-            LAST_SHOWN.with(|c| c.set(shown));
+            )
+            .is_ok()
+            {
+                LAST_SHOWN.with(|c| c.set(shown));
+            }
             return Ok(json!({
                 "ok": true,
                 "panel": PANEL_ID,

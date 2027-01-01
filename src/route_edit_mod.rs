@@ -3021,11 +3021,7 @@ fn rebuild_single_harness_route_ex_inner(
         .and_then(|v| v.as_str())
         .unwrap_or("wire")
         .to_string();
-    let wire_spec = old_rec
-        .get("wire_spec")
-        .and_then(|v| v.as_str())
-        .unwrap_or("kiv_1.5sq")
-        .to_string();
+    let wire_spec = crate::specs::record_wire_spec_key(old_rec, "kiv_1.5sq").to_string();
     let wire_count = old_rec
         .get("wire_count")
         .and_then(|v| v.as_u64())
