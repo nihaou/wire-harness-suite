@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.23.0, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.24.0, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.23.0");
+        assert_eq!(manifest["version"], "1.24.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -15583,5 +15583,122 @@ mod tests {
         );
         let drc_s = drc_r.expect("DRC must succeed");
         assert!(drc_s.contains("최대 허용 외경 초과"), "DRC must detect VG95234 shell max OD overflow: {drc_s}");
+    }
+
+    #[test]
+    fn test_v1240_delete_middle_point_preserves_boot_stub_and_avoids_boss() {
+        // Test both gravity_flush with EMPTY obstacle_bodies (scene-wide) AND ignore_gravity fallback!
+        for obs_mode in ["gravity_flush", "ignore_gravity"] {
+            let nid = std::rc::Rc::new(std::cell::Cell::new(1100u64));
+            let nid_c = std::rc::Rc::clone(&nid);
+            let spline_pts_seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<[f64; 3]>::new()));
+            let sp_c = std::rc::Rc::clone(&spline_pts_seen);
+            let cur_sk_name = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+            let csk_c = std::rc::Rc::clone(&cur_sk_name);
+            let (res, _) = host::with_mock_host(
+                move |cmd, args| {
+                    let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                    match cmd {
+                        "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                        "storage.get" => Ok(json!({
+                            "document": {
+                                "harnesses": {
+                                    "H_R4": {
+                                        "harness_id": "H_R4",
+                                        "route_kind": "control_spline_3d",
+                                        "wire_spec": "mil22759_awg16",
+                                        "wire_count": 4,
+                                        "bundle_od_mm": 7.6,
+                                        "single_core_od_mm": 2.03,
+                                        "terminal_finish": "conn_mil38999",
+                                        "terminal_end_finish": "none",
+                                        "start_exit_dir": [0.0, 0.0, 1.0],
+                                        "start_min_stub_mm": 18.0,
+                                        "obstacle_mode": obs_mode,
+                                        "avoid_obstacles": true,
+                                        "gravity_dir": "nz",
+                                        "obstacle_bodies": [],
+                                        "raw_guide_waypoints": [[0.0, 0.0, 40.0], [10.0, 35.0, 20.0], [75.0, 0.0, 5.0]],
+                                        "base_waypoints": [[0.0, 0.0, 40.0], [10.0, 35.0, 20.0], [75.0, 0.0, 5.0]],
+                                        "spline_points": [[0.0, 0.0, 40.0], [10.0, 35.0, 20.0], [75.0, 0.0, 5.0]],
+                                        "all_bodies": ["Harness_R4_OLD"]
+                                    }
+                                }
+                            }
+                        })
+                        .to_string()),
+                        "storage.patch" => Ok(json!({ "ok": true }).to_string()),
+                        "document.inspect" => Ok(json!({ "bodies": ["Flange"], "timeline": [], "sketches": [] }).to_string()),
+                        "inspect.distance_to_body" => {
+                            let pts = v["points"].as_array().cloned().unwrap_or_default();
+                            let results: Vec<Value> = pts
+                                .iter()
+                                .map(|p| {
+                                    let x = p[0].as_f64().unwrap_or(0.0);
+                                    let y = p[1].as_f64().unwrap_or(0.0);
+                                    let z = p[2].as_f64().unwrap_or(0.0);
+                                    // Central boss centered at (37.5, 0) radius 22, height 30
+                                    let dx = x - 37.5;
+                                    let r = (dx * dx + y * y).sqrt();
+                                    let d_floor = z;
+                                    let d_boss = if z <= 30.0 { r - 22.0 } else { (z - 30.0).max(r - 22.0) };
+                                    if d_boss < d_floor {
+                                        let s = if r > 1e-4 { 22.0 / r } else { 1.0 };
+                                        json!({ "distance_mm": d_boss, "closest": [37.5 + dx * s, y * s, z.min(30.0)], "exact": true })
+                                    } else {
+                                        json!({ "distance_mm": d_floor, "closest": [x, y, 0.0], "exact": true })
+                                    }
+                                })
+                                .collect();
+                            Ok(json!({ "results": results }).to_string())
+                        }
+                        "sketch.create3d" | "sketch.create" => {
+                            let id = nid_c.get();
+                            nid_c.set(id + 1);
+                            *csk_c.borrow_mut() = v["name"].as_str().unwrap_or("").to_string();
+                            Ok(json!({ "sketch": id, "id": id }).to_string())
+                        }
+                        "sketch.spline3d.control_point" | "sketch.spline3d" | "sketch.line3d" => {
+                            if csk_c.borrow().ends_with("_Route") {
+                                if let Some(arr) = v["points"].as_array() {
+                                    *sp_c.borrow_mut() = arr
+                                        .iter()
+                                        .filter_map(|p| Some([p[0].as_f64()?, p[1].as_f64()?, p[2].as_f64()?]))
+                                        .collect();
+                                }
+                            }
+                            Ok(json!({ "curves": ["w1"] }).to_string())
+                        }
+                        "solid.pipe" | "solid.extrude" => {
+                            let id = nid_c.get();
+                            nid_c.set(id + 1);
+                            let bn = v["body_name"].as_str().unwrap_or("b").to_string();
+                            Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
+                        }
+                        _ => Ok(json!({ "ok": true }).to_string()),
+                    }
+                },
+                || {
+                    execute_entry(
+                        "edit-route-points",
+                        &json!({
+                            "harness_id": "H_R4",
+                            "action": "delete_point",
+                            "point_index": 2
+                        })
+                        .to_string(),
+                    )
+                },
+            );
+            assert!(res.is_ok(), "delete_point ({obs_mode}) failed: {res:?}");
+            let sp = spline_pts_seen.borrow();
+            assert!(sp.len() >= 5, "delete_point ({obs_mode}) must NOT collapse to 2-pt straight line: {sp:?}");
+            // First segment leaving MIL-DTL-38999 boot must go straight UP (+Z), never sideways!
+            let dx = sp[1][0] - sp[0][0];
+            let dy = sp[1][1] - sp[0][1];
+            let dz = sp[1][2] - sp[0][2];
+            let l = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+            assert!(dz / l > 0.98, "boot exit must stay vertical (+Z) after delete_point ({obs_mode}), got {:?}", (dx / l, dy / l, dz / l));
+        }
     }
 }

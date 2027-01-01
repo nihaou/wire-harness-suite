@@ -7262,7 +7262,7 @@ pub(crate) fn avoid_scene_obstacles(
     (checked_count, total_hits, checked_bodies)
 }
 
-fn gravity_dir_vector(mode: &str) -> [f64; 3] {
+pub(crate) fn gravity_dir_vector(mode: &str) -> [f64; 3] {
     match mode {
         "pz" => [0.0, 0.0, 1.0],
         "ny" => [0.0, -1.0, 0.0],

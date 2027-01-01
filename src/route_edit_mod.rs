@@ -1992,6 +1992,185 @@ struct RebuildResult {
     stabilize_notes: Vec<String>,
 }
 
+/// v1.24.0: 레코드에서 단자 진출 축과 최소 직선 스텁 길이를 복원합니다(레거시 레코드 폴백 포함).
+fn resolve_saved_end_exit_and_stem(
+    old_rec: &Value,
+    is_start: bool,
+    finish: &str,
+) -> (Option<[f64; 3]>, f64) {
+    let exit_key = if is_start { "start_exit_dir" } else { "end_exit_dir" };
+    let nf_key = if is_start { "start_face_normal" } else { "end_face_normal" };
+    let stub_key = if is_start { "start_min_stub_mm" } else { "end_min_stub_mm" };
+
+    let is_builtin = crate::specs::is_builtin_connector_finish(finish);
+    let is_vg = is_vg95234_finish(finish);
+    let allow_nf_fallback = is_builtin || is_vg || matches!(finish, "pin_terminal" | "ferrule");
+
+    let exit_dir = old_rec
+        .get(exit_key)
+        .and_then(parse_vec3)
+        .and_then(vec_norm_re)
+        .or_else(|| {
+            if allow_nf_fallback {
+                old_rec.get(nf_key).and_then(parse_vec3).and_then(vec_norm_re)
+            } else {
+                None
+            }
+        });
+
+    let saved_stem = old_rec
+        .get(stub_key)
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let stem_mm = if saved_stem > 0.5 {
+        saved_stem.clamp(0.0, 45.0)
+    } else if exit_dir.is_some() && is_builtin {
+        let (_, rear_mm) = crate::specs::builtin_connector_profile_mm(finish);
+        (rear_mm * 0.45).clamp(6.0, 24.0)
+    } else if exit_dir.is_some() && is_vg {
+        12.0
+    } else {
+        0.0
+    };
+    (exit_dir, stem_mm)
+}
+
+/// v1.24.0: 2점 직선 축소나 중력 안착 미적용(`ignore_gravity`/`None`) 시에도
+/// 단자 직선 진출 스텁과 원호 아치를 보장해 부트 옆면 관통을 원천 차단합니다.
+fn ensure_terminal_leads_and_arch(
+    pts: &[[f64; 3]],
+    s_exit_opt: Option<[f64; 3]>,
+    s_stem: f64,
+    e_exit_opt: Option<[f64; 3]>,
+    e_stem: f64,
+    bundle_od: f64,
+    req_r_mm: f64,
+    gravity_mode: &str,
+) -> (Vec<[f64; 3]>, bool) {
+    if pts.len() < 2 {
+        return (pts.to_vec(), false);
+    }
+    let s_dir = s_exit_opt.and_then(vec_norm_re);
+    let e_dir = e_exit_opt.and_then(vec_norm_re);
+    let has_s = s_dir.is_some() && s_stem > 1.0;
+    let has_e = e_dir.is_some() && e_stem > 1.0;
+    if !has_s && !has_e {
+        return (pts.to_vec(), false);
+    }
+
+    let g_hat = crate::harness_mod::gravity_dir_vector(gravity_mode);
+    let up_hat = vec_scale(g_hat, -1.0);
+    let eff_req_r = req_r_mm.max(bundle_od * 2.5).clamp(4.5, 95.0);
+
+    let build_exit_arc = |p_exit: [f64; 3], exit_u: [f64; 3], target_pt: [f64; 3]| -> Vec<[f64; 3]> {
+        let v_to = vec_sub(target_pt, p_exit);
+        let h_proj = vec_sub(v_to, vec_scale(up_hat, vec_dot(v_to, up_hat)));
+        let h_dist = vec_len(h_proj);
+        let Some(h_dir) = vec_norm_re(h_proj) else {
+            return Vec::new();
+        };
+        if h_dist < 8.0 {
+            return Vec::new();
+        }
+        let r_max_span = (h_dist * 0.60).max(bundle_od * 2.0);
+        let r_arch = eff_req_r.min(r_max_span).max(bundle_od * 2.2).clamp(8.5, 65.0);
+        let drop_h = vec_dot(vec_sub(p_exit, target_pt), up_hat);
+        let max_deg: f64 = if drop_h > 15.0 { 112.0 } else { 90.0 };
+        let center = vec_add(p_exit, vec_scale(h_dir, r_arch));
+        let mut arc = Vec::with_capacity(4);
+        for k in 1..=4 {
+            let th = (max_deg * (k as f64) / 4.0).to_radians();
+            arc.push(vec_add(
+                center,
+                vec_add(
+                    vec_scale(h_dir, -r_arch * th.cos()),
+                    vec_scale(exit_u, r_arch * th.sin()),
+                ),
+            ));
+        }
+        arc
+    };
+
+    let p0 = pts[0];
+    let pn = *pts.last().unwrap();
+    if pts.len() == 2 {
+        let mut out: Vec<[f64; 3]> = Vec::with_capacity(12);
+        let p_s_exit = if let Some(u) = s_dir.filter(|_| has_s) {
+            out.push(p0);
+            let pe = vec_add(p0, vec_scale(u, s_stem));
+            out.push(pe);
+            Some((pe, u))
+        } else {
+            out.push(p0);
+            None
+        };
+        let p_e_exit = e_dir
+            .filter(|_| has_e)
+            .map(|u| (vec_add(pn, vec_scale(u, e_stem)), u));
+        let s_target = p_e_exit.map(|(p, _)| p).unwrap_or(pn);
+        let e_target = p_s_exit.map(|(p, _)| p).unwrap_or(p0);
+
+        if let Some((ps, su)) = p_s_exit {
+            if vec_dot(su, up_hat) > 0.5 {
+                let mut arc = build_exit_arc(ps, su, s_target);
+                if p_e_exit.is_some() {
+                    arc.truncate(3);
+                }
+                for a in arc {
+                    if dist3(*out.last().unwrap(), a) > 1.0 {
+                        out.push(a);
+                    }
+                }
+            }
+        }
+        if let Some((pe, eu)) = p_e_exit {
+            if vec_dot(eu, up_hat) > 0.5 {
+                let mut arc = build_exit_arc(pe, eu, e_target);
+                if p_s_exit.is_some() {
+                    arc.truncate(3);
+                }
+                arc.reverse();
+                for a in arc {
+                    if dist3(*out.last().unwrap(), a) > 1.0 && dist3(a, pe) > 1.0 {
+                        out.push(a);
+                    }
+                }
+            }
+            if dist3(*out.last().unwrap(), pe) > 1.0 {
+                out.push(pe);
+            }
+        }
+        if dist3(*out.last().unwrap(), pn) > 0.5 {
+            out.push(pn);
+        }
+        let changed = out.len() > pts.len();
+        return (out, changed);
+    }
+
+    let mut out = pts.to_vec();
+    let mut changed = false;
+    if let Some(su) = s_dir.filter(|_| has_s) {
+        let v = vec_sub(out[1], out[0]);
+        let l = vec_len(v);
+        let aligned = l >= s_stem * 0.65 && (vec_dot(v, su) / l.max(1e-6)) >= 0.94;
+        if !aligned {
+            out.insert(1, vec_add(out[0], vec_scale(su, s_stem)));
+            changed = true;
+        }
+    }
+    if let Some(eu) = e_dir.filter(|_| has_e) {
+        let n = out.len();
+        let v = vec_sub(out[n - 2], out[n - 1]);
+        let l = vec_len(v);
+        let aligned = l >= e_stem * 0.65 && (vec_dot(v, eu) / l.max(1e-6)) >= 0.94;
+        if !aligned {
+            out.insert(n - 1, vec_add(out[n - 1], vec_scale(eu, e_stem)));
+            changed = true;
+        }
+    }
+    (out, changed)
+}
+
 /// 단일 하네스(기본 배선·메인 트렁크·소묶음·개별 심선 공통)를 새 경유점과 곡선 종류로 완전 재생성합니다.
 /// - VG95234 커넥터, 전오 링/핀 단자, 분기 부트(`TransBoot`/`YBoot`), 단심 색상, 보호 슬리브, 트리 메타를 100% 보존합니다.
 #[allow(clippy::too_many_arguments)]
@@ -2176,12 +2355,26 @@ fn rebuild_single_harness_route(
     let is_single_core_branch = parent_id.is_some() && wire_count <= 1;
     let is_continue_branch = matches!(attach_mode.as_str(), "end_continue" | "start_continue");
 
+    let eff_end_fin_re =
+        crate::specs::resolve_effective_end_finish(&terminal_finish, &terminal_end_finish);
+    let re_has_mil_jacket = crate::specs::is_military_connector_finish(&terminal_finish)
+        || crate::specs::is_military_connector_finish(eff_end_fin_re);
+    let re_twin_pref_jacket = old_rec
+        .get("twin_polarized_no_jacket")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let re_twin_bare_active = re_twin_pref_jacket && !re_has_mil_jacket;
+    let re_vg_shell_size = old_rec
+        .get("vg_shell_size")
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto");
+
     let use_jacket_sizing = if parent_id.is_some() {
-        !is_single_core_branch && (strip_jacket || is_continue_branch)
+        !is_single_core_branch && (strip_jacket || is_continue_branch || re_has_mil_jacket)
     } else {
-        strip_jacket
+        strip_jacket || re_has_mil_jacket
     };
-    let (tag, bundle_od, single_core_od) = resolve_strip_specs(
+    let (tag, mut bundle_od, single_core_od) = resolve_strip_specs(
         &sizing_mode,
         &wire_spec,
         wire_count,
@@ -2189,6 +2382,34 @@ fn rebuild_single_harness_route(
         use_jacket_sizing,
         jacket_wall_mm,
     )?;
+    if let Some((sh_min_od, _)) = crate::specs::effective_military_shell_od_bounds(
+        &terminal_finish,
+        &terminal_end_finish,
+        re_vg_shell_size,
+    ) {
+        bundle_od = bundle_od.max(sh_min_od);
+    }
+    let (bend_ref_od_re, _) = crate::harness_mod::resolve_bend_reference_od(
+        bundle_od,
+        single_core_od,
+        wire_count,
+        strip_jacket,
+        re_has_mil_jacket,
+        re_twin_bare_active,
+        jacket_wall_mm,
+    );
+    let (mut req_r_re, _) = crate::harness_mod::resolve_effective_bend_radius_ex(
+        &sizing_mode,
+        &wire_spec,
+        bend_ref_od_re,
+        &routing_duty,
+        bend_mult_override,
+        bend_radius_mm,
+        bend_factor,
+    );
+    if re_has_mil_jacket && routing_duty != "radius_mm" && routing_duty != "custom" {
+        req_r_re = req_r_re.max(bend_ref_od_re * 5.0);
+    }
 
     // v1.3.0: 핵심 경유점(raw_pts) 보존 후, 저장된 장애물 모드(gravity_flush / avoid_only) 자동 재적용
     let saved_raw_guide: Vec<[f64; 3]> = raw_pts.to_vec();
@@ -2227,7 +2448,16 @@ fn rebuild_single_harness_route(
         has_locked_end_anchor(old_rec),
     );
 
-    if !is_polyline_route && !saved_obs_bodies.is_empty() && pts.len() >= 2 && doc_snap.is_some() {
+    let (s_exit_opt, s_stem) = resolve_saved_end_exit_and_stem(old_rec, true, &terminal_finish);
+    let (e_exit_opt, e_stem) = resolve_saved_end_exit_and_stem(old_rec, false, eff_end_fin_re);
+    let should_run_obs = !is_polyline_route
+        && saved_obs_mode != "ignore_gravity"
+        && (saved_avoid_flag || !saved_obs_bodies.is_empty())
+        && pts.len() >= 2
+        && doc_snap.is_some();
+
+    let mut rerouted_by_obs = false;
+    if should_run_obs {
         let mut excl: HashSet<&str> = HashSet::new();
         if let Some(b) = old_rec.get("body").and_then(|v| v.as_str()) {
             excl.insert(b);
@@ -2237,19 +2467,6 @@ fn rebuild_single_harness_route(
                 excl.insert(b);
             }
         }
-        let s_exit_opt = old_rec.get("start_exit_dir").and_then(parse_vec3);
-        let e_exit_opt = old_rec.get("end_exit_dir").and_then(parse_vec3);
-        let s_stem = old_rec.get("start_min_stub_mm").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 45.0);
-        let e_stem = old_rec.get("end_min_stub_mm").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 45.0);
-        let (req_r_re, _) = crate::harness_mod::resolve_effective_bend_radius_ex(
-            &sizing_mode,
-            &wire_spec,
-            bundle_od,
-            &routing_duty,
-            bend_mult_override,
-            bend_radius_mm,
-            bend_factor,
-        );
         if saved_obs_mode == "gravity_flush" {
             if let Some((draped_pts, _, _, _)) = crate::harness_mod::drape_cable_with_gravity(
                 &saved_raw_guide,
@@ -2266,8 +2483,23 @@ fn rebuild_single_harness_route(
             ) {
                 pts = draped_pts;
                 is_control_spline = pts.len() >= 3;
+                rerouted_by_obs = true;
             }
-        } else if saved_avoid_flag {
+        } else if saved_avoid_flag || !saved_obs_bodies.is_empty() {
+            let (lead_pts, lead_added) = ensure_terminal_leads_and_arch(
+                &pts,
+                s_exit_opt,
+                s_stem,
+                e_exit_opt,
+                e_stem,
+                bundle_od,
+                req_r_re,
+                &saved_grav_dir,
+            );
+            if lead_added {
+                pts = lead_pts;
+                is_control_spline = pts.len() >= 3;
+            }
             let eff_clear = if saved_obs_clear <= 0.01 { 2.5 } else { saved_obs_clear };
             let prot_s = if s_stem > 0.5 && pts.len() >= 3 { 2 } else { 1 };
             let prot_e = if e_stem > 0.5 && pts.len() >= 3 { 2 } else { 1 };
@@ -2298,6 +2530,23 @@ fn rebuild_single_harness_route(
                     is_control_spline = pts.len() >= 3;
                 }
             }
+            rerouted_by_obs = lead_added;
+        }
+    }
+    if !is_polyline_route && (!rerouted_by_obs || pts.len() < 3) {
+        let (safe_pts, changed) = ensure_terminal_leads_and_arch(
+            &pts,
+            s_exit_opt,
+            s_stem,
+            e_exit_opt,
+            e_stem,
+            bundle_od,
+            req_r_re,
+            &saved_grav_dir,
+        );
+        if changed {
+            pts = safe_pts;
+            is_control_spline = pts.len() >= 3;
         }
     }
 
@@ -2337,15 +2586,7 @@ fn rebuild_single_harness_route(
     let span = dist3(pts[0], *pts.last().unwrap());
     let measured_len = estimate_path_length_for_kind(&pts, eff_route_kind);
     let cut_len = measured_len + 2.0 * end_slack_mm.max(0.0);
-    let (req_r_mm, _) = crate::harness_mod::resolve_effective_bend_radius_ex(
-        &sizing_mode,
-        &wire_spec,
-        bundle_od,
-        &routing_duty,
-        bend_mult_override,
-        bend_radius_mm,
-        bend_factor,
-    );
+    let req_r_mm = req_r_re;
     let (sample_pts, _) = sample_centerline_for_kind(&pts, eff_route_kind);
     let est_min_r = compute_min_curvature_radius(&sample_pts).map(|(r, _)| r);
     let (length_status, bend_status, overall_status) =
@@ -3919,8 +4160,62 @@ pub(crate) fn execute_route_edit(params: &str) -> Result<String, PluginError> {
 
     // 실시간 3D 미리보기: 가벼운 미리보기 곡선과 강조 점(추가/이동=주황, 삭제=빨강)만 즉시 표시하고 기존 바디/저장은 건드리지 않음
     if in_preview {
-        emit_route_edit_live_preview(&pts, &old_kind, active_pt_idx, deleted_pt_preview, bundle_od_old)?;
-        let preview_len = estimate_path_length_for_kind(&pts, &old_kind);
+        let (preview_pts, preview_kind) = if matches!(p.action.as_str(), "delete_point" | "reset_route")
+            && old_kind != "polyline_fillet"
+        {
+            let pv_s_fin = old_rec
+                .get("terminal_finish")
+                .and_then(|v| v.as_str())
+                .unwrap_or("none");
+            let pv_e_fin_raw = old_rec
+                .get("terminal_end_finish")
+                .and_then(|v| v.as_str())
+                .unwrap_or("same");
+            let pv_e_fin = crate::specs::resolve_effective_end_finish(pv_s_fin, pv_e_fin_raw);
+            let pv_grav = old_rec
+                .get("gravity_dir")
+                .and_then(|v| v.as_str())
+                .unwrap_or("nz");
+            let pv_has_mil = crate::specs::is_military_connector_finish(pv_s_fin)
+                || crate::specs::is_military_connector_finish(pv_e_fin);
+            let pv_req_r = if pv_has_mil {
+                (bundle_od_old * 5.0).max(20.0)
+            } else {
+                (bundle_od_old * 4.0).max(12.0)
+            };
+            let (s_exit, s_stem) = resolve_saved_end_exit_and_stem(&old_rec, true, pv_s_fin);
+            let (e_exit, e_stem) = resolve_saved_end_exit_and_stem(&old_rec, false, pv_e_fin);
+            let (safe_pv, changed) = ensure_terminal_leads_and_arch(
+                &pts,
+                s_exit,
+                s_stem,
+                e_exit,
+                e_stem,
+                bundle_od_old,
+                pv_req_r,
+                pv_grav,
+            );
+            if changed {
+                let k = if safe_pv.len() >= 3 {
+                    "control_spline_3d".to_string()
+                } else {
+                    old_kind.clone()
+                };
+                (safe_pv, k)
+            } else {
+                (pts.clone(), old_kind.clone())
+            }
+        } else {
+            (pts.clone(), old_kind.clone())
+        };
+        emit_route_edit_live_preview(
+            &preview_pts,
+            &preview_kind,
+            active_pt_idx,
+            deleted_pt_preview,
+            bundle_od_old,
+        )?;
+        let preview_len = estimate_path_length_for_kind(&preview_pts, &preview_kind);
         return Ok(json!({
             "status": "ok",
             "mode": "edit_route_points_preview",
