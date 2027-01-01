@@ -191,6 +191,138 @@ fn make_frame(axis_raw: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {
     (x, y, z)
 }
 
+/// MIL-DTL-5015 / VG95234 표준 접점(AS39029) 실물 치수 (mm)
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Vg95234ContactMetrics {
+    /// 접점 규격 코드 (`"0"`, `"4"`, `"8"`, `"12"`, `"16"`, `"20"`)
+    pub contact_size: &'static str,
+    /// 수핀 결합부 실물 외경 (mm)
+    pub pin_od_mm: f64,
+    /// 암소켓 내경 (끼워맞춤 공차 포함, mm)
+    pub socket_bore_mm: f64,
+    /// 암소켓 황동/금도금 슬리브 외경 (mm)
+    pub socket_outer_mm: f64,
+    /// 수핀 돌출 길이 (mm)
+    pub pin_protrude_mm: f64,
+}
+
+const VG_CONTACT_TABLE: &[(&str, f64, f64)] = &[
+    // (contact_size, pin_od_mm, bore_clearance_mm)
+    ("0", 9.07, 0.16),
+    ("4", 5.72, 0.15),
+    ("8", 3.61, 0.14),
+    ("12", 2.39, 0.12),
+    ("16", 1.59, 0.10),
+    ("20", 1.02, 0.08),
+];
+
+fn preferred_vg_contact_size(shell_size: &str, pin_count: usize) -> &'static str {
+    let sh = shell_size.trim().to_ascii_uppercase();
+    match sh.as_str() {
+        "10SL" | "12S" => {
+            if pin_count <= 3 { "16" } else { "20" }
+        }
+        "14S" => {
+            if pin_count <= 1 { "12" } else if pin_count <= 6 { "16" } else { "20" }
+        }
+        "16S" | "16" => {
+            if pin_count <= 2 { "12" } else if pin_count <= 7 { "16" } else { "20" }
+        }
+        "18" => {
+            if pin_count <= 1 { "4" } else if pin_count <= 4 { "12" } else if pin_count <= 10 { "16" } else { "20" }
+        }
+        "20" | "22" => {
+            if pin_count <= 1 { "4" } else if pin_count <= 3 { "8" } else if pin_count <= 8 { "12" } else if pin_count <= 17 { "16" } else { "20" }
+        }
+        "24" => {
+            if pin_count <= 1 { "0" } else if pin_count <= 2 { "4" } else if pin_count <= 5 { "8" } else if pin_count <= 12 { "12" } else { "16" }
+        }
+        "28" => {
+            if pin_count <= 1 { "0" } else if pin_count <= 3 { "4" } else if pin_count <= 6 { "8" } else if pin_count <= 14 { "12" } else { "16" }
+        }
+        _ => {
+            // 32, 36
+            if pin_count <= 1 { "0" } else if pin_count <= 3 { "4" } else if pin_count <= 8 { "8" } else if pin_count <= 18 { "12" } else { "16" }
+        }
+    }
+}
+
+/// 쉘 규격·핀 수·인서트 내경에 맞춰 실물 MIL-DTL-5015/VG95234 접점 치수를 산출합니다.
+/// 고밀도 배열에서는 인접 소켓 슬리브와 절연벽(최소 0.35mm) 간섭이 없도록 표준 하향 규격을 자동 선택합니다.
+pub(crate) fn resolve_vg95234_contact_metrics(
+    spec: Vg95234ShellSpec,
+    pin_count: usize,
+    cavity_r: f64,
+) -> Vg95234ContactMetrics {
+    let n = pin_count.clamp(1, 19);
+    let r_ins = (cavity_r - 0.15).max(2.5);
+    let layout = layout_contact_pins(n, (cavity_r - 0.4).max(1.8));
+    let min_center_dist = if layout.len() >= 2 {
+        let mut md = f64::INFINITY;
+        for i in 0..layout.len() {
+            for j in (i + 1)..layout.len() {
+                let dx = layout[i][0] - layout[j][0];
+                let dy = layout[i][1] - layout[j][1];
+                let d = (dx * dx + dy * dy).sqrt();
+                if d < md {
+                    md = d;
+                }
+            }
+        }
+        md
+    } else {
+        r_ins * 2.0
+    };
+    let max_r_from_rim = layout
+        .iter()
+        .map(|[x, y]| r_ins - (x * x + y * y).sqrt() - 0.35)
+        .fold(f64::INFINITY, f64::min)
+        .max(0.5);
+    let max_outer_from_pitch = (min_center_dist - 0.35).max(1.0);
+    let max_outer_allowed = max_outer_from_pitch.min(max_r_from_rim * 2.0).max(1.0);
+
+    let pref = preferred_vg_contact_size(spec.size, n);
+    let start_idx = VG_CONTACT_TABLE
+        .iter()
+        .position(|(sz, _, _)| *sz == pref)
+        .unwrap_or(4);
+
+    for &(sz, pin_od, clearance) in &VG_CONTACT_TABLE[start_idx..] {
+        let bore = pin_od + clearance;
+        let sock_out = (pin_od * 1.48).max(bore + 0.55).min(pin_od + 2.4);
+        if sock_out <= max_outer_allowed + 0.05 || sz == "20" {
+            let eff_sock_out = sock_out.min(max_outer_allowed).max(bore + 0.25);
+            let pin_protrude = (pin_od * 1.9 + 3.2).clamp(5.0, 8.8);
+            return Vg95234ContactMetrics {
+                contact_size: sz,
+                pin_od_mm: pin_od,
+                socket_bore_mm: bore,
+                socket_outer_mm: eff_sock_out,
+                pin_protrude_mm: pin_protrude,
+            };
+        }
+    }
+    Vg95234ContactMetrics {
+        contact_size: "20",
+        pin_od_mm: 1.02,
+        socket_bore_mm: 1.10,
+        socket_outer_mm: 1.65_f64.min(max_outer_allowed).max(1.30),
+        pin_protrude_mm: 5.1,
+    }
+}
+
+/// VG95234 기본 접점 규칙 (v1.36.0):
+/// - 바요넷 플러그(`plug`) 기본 = 수핀 (`true`, male pin)
+/// - 벽면/박스 리셉터클(`receptacle_wall`/`receptacle_box`/`receptacle`) 기본 = 암소켓 (`false`, female socket hole)
+/// - 명시 지정(`"pin"`/`"male"` 또는 `"socket"`/`"female"`)은 하우징 종류와 무관하게 양쪽 모두 적용
+pub(crate) fn resolve_vg95234_is_male_pins(conn_kind: &str, contact_gender: &str) -> bool {
+    match contact_gender.trim().to_ascii_lowercase().as_str() {
+        "pin" | "male" => true,
+        "socket" | "female" => false,
+        _ => matches!(conn_kind.trim().to_ascii_lowercase().as_str(), "plug" | "style_n_plug90"),
+    }
+}
+
 /// 원형 인서트 내부에 MIL-DTL-5015 동심원 배열로 `n`개 핀의 2D 좌표 `(x, y)`를 배치합니다.
 pub(crate) fn layout_contact_pins(pin_count: usize, cavity_r: f64) -> Vec<[f64; 2]> {
     let n = pin_count.clamp(1, 19);
@@ -414,6 +546,178 @@ impl BuildCtx {
                 Ok(())
             },
         )
+    }
+
+    /// 암소켓 구멍이 뚫린 네오프렌 절연 인서트를 단일 `solid.extrude`로 생성합니다.
+    /// 구멍이 인서트 외곽과 간섭할 정도로 조밀하면 일반 원통 인서트로 안전 폴백합니다.
+    #[allow(clippy::too_many_arguments)]
+    fn build_socket_insert_with_holes(
+        &mut self,
+        cid: &str,
+        origin: [f64; 3],
+        u: [f64; 3],
+        v: [f64; 3],
+        r_ins: f64,
+        ins_len: f64,
+        r_hole: f64,
+        layout: &[[f64; 2]],
+    ) -> Result<String, PluginError> {
+        let can_cut = !layout.is_empty()
+            && r_hole >= 0.35
+            && layout
+                .iter()
+                .all(|[px, py]| (px * px + py * py).sqrt() + r_hole <= r_ins - 0.25);
+        if !can_cut {
+            return self.extrude_cylinder(
+                &format!("VG_{cid}_InsertSk"),
+                &format!("VG95234_{cid}_Insert"),
+                origin,
+                u,
+                v,
+                r_ins,
+                None,
+                ins_len,
+            );
+        }
+        // 외곽 원 둘레 안쪽에서 모든 소켓 홀과 가장 먼 안전 시드점 탐색
+        let mut best_seed = [r_ins * 0.92, 0.0];
+        let mut best_margin = f64::NEG_INFINITY;
+        for k in 0..16 {
+            let a = (k as f64) * 2.0 * PI / 16.0;
+            let sx = r_ins * 0.91 * a.cos();
+            let sy = r_ins * 0.91 * a.sin();
+            let min_gap = layout
+                .iter()
+                .map(|[px, py]| ((sx - px).powi(2) + (sy - py).powi(2)).sqrt() - r_hole)
+                .fold(f64::INFINITY, f64::min);
+            if min_gap > best_margin {
+                best_margin = min_gap;
+                best_seed = [sx, sy];
+            }
+        }
+        if best_margin < 0.15 {
+            return self.extrude_cylinder(
+                &format!("VG_{cid}_InsertSk"),
+                &format!("VG95234_{cid}_Insert"),
+                origin,
+                u,
+                v,
+                r_ins,
+                None,
+                ins_len,
+            );
+        }
+        self.extrude_2d_profile(
+            &format!("VG_{cid}_InsertSk"),
+            &format!("VG95234_{cid}_Insert"),
+            origin,
+            u,
+            v,
+            ins_len,
+            best_seed,
+            || {
+                run_cmd(
+                    "sketch.circle.center",
+                    json!({ "center": [0.0, 0.0], "radius": r_ins }),
+                )?;
+                for [px, py] in layout {
+                    run_cmd(
+                        "sketch.circle.center",
+                        json!({ "center": [px, py], "radius": r_hole }),
+                    )?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// 암소켓 황동/금도금 슬리브 링 배열을 단일 스케치(`SocketSk`)에 그려 개별 중공 원통으로 돌출합니다.
+    #[allow(clippy::too_many_arguments)]
+    fn build_socket_sleeves(
+        &mut self,
+        cid: &str,
+        origin: [f64; 3],
+        u: [f64; 3],
+        v: [f64; 3],
+        r_outer: f64,
+        r_bore: f64,
+        sock_len: f64,
+        layout: &[[f64; 2]],
+    ) -> Result<(), PluginError> {
+        if layout.is_empty() || r_outer <= r_bore + 0.12 || sock_len < 0.6 {
+            return Ok(());
+        }
+        let sk_name = format!("VG_{cid}_SocketSk");
+        let sk_res = run_cmd(
+            "sketch.create",
+            json!({
+                "plane": {
+                    "origin": origin,
+                    "x_dir": u,
+                    "y_dir": v
+                },
+                "name": sk_name
+            }),
+        )?;
+        let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
+        let draw_res = (|| -> Result<(), PluginError> {
+            for [px, py] in layout {
+                run_cmd(
+                    "sketch.circle.center",
+                    json!({ "center": [px, py], "radius": r_outer }),
+                )?;
+                run_cmd(
+                    "sketch.circle.center",
+                    json!({ "center": [px, py], "radius": r_bore }),
+                )?;
+            }
+            Ok(())
+        })();
+        let fin_res = run_cmd("sketch.finish", json!({}));
+        draw_res?;
+        let fin_val = fin_res?;
+        if sk_ref.is_string() {
+            if let Some(id) = extract_scalar_sketch_ref(&fin_val).filter(|v| v.is_number()) {
+                sk_ref = id;
+            }
+        }
+        if let Some(sid) = sk_ref.as_u64() {
+            push_unique_u64(&mut self.owned_features, sid);
+        }
+        push_unique_val(&mut self.owned_sketches, &sk_ref);
+
+        let mid_r = 0.5 * (r_outer + r_bore);
+        for (i, [px, py]) in layout.iter().enumerate() {
+            let bname = format!("VG95234_{cid}_Socket{}", i + 1);
+            let ext_res = run_cmd(
+                "solid.extrude",
+                json!({
+                    "sketch": sk_ref,
+                    "profiles": [{ "point": [px + mid_r, *py] }],
+                    "exact_regions": true,
+                    "distance": mm_expr(sock_len.max(0.6)),
+                    "direction": "positive",
+                    "operation": "new",
+                    "body_name": bname,
+                    "name": bname
+                }),
+            )?;
+            if let Some(fid) = ext_res.get("feature").and_then(|v| v.as_u64()) {
+                push_unique_u64(&mut self.owned_features, fid);
+            }
+            let actual = ext_res
+                .get("created_bodies")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .unwrap_or(&bname)
+                .to_string();
+            if !self.all_bodies.contains(&actual) {
+                self.all_bodies.push(actual.clone());
+            }
+            self.pin_bodies.push(actual);
+        }
+        Ok(())
     }
 
     /// 3개 바요넷 로킹 핀 + 접점 핀/소켓 배열을 단일 3D 스케치(`DetailsSk`)에 일괄 생성합니다.
@@ -813,41 +1117,70 @@ fn build_receptacle(
         (vec_sub(origin, vec_scale(w, rear_boss_len)), vec_scale(w, -1.0))
     };
 
-    // 4) 내부 네오프렌 절연 인서트
+    // 4) 내부 네오프렌 절연 인서트 + 5) 3점 바요넷 로킹 스터드 + 실물 치수 수핀/암소켓 배열
     let ins_len = (spec.mate_protrusion * 0.58).clamp(7.0, 13.0);
     let ins_orig = vec_add(origin, vec_scale(w, spec.flange_t - 1.5));
-    let ins_body = ctx.extrude_cylinder(
-        &format!("VG_{cid}_InsertSk"),
-        &format!("VG95234_{cid}_Insert"),
-        ins_orig,
-        u,
-        v,
-        (r_cavity - 0.15).max(2.5),
-        None,
-        ins_len,
-    )?;
-    ctx.dark_bodies.push(ins_body);
-
-    // 5) 3점 바요넷 로킹 스터드 + 골드 접점 핀 배열
+    let ins_r = (r_cavity - 0.15).max(2.5);
+    let ins_face_s = spec.flange_t - 1.5 + ins_len;
     let stud_s = spec.flange_t + spec.mate_protrusion * 0.58;
     let stud_d = (spec.barrel_od * 0.085).clamp(1.8, 3.2);
-    let ins_face_s = spec.flange_t - 1.5 + ins_len;
     let pin_vis = (pin_count as usize).min(max_visual_pins);
-    let pin_d = (r_cavity * 0.22 / (pin_vis as f64).sqrt().max(1.0)).clamp(1.0, 2.8);
-    let (pin_s0, pin_s1) = if is_male_pins {
-        (ins_face_s - 1.0, (ins_face_s + 5.2).min(spec.flange_t + spec.mate_protrusion - 1.2))
+    let cm = resolve_vg95234_contact_metrics(spec, pin_vis, r_cavity);
+    let layout = layout_contact_pins(pin_vis, (r_cavity - 0.4).max(1.8));
+    let r_sock_out = cm.socket_outer_mm * 0.5;
+    let r_sock_bore = cm.socket_bore_mm * 0.5;
+
+    if is_male_pins {
+        let ins_body = ctx.extrude_cylinder(
+            &format!("VG_{cid}_InsertSk"),
+            &format!("VG95234_{cid}_Insert"),
+            ins_orig,
+            u,
+            v,
+            ins_r,
+            None,
+            ins_len,
+        )?;
+        ctx.dark_bodies.push(ins_body);
+
+        let pin_s0 = ins_face_s - 1.2;
+        let pin_s1 = (ins_face_s + cm.pin_protrude_mm).min(spec.flange_t + spec.mate_protrusion - 0.8);
+        ctx.build_studs_and_pins(
+            cid,
+            origin,
+            u,
+            v,
+            w,
+            Some((stud_s, r_barrel, stud_d)),
+            Some((pin_s0, pin_s1, r_cavity - 0.4, cm.pin_od_mm, pin_vis)),
+        )?;
     } else {
-        (ins_face_s - 2.0, ins_face_s + 0.8)
-    };
-    ctx.build_studs_and_pins(
-        cid,
-        origin,
-        u,
-        v,
-        w,
-        Some((stud_s, r_barrel, stud_d)),
-        Some((pin_s0, pin_s1, r_cavity - 0.4, pin_d, pin_vis)),
-    )?;
+        let ins_body = ctx.build_socket_insert_with_holes(
+            cid,
+            ins_orig,
+            u,
+            v,
+            ins_r,
+            ins_len,
+            r_sock_out + 0.04,
+            &layout,
+        )?;
+        ctx.dark_bodies.push(ins_body);
+
+        let sock_len = 2.85_f64.min((ins_len - 1.2).max(1.2));
+        let sock_orig = vec_add(origin, vec_scale(w, ins_face_s - sock_len - 0.15));
+        ctx.build_socket_sleeves(cid, sock_orig, u, v, r_sock_out, r_sock_bore, sock_len, &layout)?;
+
+        ctx.build_studs_and_pins(
+            cid,
+            origin,
+            u,
+            v,
+            w,
+            Some((stud_s, r_barrel, stud_d)),
+            None,
+        )?;
+    }
 
     ctx.apply_colors(finish);
     if hide_sketches {
@@ -901,6 +1234,11 @@ fn build_receptacle(
         "shell_size": spec.size,
         "style": style_label,
         "gender": "receptacle",
+        "contact_gender": if is_male_pins { "pin" } else { "socket" },
+        "contact_size": cm.contact_size,
+        "pin_od_mm": cm.pin_od_mm,
+        "socket_bore_mm": cm.socket_bore_mm,
+        "socket_outer_mm": cm.socket_outer_mm,
         "pin_count": pin_count,
         "boot_angle_deg": if is_angle90 { json!(boot_clock_deg) } else { Value::Null },
         "boot_bend_deg": if is_angle90 { json!(boot_bend_deg) } else { Value::Null },
@@ -991,38 +1329,58 @@ fn build_plug(
     )?;
     ctx.shell_bodies.push(main_body);
 
-    // 3) 전면 절연 인서트 + 골드 접점 핀/소켓
+    // 3) 전면 절연 인서트 + 실물 치수 골드 수핀/암소켓 배열
     let ins_len = (cpl_len * 0.55).clamp(7.0, 13.0);
     let ins_orig = vec_sub(origin, vec_scale(w, cpl_len + 1.0));
-    let ins_body = ctx.extrude_cylinder(
-        &format!("VG_{cid}_InsertSk"),
-        &format!("VG95234_{cid}_Insert"),
-        ins_orig,
-        u,
-        v,
-        (r_cavity - 0.15).max(2.5),
-        None,
-        ins_len,
-    )?;
-    ctx.dark_bodies.push(ins_body);
-
+    let ins_r = (r_cavity - 0.15).max(2.5);
     let ins_front_s = -cpl_len - 1.0 + ins_len;
     let pin_vis = (pin_count as usize).min(max_visual_pins);
-    let pin_d = (r_cavity * 0.22 / (pin_vis as f64).sqrt().max(1.0)).clamp(1.0, 2.8);
-    let (pin_s0, pin_s1) = if is_male_pins {
-        (ins_front_s - 1.0, (ins_front_s + 5.0).min(-1.0))
+    let cm = resolve_vg95234_contact_metrics(spec, pin_vis, r_cavity);
+    let layout = layout_contact_pins(pin_vis, (r_cavity - 0.4).max(1.8));
+    let r_sock_out = cm.socket_outer_mm * 0.5;
+    let r_sock_bore = cm.socket_bore_mm * 0.5;
+
+    if is_male_pins {
+        let ins_body = ctx.extrude_cylinder(
+            &format!("VG_{cid}_InsertSk"),
+            &format!("VG95234_{cid}_Insert"),
+            ins_orig,
+            u,
+            v,
+            ins_r,
+            None,
+            ins_len,
+        )?;
+        ctx.dark_bodies.push(ins_body);
+
+        let pin_s0 = ins_front_s - 1.2;
+        let pin_s1 = (ins_front_s + cm.pin_protrude_mm).min(-0.8);
+        ctx.build_studs_and_pins(
+            cid,
+            origin,
+            u,
+            v,
+            w,
+            None,
+            Some((pin_s0, pin_s1, r_cavity - 0.4, cm.pin_od_mm, pin_vis)),
+        )?;
     } else {
-        (ins_front_s - 2.0, ins_front_s + 0.8)
-    };
-    ctx.build_studs_and_pins(
-        cid,
-        origin,
-        u,
-        v,
-        w,
-        None,
-        Some((pin_s0, pin_s1, r_cavity - 0.4, pin_d, pin_vis)),
-    )?;
+        let ins_body = ctx.build_socket_insert_with_holes(
+            cid,
+            ins_orig,
+            u,
+            v,
+            ins_r,
+            ins_len,
+            r_sock_out + 0.04,
+            &layout,
+        )?;
+        ctx.dark_bodies.push(ins_body);
+
+        let sock_len = 2.85_f64.min((ins_len - 1.2).max(1.2));
+        let sock_orig = vec_add(origin, vec_scale(w, ins_front_s - sock_len - 0.15));
+        ctx.build_socket_sleeves(cid, sock_orig, u, v, r_sock_out, r_sock_bore, sock_len, &layout)?;
+    }
 
     // 4) 후면 백쉘 + 케이블 부트 (스트레이트 vs 90° 앵글 + 부트 각도 설정)
     // 참고: plug는 mating 방향(+w)이 패널/리셉터클을 향하고, 본체·백쉘·부트는 외향(-w)으로 연장됩니다.
@@ -1122,6 +1480,11 @@ fn build_plug(
         "shell_size": spec.size,
         "style": style_label,
         "gender": "plug",
+        "contact_gender": if is_male_pins { "pin" } else { "socket" },
+        "contact_size": cm.contact_size,
+        "pin_od_mm": cm.pin_od_mm,
+        "socket_bore_mm": cm.socket_bore_mm,
+        "socket_outer_mm": cm.socket_outer_mm,
         "pin_count": pin_count,
         "boot_angle_deg": if is_elbow90 { json!(boot_clock_deg) } else { Value::Null },
         "boot_bend_deg": if is_elbow90 { json!(boot_bend_deg) } else { Value::Null },
@@ -1493,6 +1856,11 @@ pub(crate) fn update_create_vg95234_dialog(values_str: &str) -> Result<String, P
                     patch.insert("connector_type".to_string(), json!({ "default": ct }));
                 }
             }
+            if let Some(cg) = rec.get("contact_gender").and_then(|v| v.as_str()) {
+                if matches!(cg, "auto" | "pin" | "socket") {
+                    patch.insert("contact_gender".to_string(), json!({ "default": cg }));
+                }
+            }
             if let Some(pc) = rec.get("pin_count").and_then(|v| v.as_u64()) {
                 patch.insert("pin_count".to_string(), json!({ "default": pc.clamp(1, 37) }));
             }
@@ -1623,8 +1991,24 @@ pub(crate) fn update_create_vg95234_dialog(values_str: &str) -> Result<String, P
     } else {
         "스트레이트".to_string()
     };
+    let pin_cnt_hk = vals.get("pin_count").and_then(|v| v.as_u64()).unwrap_or(7).clamp(1, 37) as usize;
+    let cg_hk = vals.get("contact_gender").and_then(|v| v.as_str()).unwrap_or("auto");
+    let r_cav_hk = (spec.barrel_od * 0.5 - (spec.barrel_od * 0.085).clamp(1.5, 3.0)).max(3.5);
+    let cm_hk = resolve_vg95234_contact_metrics(spec, pin_cnt_hk.min(19), r_cav_hk);
+    let is_pins_hk = resolve_vg95234_is_male_pins(ctype, cg_hk);
+    let contact_lbl = if ctype == "mated_pair" || ctype == "mated_pair_90" {
+        if is_pins_hk {
+            format!("플러그=수핀#{}(Ø{:.2}) + 리셉터클=암소켓(Ø{:.2})", cm_hk.contact_size, cm_hk.pin_od_mm, cm_hk.socket_bore_mm)
+        } else {
+            format!("플러그=암소켓#{}(Ø{:.2}) + 리셉터클=수핀(Ø{:.2})", cm_hk.contact_size, cm_hk.socket_bore_mm, cm_hk.pin_od_mm)
+        }
+    } else if is_pins_hk {
+        format!("수핀#{}(Ø{:.2}mm)", cm_hk.contact_size, cm_hk.pin_od_mm)
+    } else {
+        format!("암소켓#{}(내경Ø{:.2}mm)", cm_hk.contact_size, cm_hk.socket_bore_mm)
+    };
     let info = format!(
-        "VG95234 Shell {} · {type_lbl} · {style_lbl} | {loc_note} · {dir_note}",
+        "VG95234 Shell {} · {type_lbl} · {contact_lbl} · {style_lbl} | {loc_note} · {dir_note}",
         spec.size
     );
     patch.insert("selected_info".to_string(), json!({ "value": sanitize_dialog_text(&info, 280) }));
@@ -1634,6 +2018,11 @@ pub(crate) fn update_create_vg95234_dialog(values_str: &str) -> Result<String, P
 pub(crate) struct HarnessEndVgOutput {
     pub connector_id: String,
     pub shell_size: &'static str,
+    pub conn_kind: &'static str,
+    pub contact_gender: &'static str,
+    pub contact_size: &'static str,
+    #[allow(dead_code)]
+    pub pin_od_mm: f64,
     pub port_pt: [f64; 3],
     pub port_dir: [f64; 3],
     pub all_bodies: Vec<String>,
@@ -1643,7 +2032,8 @@ pub(crate) struct HarnessEndVgOutput {
 
 /// 케이블 라우팅(`auto-spline-harness`)의 시작단 또는 끝단에 VG95234 커넥터를 직접 생성·등록하고,
 /// 케이블이 자연스럽게 이어져 나올 고무 부트 출구(`port_pt`, `port_dir`)를 반환합니다.
-#[allow(clippy::too_many_arguments)]
+/// 기본 접점은 v1.36.0 기준 `plug = 수핀(pin)`, `receptacle_wall/receptacle = 암소켓(socket)`입니다.
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn build_vg95234_for_harness_end(
     end_tag: &str,
     run_id: u64,
@@ -1653,6 +2043,48 @@ pub(crate) fn build_vg95234_for_harness_end(
     is_angle90: bool,
     vg_conn_kind: &str,
     vg_shell_size: &str,
+    bundle_od_mm: f64,
+    wire_count: u32,
+    orient_preset: &str,
+    custom_angle_deg: f64,
+    boot_bend_deg: f64,
+    hide_sketches: bool,
+    in_preview: bool,
+) -> Result<HarnessEndVgOutput, PluginError> {
+    build_vg95234_for_harness_end_ex(
+        end_tag,
+        run_id,
+        origin,
+        outward_axis,
+        towards_pt,
+        is_angle90,
+        vg_conn_kind,
+        vg_shell_size,
+        "auto",
+        bundle_od_mm,
+        wire_count,
+        orient_preset,
+        custom_angle_deg,
+        boot_bend_deg,
+        hide_sketches,
+        in_preview,
+    )
+}
+
+/// 하우징(`vg_conn_kind`: `"plug"`/`"receptacle_wall"`/`"mated_pair"`)과
+/// 내부 접점(`contact_gender`: `"auto"`/`"pin"`/`"male"`/`"socket"`/`"female"`)을
+/// 완전히 분리해 VG95234 커넥터를 생성합니다.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_vg95234_for_harness_end_ex(
+    end_tag: &str,
+    run_id: u64,
+    origin: [f64; 3],
+    outward_axis: [f64; 3],
+    towards_pt: [f64; 3],
+    is_angle90: bool,
+    vg_conn_kind: &str,
+    vg_shell_size: &str,
+    contact_gender: &str,
     bundle_od_mm: f64,
     wire_count: u32,
     orient_preset: &str,
@@ -1748,6 +2180,10 @@ pub(crate) fn build_vg95234_for_harness_end(
         return Ok(HarnessEndVgOutput {
             connector_id: cid,
             shell_size: spec.size,
+            conn_kind: "plug",
+            contact_gender: "pin",
+            contact_size: "16",
+            pin_od_mm: 1.59,
             port_pt,
             port_dir,
             all_bodies: Vec::new(),
@@ -1756,14 +2192,19 @@ pub(crate) fn build_vg95234_for_harness_end(
         });
     }
 
+    let r_cav_est = (spec.barrel_od * 0.5 - (spec.barrel_od * 0.085).clamp(1.5, 3.0)).max(3.5);
+    let cm_meta = resolve_vg95234_contact_metrics(spec, (pin_cnt as usize).min(7), r_cav_est);
     let mut all_bodies = Vec::new();
     let mut owned_sketches = Vec::new();
     let mut owned_features = Vec::new();
-    let (final_cid, port_pt, port_dir) = if vg_conn_kind == "mated_pair" {
+    let (final_cid, eff_kind_lbl, eff_contact_lbl, port_pt, port_dir) = if vg_conn_kind == "mated_pair" {
         let j_id = format!("{cid}_J");
         let p_id = format!("{cid}_P");
+        // v1.36.0 기본: 플러그=수핀(true), 리셉터클=암소켓(false). contact_gender 명시 시 양쪽 상보 반전!
+        let plug_is_pins = resolve_vg95234_is_male_pins("plug", contact_gender);
+        let recp_is_pins = !plug_is_pins;
         let recp = build_receptacle(
-            &j_id, spec, false, false, 0.0, 90.0, origin, u, v, w, pin_cnt, 5, true,
+            &j_id, spec, false, false, 0.0, 90.0, origin, u, v, w, pin_cnt, 5, recp_is_pins,
             "olive_drab", 25.0, hide_sketches, false, false, false,
         )?;
         let overlap = (spec.mate_protrusion * 0.72).clamp(8.0, 16.0);
@@ -1771,7 +2212,7 @@ pub(crate) fn build_vg95234_for_harness_end(
         let plug = build_plug(
             &p_id, spec, is_angle90, boot_clock_deg, bend_deg,
             plug_mate_origin, u, vec_scale(v, -1.0), vec_scale(w, -1.0),
-            pin_cnt, 5, false, "olive_drab", 25.0, Some(&j_id),
+            pin_cnt, 5, plug_is_pins, "olive_drab", 25.0, Some(&j_id),
             hide_sketches, false, false, false,
         )?;
         save_port_pub(&j_id, recp.record.clone());
@@ -1790,11 +2231,13 @@ pub(crate) fn build_vg95234_for_harness_end(
         if let Some(arr) = plug.record.get("owned_features").and_then(|x| x.as_array()) {
             for f in arr.iter().filter_map(|x| x.as_u64()) { push_unique_u64(&mut owned_features, f); }
         }
-        (p_id, plug.port_pt, plug.port_dir)
-    } else if vg_conn_kind == "receptacle_wall" || vg_conn_kind == "receptacle" {
+        (p_id, "mated_pair", if plug_is_pins { "pin" } else { "socket" }, plug.port_pt, plug.port_dir)
+    } else if vg_conn_kind == "receptacle_wall" || vg_conn_kind == "receptacle" || vg_conn_kind == "receptacle_box" {
+        let with_bs = vg_conn_kind != "receptacle_box" || is_angle90;
+        let recp_is_pins = resolve_vg95234_is_male_pins("receptacle_wall", contact_gender);
         let recp = build_receptacle(
-            &cid, spec, true, is_angle90, boot_clock_deg, bend_deg,
-            origin, u, v, w, pin_cnt, 7, true, "olive_drab", 25.0,
+            &cid, spec, with_bs, is_angle90, boot_clock_deg, bend_deg,
+            origin, u, v, w, pin_cnt, 7, recp_is_pins, "olive_drab", 25.0,
             hide_sketches, false, false, false,
         )?;
         save_port_pub(&cid, recp.record.clone());
@@ -1805,13 +2248,14 @@ pub(crate) fn build_vg95234_for_harness_end(
         if let Some(arr) = recp.record.get("owned_features").and_then(|x| x.as_array()) {
             for f in arr.iter().filter_map(|x| x.as_u64()) { push_unique_u64(&mut owned_features, f); }
         }
-        (cid, recp.port_pt, recp.port_dir)
+        (cid, "receptacle_wall", if recp_is_pins { "pin" } else { "socket" }, recp.port_pt, recp.port_dir)
     } else {
-        // 기본: 바요넷 플러그 (선택 면 법선 +w 바깥쪽으로 돌출)
+        // 기본: 바요넷 플러그 (선택 면 법선 +w 바깥쪽으로 돌출, 기본 내부 접점 = 수핀!)
+        let plug_is_pins = resolve_vg95234_is_male_pins("plug", contact_gender);
         let plug = build_plug(
             &cid, spec, is_angle90, boot_clock_deg, bend_deg,
             origin, u, vec_scale(v, -1.0), vec_scale(w, -1.0),
-            pin_cnt, 7, false, "olive_drab", 25.0, None,
+            pin_cnt, 7, plug_is_pins, "olive_drab", 25.0, None,
             hide_sketches, false, false, false,
         )?;
         save_port_pub(&cid, plug.record.clone());
@@ -1822,12 +2266,16 @@ pub(crate) fn build_vg95234_for_harness_end(
         if let Some(arr) = plug.record.get("owned_features").and_then(|x| x.as_array()) {
             for f in arr.iter().filter_map(|x| x.as_u64()) { push_unique_u64(&mut owned_features, f); }
         }
-        (cid, plug.port_pt, plug.port_dir)
+        (cid, "plug", if plug_is_pins { "pin" } else { "socket" }, plug.port_pt, plug.port_dir)
     };
 
     Ok(HarnessEndVgOutput {
         connector_id: final_cid,
         shell_size: spec.size,
+        conn_kind: eff_kind_lbl,
+        contact_gender: eff_contact_lbl,
+        contact_size: cm_meta.contact_size,
+        pin_od_mm: cm_meta.pin_od_mm,
         port_pt,
         port_dir,
         all_bodies,
@@ -1857,6 +2305,8 @@ pub(crate) fn build_vg95234_visual_only(
     let spec = find_vg95234_shell(shell_key);
     let (u, v, w) = make_frame(cable_exit_dir);
     let pin_cnt = wire_count.clamp(1, 37);
+    let r_cav_est = (spec.barrel_od * 0.5 - (spec.barrel_od * 0.085).clamp(1.5, 3.0)).max(3.5);
+    let cm_meta = resolve_vg95234_contact_metrics(spec, (pin_cnt as usize).min(max_visual_pins), r_cav_est);
     let plug = build_plug(
         cid,
         spec,
@@ -1869,7 +2319,7 @@ pub(crate) fn build_vg95234_visual_only(
         vec_scale(w, -1.0),
         pin_cnt,
         max_visual_pins,
-        false,
+        true,
         "olive_drab",
         18.0,
         None,
@@ -1889,6 +2339,10 @@ pub(crate) fn build_vg95234_visual_only(
     Ok(HarnessEndVgOutput {
         connector_id: cid.to_string(),
         shell_size: spec.size,
+        conn_kind: "plug",
+        contact_gender: "pin",
+        contact_size: cm_meta.contact_size,
+        pin_od_mm: cm_meta.pin_od_mm,
         port_pt: plug.port_pt,
         port_dir: plug.port_dir,
         all_bodies: plug.all_bodies,
@@ -2087,6 +2541,8 @@ pub(crate) fn execute_create_vg95234(params: &str) -> Result<String, PluginError
         } else {
             format!("{base_id}_P")
         };
+        let plug_is_pins = resolve_vg95234_is_male_pins("plug", &p.contact_gender);
+        let recp_is_pins = !plug_is_pins;
         let recp = build_receptacle(
             &j_id,
             spec,
@@ -2100,7 +2556,7 @@ pub(crate) fn execute_create_vg95234(params: &str) -> Result<String, PluginError
             w,
             p.pin_count,
             7, // 결합 세트는 호스트 호출 절감을 위해 대표 최대 7핀
-            p.contact_gender != "socket",
+            recp_is_pins,
             &p.finish,
             p.default_stub_mm,
             p.hide_helper_sketches,
@@ -2127,7 +2583,7 @@ pub(crate) fn execute_create_vg95234(params: &str) -> Result<String, PluginError
             plug_w,
             p.pin_count,
             7,
-            p.contact_gender == "pin",
+            plug_is_pins,
             &p.finish,
             p.default_stub_mm,
             Some(&j_id),
@@ -2145,6 +2601,7 @@ pub(crate) fn execute_create_vg95234(params: &str) -> Result<String, PluginError
             base_id.to_string()
         };
         let with_bs = matches!(p.connector_type.as_str(), "receptacle_wall" | "style_b_receptacle") || is_angle90;
+        let recp_is_pins = resolve_vg95234_is_male_pins("receptacle_wall", &p.contact_gender);
         let recp = build_receptacle(
             &cid,
             spec,
@@ -2158,7 +2615,7 @@ pub(crate) fn execute_create_vg95234(params: &str) -> Result<String, PluginError
             w,
             p.pin_count,
             19,
-            p.contact_gender != "socket",
+            recp_is_pins,
             &p.finish,
             p.default_stub_mm,
             p.hide_helper_sketches,
@@ -2178,6 +2635,7 @@ pub(crate) fn execute_create_vg95234(params: &str) -> Result<String, PluginError
         let plug_w = vec_scale(w, -1.0);
         let plug_u = u;
         let plug_v = vec_scale(v, -1.0);
+        let plug_is_pins = resolve_vg95234_is_male_pins("plug", &p.contact_gender);
         let plug = build_plug(
             &cid,
             spec,
@@ -2190,7 +2648,7 @@ pub(crate) fn execute_create_vg95234(params: &str) -> Result<String, PluginError
             plug_w,
             p.pin_count,
             19,
-            p.contact_gender == "pin",
+            plug_is_pins,
             &p.finish,
             p.default_stub_mm,
             None,

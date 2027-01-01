@@ -164,7 +164,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.35.1");
+        assert_eq!(manifest["version"], "1.36.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -17098,6 +17098,254 @@ mod tests {
             },
         );
         assert!(res.is_ok(), "v1.35.1 route edit auto-sync/preview test failed: {res:?}");
+    }
+
+    #[test]
+    fn test_v1360_vg95234_real_contacts_defaults_separation_and_edit_rebuild() {
+        use crate::vg95234_builder::{
+            build_vg95234_for_harness_end_ex, find_vg95234_shell, resolve_vg95234_contact_metrics,
+            resolve_vg95234_is_male_pins,
+        };
+
+        // 1) Default contact gender rules: bayonet plug = male pin, wall receptacle = female socket
+        assert!(resolve_vg95234_is_male_pins("plug", "auto"));
+        assert!(!resolve_vg95234_is_male_pins("receptacle_wall", "auto"));
+        assert!(!resolve_vg95234_is_male_pins("receptacle", "auto"));
+        assert!(!resolve_vg95234_is_male_pins("receptacle_box", "auto"));
+        // Explicit overrides work in both directions
+        assert!(!resolve_vg95234_is_male_pins("plug", "female"));
+        assert!(!resolve_vg95234_is_male_pins("plug", "socket"));
+        assert!(resolve_vg95234_is_male_pins("receptacle_wall", "male"));
+        assert!(resolve_vg95234_is_male_pins("receptacle_wall", "pin"));
+
+        // 2) Real-world MIL-DTL-5015 / VG95234 contact diameters
+        let s18 = find_vg95234_shell("18");
+        let r18 = s18.barrel_od * 0.5 - (s18.barrel_od * 0.085).clamp(1.5, 3.0);
+        let cm_18_7 = resolve_vg95234_contact_metrics(s18, 7, r18);
+        assert_eq!(cm_18_7.contact_size, "16");
+        assert!((cm_18_7.pin_od_mm - 1.59).abs() < 1e-3);
+        assert!(cm_18_7.socket_bore_mm > cm_18_7.pin_od_mm);
+        assert!(cm_18_7.socket_outer_mm > cm_18_7.socket_bore_mm);
+
+        let cm_18_4 = resolve_vg95234_contact_metrics(s18, 4, r18);
+        assert_eq!(cm_18_4.contact_size, "12");
+        assert!((cm_18_4.pin_od_mm - 2.39).abs() < 1e-3);
+
+        let s20 = find_vg95234_shell("20");
+        let r20 = s20.barrel_od * 0.5 - (s20.barrel_od * 0.085).clamp(1.5, 3.0);
+        let cm_20_2 = resolve_vg95234_contact_metrics(s20, 2, r20);
+        assert_eq!(cm_20_2.contact_size, "8");
+        assert!((cm_20_2.pin_od_mm - 3.61).abs() < 1e-3);
+
+        let s28 = find_vg95234_shell("28");
+        let r28 = s28.barrel_od * 0.5 - (s28.barrel_od * 0.085).clamp(1.5, 3.0);
+        let cm_28_1 = resolve_vg95234_contact_metrics(s28, 1, r28);
+        assert_eq!(cm_28_1.contact_size, "0");
+        assert!((cm_28_1.pin_od_mm - 9.07).abs() < 1e-3);
+
+        let s10 = find_vg95234_shell("10SL");
+        let r10 = s10.barrel_od * 0.5 - (s10.barrel_od * 0.085).clamp(1.5, 3.0);
+        let cm_10_7 = resolve_vg95234_contact_metrics(s10, 7, r10);
+        assert_eq!(cm_10_7.contact_size, "20");
+        assert!((cm_10_7.pin_od_mm - 1.02).abs() < 1e-3);
+
+        // 3) Legacy housing inference helper
+        assert_eq!(
+            crate::harness_mod::infer_saved_vg_conn_kind(&json!({ "vg_start_bodies": ["VG95234_S_Flange"] })),
+            "receptacle_wall"
+        );
+        assert_eq!(
+            crate::harness_mod::infer_saved_vg_conn_kind(&json!({ "vg_start_bodies": ["VG95234_S_Flange", "VG95234_P_Coupling"] })),
+            "mated_pair"
+        );
+        assert_eq!(
+            crate::harness_mod::infer_saved_vg_conn_kind(&json!({ "vg_start_bodies": ["VG95234_S_Coupling"] })),
+            "plug"
+        );
+
+        // 4) Build combinations: default plug(pin), default receptacle(socket), plug+socket, receptacle+pin, mated_pair(auto)
+        let store: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({ "document": { "connectors": {}, "harnesses": {} } })));
+        let pipe_diams: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let seq = Rc::new(RefCell::new(10u64));
+        let st_c = store.clone();
+        let pd_c = pipe_diams.clone();
+        let sq_c = seq.clone();
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                let id = {
+                    let mut s = sq_c.borrow_mut();
+                    *s += 1;
+                    *s
+                };
+                match cmd {
+                    "storage.get" => Ok(st_c.borrow().to_string()),
+                    "storage.patch" => {
+                        fn deep_merge(dst: &mut Value, src: &Value) {
+                            if let (Some(dm), Some(sm)) = (dst.as_object_mut(), src.as_object()) {
+                                for (k, val) in sm {
+                                    if val.is_null() {
+                                        dm.remove(k);
+                                    } else if val.is_object() {
+                                        let entry = dm.entry(k.clone()).or_insert_with(|| json!({}));
+                                        if !entry.is_object() {
+                                            *entry = json!({});
+                                        }
+                                        deep_merge(entry, val);
+                                    } else {
+                                        dm.insert(k.clone(), val.clone());
+                                    }
+                                }
+                            } else {
+                                *dst = src.clone();
+                            }
+                        }
+                        if let Some(patch) = v.get("patch").or_else(|| v.get("set")) {
+                            let mut d = st_c.borrow_mut();
+                            deep_merge(&mut d["document"], patch);
+                        }
+                        Ok("{}".to_string())
+                    }
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    "sketch.create" | "sketch.create3d" => Ok(json!({ "sketch": id }).to_string()),
+                    "sketch.line3d" => Ok(json!({ "curves": [format!("c{id}")] }).to_string()),
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" => {
+                        let bn = v["body_name"].as_str().unwrap_or("").to_string();
+                        let dm = v["diameter"].as_str().unwrap_or("").to_string();
+                        pd_c.borrow_mut().push((bn.clone(), dm));
+                        Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
+                    }
+                    "solid.extrude" | "solid.revolve" => {
+                        let bn = v["body_name"].as_str().unwrap_or("").to_string();
+                        Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
+                    }
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                // a) Default plug => male pins (#16, 1.59mm)
+                let plug_def = build_vg95234_for_harness_end_ex(
+                    "S1", 1, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 200.0],
+                    false, "plug", "18", "auto", 10.0, 7, "auto", 0.0, 90.0, true, false,
+                )?;
+                assert_eq!(plug_def.conn_kind, "plug");
+                assert_eq!(plug_def.contact_gender, "pin");
+                assert_eq!(plug_def.contact_size, "16");
+                assert!((plug_def.pin_od_mm - 1.59).abs() < 1e-3);
+                assert!(plug_def.all_bodies.iter().any(|b| b.contains("_Pin1")));
+                assert!(pipe_diams.borrow().iter().any(|(b, d)| b.contains("S1_Pin1") && d.contains("1.59")));
+
+                // b) Default wall receptacle => female socket holes
+                let recp_def = build_vg95234_for_harness_end_ex(
+                    "S2", 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 200.0],
+                    false, "receptacle_wall", "18", "auto", 10.0, 7, "auto", 0.0, 90.0, true, false,
+                )?;
+                assert_eq!(recp_def.conn_kind, "receptacle_wall");
+                assert_eq!(recp_def.contact_gender, "socket");
+                assert!(recp_def.all_bodies.iter().any(|b| b.contains("_Flange")));
+                assert!(recp_def.all_bodies.iter().any(|b| b.contains("_Socket1")));
+                assert!(!recp_def.all_bodies.iter().any(|b| b.contains("_Pin1")));
+
+                // c) Explicit reverse: wall receptacle + male pin
+                let recp_pin = build_vg95234_for_harness_end_ex(
+                    "S3", 3, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 200.0],
+                    false, "receptacle_wall", "18", "male", 10.0, 4, "auto", 0.0, 90.0, true, false,
+                )?;
+                assert_eq!(recp_pin.conn_kind, "receptacle_wall");
+                assert_eq!(recp_pin.contact_gender, "pin");
+                assert_eq!(recp_pin.contact_size, "12");
+                assert!(recp_pin.all_bodies.iter().any(|b| b.contains("_Flange")));
+                assert!(recp_pin.all_bodies.iter().any(|b| b.contains("_Pin1")));
+
+                // d) Explicit reverse: bayonet plug + female socket
+                let plug_sock = build_vg95234_for_harness_end_ex(
+                    "S4", 4, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 200.0],
+                    false, "plug", "18", "female", 10.0, 7, "auto", 0.0, 90.0, true, false,
+                )?;
+                assert_eq!(plug_sock.conn_kind, "plug");
+                assert_eq!(plug_sock.contact_gender, "socket");
+                assert!(plug_sock.all_bodies.iter().any(|b| b.contains("_Coupling")));
+                assert!(plug_sock.all_bodies.iter().any(|b| b.contains("_Socket1")));
+
+                // e) Mated pair (auto) => plug = pin, receptacle = socket
+                let pair_out = build_vg95234_for_harness_end_ex(
+                    "S5", 5, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 200.0],
+                    false, "mated_pair", "18", "auto", 10.0, 7, "auto", 0.0, 90.0, true, false,
+                )?;
+                assert_eq!(pair_out.conn_kind, "mated_pair");
+                assert_eq!(pair_out.contact_gender, "pin");
+                {
+                    let sb = store.borrow();
+                    let saved_j = &sb["document"]["connectors"]["VG_R5_S5_J"];
+                    let saved_p = &sb["document"]["connectors"]["VG_R5_S5_P"];
+                    assert_eq!(saved_j["contact_gender"], json!("socket"));
+                    assert_eq!(saved_p["contact_gender"], json!("pin"));
+                }
+
+                // f) edit-harness dialog preloads vg_conn_kind & rebuilds plug -> receptacle_wall + male pins
+                store.borrow_mut()["document"]["harnesses"]["H_VG"] = json!({
+                    "harness_id": "H_VG",
+                    "route_kind": "auto_spline_3d",
+                    "base_waypoints": [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [200.0, 0.0, 0.0]],
+                    "spline_points": [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [200.0, 0.0, 0.0]],
+                    "wire_spec": "kiv_1.5sq",
+                    "wire_count": 4,
+                    "bundle_od_mm": 8.0,
+                    "single_core_od_mm": 3.0,
+                    "terminal_finish": "vg95234_straight",
+                    "terminal_end_finish": "none",
+                    "vg_conn_kind": "plug",
+                    "vg_shell_size": "18",
+                    "vg95234_start_shell": "18",
+                    "vg95234_start_kind": "plug",
+                    "vg95234_start_contact": "pin",
+                    "start_conn_gender": "auto",
+                    "start_mount_point": [0.0, 0.0, 0.0],
+                    "start_face_normal": [1.0, 0.0, 0.0],
+                    "all_bodies": ["VG95234_VG_R1_S_Coupling", "H_VG_Body"],
+                    "vg_start_bodies": ["VG95234_VG_R1_S_Coupling"],
+                    "body": "H_VG_Body"
+                });
+                let hook_patch: Value = serde_json::from_str(&update_dialog_fields(
+                    "edit-harness",
+                    &json!({ "harness_id": "H_VG" }).to_string(),
+                )?).unwrap();
+                assert_eq!(hook_patch["vg_conn_kind"]["value"], json!("plug"));
+
+                let edit_out: Value = serde_json::from_str(&execute_entry(
+                    "edit-harness",
+                    &json!({
+                        "harness_id": "H_VG",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 4,
+                        "terminal_finish": "vg95234_straight",
+                        "terminal_end_finish": "none",
+                        "vg_conn_kind": "receptacle_wall",
+                        "vg_shell_size": "20",
+                        "start_conn_gender": "male"
+                    }).to_string(),
+                )?).unwrap();
+                assert_eq!(edit_out["status"], json!("ok"));
+                let updated = &store.borrow()["document"]["harnesses"]["H_VG"];
+                assert_eq!(updated["vg_conn_kind"], json!("receptacle_wall"));
+                assert_eq!(updated["vg95234_start_kind"], json!("receptacle_wall"));
+                assert_eq!(updated["vg95234_start_contact"], json!("pin"));
+                assert_eq!(updated["vg95234_start_shell"], json!("20"));
+                assert_eq!(updated["vg95234_start_contact_size"], json!("12"));
+                let vg_b = updated["vg_start_bodies"].as_array().unwrap();
+                assert!(vg_b.iter().any(|b| b.as_str().unwrap_or("").contains("_Flange")));
+                assert!(vg_b.iter().any(|b| b.as_str().unwrap_or("").contains("_Pin1")));
+
+                // g) Also verify plugin.json labels clearly reflect new defaults
+                let pj: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+                let ao_txt = pj["$defs"]["aO"].to_string();
+                assert!(ao_txt.contains("수핀 P") && ao_txt.contains("암소켓 S"), "aO labels must reflect defaults: {ao_txt}");
+                Ok::<(), PluginError>(())
+            },
+        );
+        assert!(res.is_ok(), "v1.36.0 VG95234 test failed: {res:?}");
     }
 }
 #[cfg(test)]

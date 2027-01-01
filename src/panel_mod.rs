@@ -1528,6 +1528,7 @@ const QUICK_EDIT_PRESERVED_KEYS: &[&str] = &[
     "end_flip_face",
     "twin_polarized_no_jacket",
     "auto_bend_radius",
+    "vg_conn_kind",
     "vg_shell_size",
 ];
 
