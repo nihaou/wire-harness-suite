@@ -7934,6 +7934,30 @@ pub(crate) fn drape_cable_with_gravity(
         );
         if lifted > 0 {
             contact_events += lifted;
+            // v1.26.0: 아치 상승 보정 후에도 솔리드 장애물(보스·플랜지 등) 안으로 파고든 노드가 있으면 즉시 표면 바깥으로 재투영!
+            let post_pts: Vec<[f64; 3]> = nodes[1..(nodes.len() - 1)].to_vec();
+            if !post_pts.is_empty() && !obstacle_bodies.is_empty() {
+                let (post_hits, _) = query_min_distance_across_bodies(
+                    &obstacle_bodies,
+                    &post_pts,
+                    &mut dist_unsupported,
+                    &mut mesh_skip,
+                    contact_r,
+                );
+                for (k, hit) in post_hits.iter().enumerate() {
+                    if hit.min_dist.is_finite() && hit.min_dist < contact_r {
+                        let idx = k + 1;
+                        let n_out = if hit.exact_distance && hit.min_dist > 1e-4 {
+                            vec_norm(vec_sub(nodes[idx], hit.closest)).unwrap_or(up_hat)
+                        } else if hit.exact_distance && hit.min_dist < -1e-4 {
+                            vec_norm(vec_sub(hit.closest, nodes[idx])).unwrap_or(up_hat)
+                        } else {
+                            up_hat
+                        };
+                        nodes[idx] = vec_add(hit.closest, vec_scale(n_out, contact_r));
+                    }
+                }
+            }
             log_msg(
                 Level::Info,
                 &format!(

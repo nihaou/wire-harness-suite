@@ -2901,26 +2901,52 @@ fn execute_planned_lugs(
                     custom_seed = Some([cx, cy]);
                 }
             } else if lug.is_fork {
-                let front_x = ro * 1.05;
-                let slot_back = -(ri * 0.90);
-                run_cmd(
-                    "sketch.line",
-                    json!({
-                        "points": [
-                            [x_neck, -wn],
-                            [-ro * 0.45, -ro],
-                            [front_x, -ro],
-                            [front_x, -ri],
-                            [slot_back, -ri],
-                            [slot_back, ri],
-                            [front_x, ri],
-                            [front_x, ro],
-                            [-ro * 0.45, ro],
-                            [x_neck, wn]
-                        ],
-                        "closed": true
-                    }),
-                )?;
+                // v1.26.0: 실물 전오 JOY 프레스 Y단자 윤곽 — 테이퍼 어깨 곡선 + 반원 포크 팁(2곳) + 반원 U자 볼트 홈
+                let front_x = ro * 1.08;
+                let tip_r = (0.5 * (ro - ri)).max(0.25);
+                let tip_cx = (front_x - tip_r).max(ri * 0.15);
+                let mut poly: Vec<Value> = Vec::with_capacity(36);
+                let qbez = |p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], t: f64| -> [f64; 2] {
+                    let u = 1.0 - t;
+                    [
+                        u * u * p0[0] + 2.0 * u * t * p1[0] + t * t * p2[0],
+                        u * u * p0[1] + 2.0 * u * t * p1[1] + t * t * p2[1],
+                    ]
+                };
+                // 1) 목 후단 하부 → 하단 어깨 곡선 → 하단 외곽 직선
+                let b0 = [x_neck, -wn];
+                let b1 = [-ro * 0.55, -ro * 0.90];
+                let b2 = [-ro * 0.10, -ro];
+                for k in 0..=4 {
+                    let p = qbez(b0, b1, b2, (k as f64) / 4.0);
+                    poly.push(json!(p));
+                }
+                // 2) 하단 포크 팁 반원 라운드 (-90° → +90°)
+                let bot_cy = -ro + tip_r;
+                for k in 0..=6 {
+                    let a = (-90.0 + 180.0 * (k as f64) / 6.0).to_radians();
+                    poly.push(json!([tip_cx + tip_r * a.cos(), bot_cy + tip_r * a.sin()]));
+                }
+                // 3) 반원 U자 안쪽 볼트 홈 (-90° → -270° 시계 방향: 뒤로 돌아 올라감)
+                for k in 0..=8 {
+                    let a = (-90.0 - 180.0 * (k as f64) / 8.0).to_radians();
+                    poly.push(json!([ri * a.cos(), ri * a.sin()]));
+                }
+                // 4) 상단 포크 팁 반원 라운드 (-90° → +90°)
+                let top_cy = ro - tip_r;
+                for k in 0..=6 {
+                    let a = (-90.0 + 180.0 * (k as f64) / 6.0).to_radians();
+                    poly.push(json!([tip_cx + tip_r * a.cos(), top_cy + tip_r * a.sin()]));
+                }
+                // 5) 상단 어깨 곡선 → 목 후단 상부
+                let t0 = [-ro * 0.10, ro];
+                let t1 = [-ro * 0.55, ro * 0.90];
+                let t2 = [x_neck, wn];
+                for k in 0..=4 {
+                    let p = qbez(t0, t1, t2, (k as f64) / 4.0);
+                    poly.push(json!(p));
+                }
+                run_cmd("sketch.line", json!({ "points": poly, "closed": true }))?;
             } else {
                 // 실물 전오 JOR 일체형 키홀/팜 윤곽: 원형 링 외곽(-115°..+115° 20분할 원호) + 테이퍼 평탄 목(Neck)
                 let arc_steps = 20usize;

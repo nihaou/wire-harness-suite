@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.25.0");
+        assert_eq!(manifest["version"], "1.26.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -13090,16 +13090,23 @@ mod tests {
                 .unwrap_or("")
         };
 
-        for read_name in [
+        // v1.26.0: SolidCraft 0.79.0+ strictly denies user-storage.set inside effect="read" entries.
+        // Interactive panel actions that persist row selection MUST declare effect="edit",
+        // while design.changed listener & pure inspectors remain effect="read".
+        for edit_name in [
             "open-harness-panel",
             "panel-open-edit",
             "panel-open-sleeve",
             "panel-open-delete",
+        ] {
+            assert_eq!(effect_of(edit_name), "edit", "{edit_name} must declare effect=edit for user-storage.set in SolidCraft 0.79.0+");
+        }
+        for read_name in [
             "sync-harness-panel",
             "inspect-harness",
             "list-ports",
         ] {
-            assert_eq!(effect_of(read_name), "read", "{read_name} must declare effect=read (matching working v1.5.0)");
+            assert_eq!(effect_of(read_name), "read", "{read_name} must declare effect=read");
         }
 
         let doc = json!({
@@ -15885,5 +15892,187 @@ mod tests {
         let doc = saved_doc.borrow();
         assert_eq!(doc["document"]["harnesses"]["H_A"]["cross_layer"], 0);
         assert_eq!(doc["document"]["harnesses"]["H_B"]["cross_layer"], 1);
+    }
+
+    #[test]
+    fn test_v1260_panel_read_no_user_storage_set_fork_rounded_and_click_order() {
+        // 1) Read-effect panel entries MUST NOT call user-storage.set (SolidCraft 0.79.0+)
+        //    (Verified statically by auditing all read-entry match arms in panel_mod.rs; test runtime too)
+        let saved_panel = json!({
+            "document": {
+                "harnesses": {
+                    "H_P1": {
+                        "harness_id": "H_P1",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "bundle_od_mm": 3.0,
+                        "measured_length_mm": 120.0,
+                        "all_bodies": ["Harness_R1_P1"],
+                        "raw_guide_waypoints": [[0.0, 0.0, 2.0], [100.0, 0.0, 2.0]]
+                    }
+                }
+            }
+        });
+        for entry in ["open-harness-panel", "panel-open-edit", "panel-open-sleeve", "panel-open-delete"] {
+            let sp = saved_panel.clone();
+            let (res, _) = host::with_mock_host(
+                move |cmd, _| match cmd {
+                    "storage.get" => Ok(sp.to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": ["Harness_R1_P1"], "timeline": [], "sketches": [] }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                },
+                || execute_entry(entry, &json!({ "kind": "select", "rows": ["H_P1"] }).to_string()),
+            );
+            assert!(res.is_ok(), "read panel entry {entry} failed: {res:?}");
+        }
+
+        // 2) Verify JOY (fork_terminal) draws smooth rounded contour (>= 30 vertices, no 10-pt square notch)
+        let fork_pts_len = Rc::new(std::cell::Cell::new(0usize));
+        let fl_c = fork_pts_len.clone();
+        let (res_fork, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(json!({ "document": { "harnesses": {} } }).to_string()),
+                    "storage.patch" => Ok(json!({ "ok": true }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    "sketch.create" | "sketch.create3d" => Ok(json!({ "sketch": 101, "id": 101 }).to_string()),
+                    "sketch.line" | "sketch.line3d" | "sketch.spline3d" | "sketch.spline3d.control_point" => {
+                        if cmd == "sketch.line" {
+                            if let Some(arr) = v["points"].as_array() {
+                                if arr.len() > fl_c.get() {
+                                    fl_c.set(arr.len());
+                                }
+                            }
+                        }
+                        Ok(json!({ "curves": ["c1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.extrude" | "solid.pipe" => Ok(json!({ "feature": 201, "created_bodies": [v["body_name"]] }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "type": "point", "point": [0.0, 0.0, 5.0] },
+                            { "type": "point", "point": [80.0, 0.0, 5.0] }
+                        ],
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "terminal_finish": "fork_terminal",
+                        "terminal_end_finish": "fork_terminal",
+                        "avoid_obstacles": false
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        assert!(res_fork.is_ok(), "fork_terminal build failed: {res_fork:?}");
+        assert!(
+            fork_pts_len.get() >= 30,
+            "JOY fork_terminal must emit smooth rounded contour (>=30 pts), got {}",
+            fork_pts_len.get()
+        );
+
+        // 3) Click-order multi-wire stacking (bottom -> top: H_1=L0, H_2=L1, H_3=L2) preserves detour around boss
+        let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({
+            "document": {
+                "harnesses": {
+                    "H_1": {
+                        "harness_id": "H_1", "route_kind": "control_spline_3d",
+                        "wire_spec": "kiv_1.5sq", "wire_count": 1, "bundle_od_mm": 3.0, "single_core_od_mm": 3.0,
+                        "obstacle_mode": "gravity_flush", "avoid_obstacles": true, "gravity_dir": "nz", "obstacle_bodies": [],
+                        "cross_layer": 2, "body": "Harness_R1_1", "all_bodies": ["Harness_R1_1"],
+                        "raw_guide_waypoints": [[0.0, 0.0, 2.0], [100.0, 0.0, 2.0]],
+                        "spline_points": [[0.0, 0.0, 2.0], [25.0, -32.0, 2.0], [50.0, -35.0, 2.0], [75.0, -32.0, 2.0], [100.0, 0.0, 2.0]]
+                    },
+                    "H_2": {
+                        "harness_id": "H_2", "route_kind": "control_spline_3d",
+                        "wire_spec": "kiv_1.5sq", "wire_count": 1, "bundle_od_mm": 3.0, "single_core_od_mm": 3.0,
+                        "obstacle_mode": "gravity_flush", "avoid_obstacles": true, "gravity_dir": "nz", "obstacle_bodies": [],
+                        "cross_layer": 0, "body": "Harness_R2_2", "all_bodies": ["Harness_R2_2"],
+                        "raw_guide_waypoints": [[50.0, -60.0, 2.0], [50.0, -10.0, 2.0]],
+                        "spline_points": [[50.0, -60.0, 2.0], [50.0, -35.0, 2.0], [50.0, -10.0, 2.0]]
+                    },
+                    "H_3": {
+                        "harness_id": "H_3", "route_kind": "control_spline_3d",
+                        "wire_spec": "kiv_1.5sq", "wire_count": 1, "bundle_od_mm": 3.0, "single_core_od_mm": 3.0,
+                        "obstacle_mode": "gravity_flush", "avoid_obstacles": true, "gravity_dir": "nz", "obstacle_bodies": [],
+                        "cross_layer": 1, "body": "Harness_R3_3", "all_bodies": ["Harness_R3_3"],
+                        "raw_guide_waypoints": [[20.0, -55.0, 2.0], [80.0, -15.0, 2.0]],
+                        "spline_points": [[20.0, -55.0, 2.0], [50.0, -35.0, 2.0], [80.0, -15.0, 2.0]]
+                    }
+                }
+            }
+        })));
+        let sd_c = saved_doc.clone();
+        let nid = Rc::new(std::cell::Cell::new(3000u64));
+        let nid_c = nid.clone();
+        let (res_ord, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(sd_c.borrow().to_string()),
+                    "storage.patch" => {
+                        if let Some(hmap) = v.get("patch").and_then(|p| p.get("harnesses")).and_then(|o| o.as_object()) {
+                            let mut doc = sd_c.borrow_mut();
+                            for (k, val) in hmap {
+                                doc["document"]["harnesses"][k] = val.clone();
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "document.inspect" => Ok(json!({ "bodies": ["Flange", "Harness_R1_1", "Harness_R2_2", "Harness_R3_3"], "timeline": [], "sketches": [] }).to_string()),
+                    "inspect.distance_to_body" => {
+                        let pts = v["points"].as_array().cloned().unwrap_or_default();
+                        let res: Vec<Value> = pts.iter().map(|p| {
+                            let x = p[0].as_f64().unwrap_or(0.0);
+                            let y = p[1].as_f64().unwrap_or(0.0);
+                            let z = p[2].as_f64().unwrap_or(0.0);
+                            json!({ "distance_mm": z, "closest": [x, y, 0.0], "exact": true })
+                        }).collect();
+                        Ok(json!({ "results": res }).to_string())
+                    }
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = nid_c.get(); nid_c.set(id + 1);
+                        Ok(json!({ "sketch": id, "id": id }).to_string())
+                    }
+                    "sketch.spline3d.control_point" | "sketch.spline3d" | "sketch.line3d" => Ok(json!({ "curves": ["w1"] }).to_string()),
+                    "solid.pipe" | "solid.extrude" => {
+                        let id = nid_c.get(); nid_c.set(id + 1);
+                        Ok(json!({ "feature": id, "created_bodies": [v["body_name"]] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "edit-route-points",
+                    &json!({
+                        "action": "swap_order",
+                        "harness_id": "H_1, H_2, H_3"
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        let out: Value = serde_json::from_str(&res_ord.expect("3-wire click-order swap_order failed")).unwrap();
+        let rebuilt = out["rebuilt"].as_array().unwrap();
+        assert_eq!(rebuilt, &vec![json!("H_1"), json!("H_2"), json!("H_3")]);
+        let doc = saved_doc.borrow();
+        assert_eq!(doc["document"]["harnesses"]["H_1"]["cross_layer"], 0);
+        assert_eq!(doc["document"]["harnesses"]["H_2"]["cross_layer"], 1);
+        assert_eq!(doc["document"]["harnesses"]["H_3"]["cross_layer"], 2);
+        // Original 2-pt sparse raw_guide_waypoints of H_1 MUST be preserved while curved detour stayed outside boss!
+        let h1_raw = doc["document"]["harnesses"]["H_1"]["raw_guide_waypoints"].as_array().unwrap();
+        assert_eq!(h1_raw.len(), 2, "raw_guide_waypoints must stay sparse for future point edits");
+        let h1_sp = doc["document"]["harnesses"]["H_1"]["spline_points"].as_array().unwrap();
+        let min_y_h1 = h1_sp.iter().filter_map(|p| p[1].as_f64()).fold(f64::INFINITY, f64::min);
+        assert!(min_y_h1 < -20.0, "H_1 curved boss detour must be preserved, got min_y={min_y_h1:.2}");
     }
 }

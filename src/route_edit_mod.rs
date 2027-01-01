@@ -1835,9 +1835,13 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
         let msg = if ids.len() >= 2 {
             let desc: Vec<String> = multi
                 .iter()
-                .map(|(id, rec)| format!("{id}(L{})", get_cross_layer(rec)))
+                .enumerate()
+                .map(|(i, (id, rec))| format!("{}) {id}(L{}→L{i})", i + 1, get_cross_layer(rec)))
                 .collect();
-            format!("겹침 순서 맞바꾸기 준비: {} → [실행] 시 아래 선 먼저 평탄화 후 위 선 아치!", desc.join(" ↔ "))
+            format!(
+                "클릭 순서대로 아래→위 적층: {} → [실행] 시 보스 회피 유지!",
+                desc.join(" → ")
+            )
         } else if ids.len() == 1 {
             let (id_a, rec_a) = &multi[0];
             let la = get_cross_layer(rec_a);
@@ -2407,59 +2411,11 @@ fn handle_swap_order(
 
     let mut targets: Vec<(String, i32, i32)> = Vec::new(); // (hid, old_layer, new_layer)
     if multi.len() >= 2 {
-        if multi.len() == 2 {
-            let (id_a, rec_a) = &multi[0];
-            let (id_b, rec_b) = &multi[1];
-            let la = get_cross_layer(rec_a);
-            let lb = get_cross_layer(rec_b);
-            let (new_la, new_lb) = if la != lb {
-                (lb, la)
-            } else {
-                let pts_a = record_route_pts_for_cross(rec_a);
-                let pts_b = record_route_pts_for_cross(rec_b);
-                let a_is_higher = if let Some((_, za, zb)) = closest_crossing_info(&pts_a, &pts_b) {
-                    if (za - zb).abs() > 0.05 {
-                        za > zb
-                    } else {
-                        id_a > id_b
-                    }
-                } else {
-                    let avg_a = pts_a.iter().map(|q| q[2]).sum::<f64>() / (pts_a.len().max(1) as f64);
-                    let avg_b = pts_b.iter().map(|q| q[2]).sum::<f64>() / (pts_b.len().max(1) as f64);
-                    if (avg_a - avg_b).abs() > 0.05 { avg_a > avg_b } else { id_a > id_b }
-                };
-                if a_is_higher {
-                    if la >= 10 { (9, 10) } else { (la, la + 1) }
-                } else if lb >= 10 {
-                    (10, 9)
-                } else {
-                    (la + 1, la)
-                }
-            };
-            targets.push((id_a.clone(), la, new_la));
-            targets.push((id_b.clone(), lb, new_lb));
-        } else {
-            // 3개 이상 선택: 고유 레이어를 부여한 뒤 순환(최하단 → 최상단)
-            let mut order: Vec<(String, i32, f64)> = multi
-                .iter()
-                .map(|(id, rec)| {
-                    let pts = record_route_pts_for_cross(rec);
-                    let avg_z = pts.iter().map(|q| q[2]).sum::<f64>() / (pts.len().max(1) as f64);
-                    (id.clone(), get_cross_layer(rec), avg_z)
-                })
-                .collect();
-            order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
-            let base = order[0].1.clamp(-10, 10 - (order.len() as i32));
-            let n = order.len();
-            for (i, (id, old_l, _)) in order.into_iter().enumerate() {
-                let new_l = if i == 0 {
-                    base + (n as i32 - 1)
-                } else {
-                    base + (i as i32 - 1)
-                }
-                .clamp(-10, 10);
-                targets.push((id, old_l, new_l));
-            }
+        // v1.26.0: 아래쪽에 배치할 전선부터 차례대로 클릭한 순서 그대로 L0(맨 아래) → L1 → L2 ... 부여!
+        for (idx, (id, rec)) in multi.iter().enumerate() {
+            let old_l = get_cross_layer(rec);
+            let new_l = (idx as i32).clamp(-10, 10);
+            targets.push((id.clone(), old_l, new_l));
         }
     } else {
         let (id_a, rec_a) = &multi[0];
@@ -2547,11 +2503,17 @@ fn handle_swap_order(
 
     for (idx, (hid, _old_l, new_l)) in targets.iter().enumerate() {
         let Some(old_rec) = map.get(hid).cloned() else { continue };
-        let pts = extract_sparse_guide_waypoints(&old_rec);
-        let pts = if pts.len() >= 2 { pts } else { extract_record_waypoints(&old_rec) };
-        if pts.len() < 2 {
+        // v1.26.0: 기존에 보스 바깥으로 잘 우회해 있던 spline_points를 보존해, 재계산 시 보스 내부로 직선 붕괴되는 것을 원천 차단!
+        let cur_pts = record_route_pts_for_cross(&old_rec);
+        if cur_pts.len() < 2 {
             continue;
         }
+        let orig_sparse = extract_sparse_guide_waypoints(&old_rec);
+        let pts = if cur_pts.len() > 14 {
+            decimate_waypoints_uniform(&cur_pts, 12)
+        } else {
+            cur_pts
+        };
         let kind = old_rec
             .get("route_kind")
             .and_then(|v| v.as_str())
@@ -2566,7 +2528,7 @@ fn handle_swap_order(
         };
         let rid = next_run_id;
         next_run_id += 1;
-        let res = rebuild_single_harness_route_ex(
+        let mut res = rebuild_single_harness_route_ex(
             hid,
             &old_rec,
             &pts,
@@ -2578,6 +2540,13 @@ fn handle_swap_order(
             &extra_excl,
             &lift_targets,
         )?;
+        // 원본 핵심 경유점(`raw_guide_waypoints` / `base_waypoints`)은 보존해 이후 점 추가/삭제 편의성 유지!
+        if orig_sparse.len() >= 2 && orig_sparse.len() <= 10 {
+            let orig_json = json!(orig_sparse);
+            res.new_rec["raw_guide_waypoints"] = orig_json.clone();
+            res.new_rec["base_waypoints"] = orig_json;
+            save_harness_record_inner(hid, res.new_rec.clone(), in_preview);
+        }
         est_calls_used += res.est_calls_spent;
         let new_primary = res.body.clone();
         if !new_primary.is_empty() {
@@ -3069,6 +3038,59 @@ fn rebuild_single_harness_route_ex(
         );
         if lifted > 0 {
             is_control_spline = pts.len() >= 3;
+        }
+        // v1.26.0: 아치 상승 직후 솔리드 장애물(보스·플랜지 등) 표면 재투영 — 모델링 내부 파고듦 0건 이중 보호!
+        if doc_snap.is_some() && pts.len() >= 3 {
+            let mut solid_bodies: Vec<String> = Vec::new();
+            if !saved_obs_bodies.is_empty() {
+                solid_bodies = saved_obs_bodies.clone();
+            } else if let Some(arr) = doc_snap.and_then(|d| d.get("bodies")).and_then(|v| v.as_array()) {
+                for item in arr {
+                    let bname = item.as_str().or_else(|| item.get("name").and_then(|v| v.as_str()));
+                    if let Some(bn) = bname {
+                        if bn.is_empty()
+                            || bn.starts_with("Harness_")
+                            || bn.starts_with("H_R")
+                            || bn.starts_with("Flat_")
+                            || bn.starts_with("WH_Marker")
+                            || extra_excl.contains(bn)
+                        {
+                            continue;
+                        }
+                        if !solid_bodies.iter().any(|x| x == bn) {
+                            solid_bodies.push(bn.to_string());
+                            if solid_bodies.len() >= 6 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !solid_bodies.is_empty() {
+                let contact_r = (bundle_od * 0.5 + saved_obs_clear.max(0.0)).max(0.5);
+                let probes: Vec<Value> = pts[1..(pts.len() - 1)].iter().map(|q| json!([q[0], q[1], q[2]])).collect();
+                for bn in &solid_bodies {
+                    if let Ok(resp) = run_cmd("inspect.distance_to_body", json!({ "body": bn, "points": probes })) {
+                        if let Some(dres) = resp.get("results").and_then(|r| r.as_array()) {
+                            for (k, item) in dres.iter().take(probes.len()).enumerate() {
+                                let d = item.get("distance_mm").and_then(|v| v.as_f64()).unwrap_or(f64::INFINITY);
+                                if d.is_finite() && d < contact_r {
+                                    let idx = k + 1;
+                                    let cl = item.get("closest").and_then(parse_vec3).unwrap_or(pts[idx]);
+                                    let n_out = if d > 1e-4 {
+                                        vec_norm_re(vec_sub(pts[idx], cl)).unwrap_or(up_hat)
+                                    } else if d < -1e-4 {
+                                        vec_norm_re(vec_sub(cl, pts[idx])).unwrap_or(up_hat)
+                                    } else {
+                                        up_hat
+                                    };
+                                    pts[idx] = vec_add(cl, vec_scale(n_out, contact_r));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
