@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.30.0");
+        assert_eq!(manifest["version"], "1.31.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -8897,15 +8897,13 @@ mod tests {
                 _ => Ok(json!({ "ok": true }).to_string()),
             },
             || {
-                // 1) design.changed -> sync-harness-panel detects moved edit_sketch & auto-opens edit-route-points ONCE
+                // 1) v1.31.0: sync-harness-panel stays strictly lightweight (< 1,000,000 listener fuel budget) —
+                //    NO sketch.inspect/forms_open polling inside design.changed listener; user clicks [반영/완료] directly.
                 let s1: Value = serde_json::from_str(&execute_entry("sync-harness-panel", "{}")?).unwrap();
-                assert_eq!(s1["auto_opened_apply"], json!(true));
-                let opened1 = host::take_mock_forms_opened();
-                assert_eq!(opened1.len(), 1);
-                assert_eq!(opened1[0].0, "edit-route-points");
-                assert!(opened1[0].1.contains("sync_all_sketches"));
+                assert_eq!(s1["auto_opened_apply"], json!(false));
+                assert!(host::take_mock_forms_opened().is_empty());
 
-                // Repeat identical design.changed -> debounced (no duplicate popup spam!)
+                // Repeat identical design.changed -> cache hit (no extra work!)
                 let s2: Value = serde_json::from_str(&execute_entry("sync-harness-panel", "{}")?).unwrap();
                 assert_eq!(s2["auto_opened_apply"], json!(false));
                 assert!(host::take_mock_forms_opened().is_empty());

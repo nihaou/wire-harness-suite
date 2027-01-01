@@ -4311,6 +4311,16 @@ fn handle_show_edit_sketch(
                             locked_lead_points_all.extend(fix_refs);
                         }
                     }
+                    // v1.31.0: 모든 중간 제어점(1..n-1)은 명시적으로 고정 해제해 드래그/M이동이 절대 막히지 않도록 보장!
+                    if n_cp >= 3 {
+                        let unfix_refs: Vec<String> = (1..(n_cp - 1))
+                            .map(|idx| format!("{wire_id}.{idx}"))
+                            .collect();
+                        let _ = run_cmd(
+                            "sketch.constraint.fix",
+                            json!({ "entities": unfix_refs, "fixed": false }),
+                        );
+                    }
                 }
             }
             let fin_res = run_cmd("sketch.finish", json!({}));

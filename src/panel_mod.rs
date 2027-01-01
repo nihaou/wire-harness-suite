@@ -239,12 +239,6 @@ pub fn panel_declaration() -> PanelDeclarations {
                                 enabled: bind_flag("/has_sel"),
                             },
                             PanelButton {
-                                label: "점 추가·삭제".to_string(),
-                                icon: None,
-                                entry: "edit-route-points".to_string(),
-                                enabled: bind_flag("/has_sel"),
-                            },
-                            PanelButton {
                                 label: "반영/완료".to_string(),
                                 icon: None,
                                 entry: "panel-drag-apply".to_string(),
@@ -390,6 +384,18 @@ pub fn panel_declaration() -> PanelDeclarations {
                                         "↺ 반시계 45°".to_string(),
                                         "↻ 시계 90°".to_string(),
                                         "↺ 반시계 90°".to_string(),
+                                    ],
+                                    on_change: quick_edit.clone(),
+                                },
+                                PanelField {
+                                    key: "open_tool".to_string(),
+                                    label: "경로 도구 열기".to_string(),
+                                    kind: PanelFieldKind::Choice,
+                                    choices: vec![
+                                        "선택".to_string(),
+                                        "점 추가·삭제".to_string(),
+                                        "단자 1클릭 조준".to_string(),
+                                        "겹침 순서(아래→위)".to_string(),
                                     ],
                                     on_change: quick_edit,
                                 },
@@ -646,12 +652,8 @@ struct PanelRow {
     raw_rec: Value,
 }
 
-fn load_storage_doc() -> Value {
-    let raw = match host::run_command("storage.get", "{}") {
-        Ok(r) => r,
-        Err(_) => return json!({}),
-    };
-    let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+fn parse_storage_doc(raw: &str) -> Value {
+    let parsed: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
     if let Some(d) = parsed.get("document").filter(|v| v.is_object()) {
         d.clone()
     } else if let Some(d) = parsed.get("data").filter(|v| v.is_object()) {
@@ -665,6 +667,14 @@ fn load_storage_doc() -> Value {
     } else {
         json!({})
     }
+}
+
+fn load_storage_doc() -> Value {
+    let raw = match host::run_command("storage.get", "{}") {
+        Ok(r) => r,
+        Err(_) => return json!({}),
+    };
+    parse_storage_doc(&raw)
 }
 
 fn finish_short_kr(f: &str) -> &'static str {
@@ -1020,6 +1030,10 @@ fn push_panel_data(rows: &[PanelRow], selected_hids: &[String]) -> Result<(), Pl
                 path: "/quick/boot_step".to_string(),
                 value: UiValue::Text("유지".to_string()),
             });
+            updates.push(UiDatum {
+                path: "/quick/open_tool".to_string(),
+                value: UiValue::Text("선택".to_string()),
+            });
         }
         None => {
             updates.push(UiDatum {
@@ -1077,6 +1091,10 @@ fn push_panel_data(rows: &[PanelRow], selected_hids: &[String]) -> Result<(), Pl
             updates.push(UiDatum {
                 path: "/quick/boot_step".to_string(),
                 value: UiValue::Text("유지".to_string()),
+            });
+            updates.push(UiDatum {
+                path: "/quick/open_tool".to_string(),
+                value: UiValue::Text("선택".to_string()),
             });
         }
     }
@@ -1261,105 +1279,45 @@ fn build_inline_edit_payload(hid: &str, rec: &Value, field_path: &str, new_val: 
 }
 
 pub fn execute_panel_entry(entry: &str, params: &str) -> Result<String, PluginError> {
+    // v1.31.0: sync-harness-panel은 SolidCraft 고정 1,000,000 fuel 제한 내에서 동작해야 하므로
+    // 원시 storage.get 문자열 FNV-1a 해시가 동일하면 즉시 조기 종료하고, sketch.inspect/forms_open을 생략!
+    if entry == "sync-harness-panel" {
+        thread_local! {
+            static LAST_SYNC_HASH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        let raw = match host::run_command("storage.get", "{}") {
+            Ok(r) => r,
+            Err(_) => return Ok(json!({ "ok": true, "panel": PANEL_ID, "skipped": true }).to_string()),
+        };
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in raw.bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        if h != 0 && LAST_SYNC_HASH.with(|c| c.get()) == h {
+            return Ok(json!({ "ok": true, "panel": PANEL_ID, "cached": true, "auto_opened_apply": false }).to_string());
+        }
+        let doc = parse_storage_doc(&raw);
+        let rows = collect_panel_rows(&doc);
+        let sel = resolve_target_selection(&[], &rows);
+        let _ = push_panel_data(&rows, &sel);
+        LAST_SYNC_HASH.with(|c| c.set(h));
+        return Ok(json!({
+            "ok": true,
+            "panel": PANEL_ID,
+            "count": rows.len(),
+            "auto_opened_apply": false,
+        })
+        .to_string());
+    }
+
     let (ev_kind, ev_path, ev_rows, ev_val) = resolve_event_context(params);
     let doc = load_storage_doc();
     let rows = collect_panel_rows(&doc);
 
     match entry {
         "sync-harness-panel" => {
-            // Read-only design.changed listener: NEVER write user-storage or call edit commands.
-            let sel = resolve_target_selection(&[], &rows);
-            let _ = push_panel_data(&rows, &sel);
-
-            // v1.3.3: 편집 스케치 제어점 이동 감지 시 1회 자동 팝업
-            // (forms_open이 성공했을 때만 디바운스 키를 저장해, 스케치 편집 중 일시 거부 시 완료 후 재시도!)
-            thread_local! {
-                static LAST_AUTO_POPUP_SIG: RefCell<String> = const { RefCell::new(String::new()) };
-                static LAST_POPUP_REFUSED_SIG: RefCell<String> = const { RefCell::new(String::new()) };
-            }
-            let mut popup_candidate: Option<(String, String)> = None;
-            let mut any_edit_sk = false;
-            for r in &rows {
-                let Some(sk) = r.raw_rec.get("edit_sketch").filter(|v| !v.is_null()) else {
-                    continue;
-                };
-                any_edit_sk = true;
-                if let Ok((cur_pts, _)) = crate::route_edit_mod::extract_sketch_3d_points_and_kind(sk) {
-                    let base_pts: Vec<[f64; 3]> = r
-                        .raw_rec
-                        .get("raw_guide_waypoints")
-                        .or_else(|| r.raw_rec.get("base_waypoints"))
-                        .or_else(|| r.raw_rec.get("spline_points"))
-                        .and_then(|v| v.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(crate::harness_mod::parse_vec3)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let moved = cur_pts.len() != base_pts.len()
-                        || cur_pts.iter().zip(base_pts.iter()).any(|(a, b)| {
-                            crate::harness_mod::dist3(*a, *b) > 0.15
-                        });
-                    if moved {
-                        let sig_parts: Vec<String> = cur_pts
-                            .iter()
-                            .map(|p| format!("{:.1},{:.1},{:.1}", p[0], p[1], p[2]))
-                            .collect();
-                        let sig = format!("{}:{}", r.id, sig_parts.join("|"));
-                        popup_candidate = Some((r.id.clone(), sig));
-                        break;
-                    }
-                }
-            }
-            let mut auto_opened = false;
-            if !any_edit_sk {
-                LAST_AUTO_POPUP_SIG.with(|c| c.borrow_mut().clear());
-                LAST_POPUP_REFUSED_SIG.with(|c| c.borrow_mut().clear());
-            } else if let Some((hid, sig)) = popup_candidate {
-                let already_opened = LAST_AUTO_POPUP_SIG.with(|c| *c.borrow() == sig);
-                if !already_opened {
-                    let payload = json!({
-                        "harness_id": hid,
-                        "action": "sync_all_sketches"
-                    })
-                    .to_string();
-                    match host::forms_open("edit-route-points", &payload) {
-                        Ok(()) => {
-                            LAST_AUTO_POPUP_SIG.with(|c| *c.borrow_mut() = sig);
-                            auto_opened = true;
-                        }
-                        Err(_) => {
-                            // 호스트가 백그라운드 리스너 팝업을 일시/정책상 제한한 경우:
-                            // LAST_AUTO_POPUP_SIG는 비워 두어 이후 완료 시 재시도하고, 중복 없이 1회 안내 로그 출력
-                            let should_log = LAST_POPUP_REFUSED_SIG.with(|c| {
-                                let mut prev = c.borrow_mut();
-                                if *prev != sig {
-                                    *prev = sig;
-                                    true
-                                } else {
-                                    false
-                                }
-                            });
-                            if should_log {
-                                host::log(
-                                    Level::Info,
-                                    &format!(
-                                        "[Harness-Panel] {hid} 경로 변경 감지! [하네스 관리] 패널의 [반영/완료] 버튼을 1회 클릭하면 팝업 없이 바로 재생성됩니다."
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(json!({
-                "ok": true,
-                "panel": PANEL_ID,
-                "count": rows.len(),
-                "auto_opened_apply": auto_opened,
-            })
-            .to_string())
+            Ok(json!({ "ok": true, "panel": PANEL_ID, "count": rows.len() }).to_string())
         }
         "open-harness-panel" => {
             let is_select = ev_kind == Some(UiEventKind::Select);
@@ -1465,6 +1423,35 @@ pub fn execute_panel_entry(entry: &str, params: &str) -> Result<String, PluginEr
                 let refreshed_rows = collect_panel_rows(&refreshed_doc);
                 let _ = push_panel_data(&refreshed_rows, &selected);
                 return Ok(json!({ "ok": true, "mode": "panel_layer_step", "harness_id": hid, "delta": delta, "result": res }).to_string());
+            }
+            if path_tail == "open_tool" {
+                let txt = match new_val { UiValue::Text(s) => s.as_str(), _ => "" };
+                let action = if txt.contains("점 추가") {
+                    "add_and_move"
+                } else if txt.contains("조준") {
+                    "aim_terminal_to_click"
+                } else if txt.contains("겹침") {
+                    "swap_order"
+                } else {
+                    return Ok(json!({ "ok": true, "mode": "open_tool_noop" }).to_string());
+                };
+                save_selected_hids(&selected);
+                let csv = selected.join(", ");
+                let open_params = json!({ "harness_id": csv, "action": action }).to_string();
+                let _ = push_panel_data(&rows, &selected);
+                let form_opened = match host::forms_open("edit-route-points", &open_params) {
+                    Ok(()) => true,
+                    Err(PluginError::Unsupported(_)) => false,
+                    Err(e) => return Err(e),
+                };
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "panel_open_route_tool",
+                    "action": action,
+                    "harness_id": csv,
+                    "form_opened": form_opened
+                })
+                .to_string());
             }
             if path_tail == "boot_end" {
                 let txt = match new_val { UiValue::Text(s) => s.as_str(), _ => "시작단" };
