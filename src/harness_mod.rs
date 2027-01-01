@@ -536,6 +536,8 @@ struct EditHarnessParams {
     #[serde(default)]
     start_term_angle_deg: f64,
     #[serde(default)]
+    start_drag_rotate: bool,
+    #[serde(default)]
     start_flip_face: bool,
     #[serde(default)]
     end_mount_face: Vec<Value>,
@@ -549,6 +551,8 @@ struct EditHarnessParams {
     twin_polarized_no_jacket: bool,
     #[serde(default)]
     end_term_angle_deg: f64,
+    #[serde(default)]
+    end_drag_rotate: bool,
     #[serde(default)]
     end_flip_face: bool,
     #[serde(default = "default_true")]
@@ -15804,8 +15808,9 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "end_term_offset_mm": new_e_off_mm,
         "start_exit_dir": saved_start_exit,
         "end_exit_dir": saved_end_exit,
-        "start_term_orient": p.start_term_orient,
-        "end_term_orient": p.end_term_orient,
+        "start_term_orient": eff_s_orient_vg,
+        "end_term_orient": eff_e_orient_vg,
+        "cross_layer": old_rec.get("cross_layer").and_then(|v| v.as_i64()).unwrap_or(0).clamp(-10, 10),
         "start_conn_gender": p.start_conn_gender,
         "end_conn_gender": p.end_conn_gender,
         "twin_polarized_no_jacket": p.twin_polarized_no_jacket,
@@ -15854,6 +15859,26 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "overall_status": overall_status
     });
     save_harness_record_inner(&hid, new_rec, in_preview);
+
+    // v1.27.2: 'M 회전링으로 드래그' 체크 시 확인 직후 부트 장착점에 3D 회전 화살표 가이드 자동 생성·선택!
+    let mut rot_guide_info: Option<Value> = None;
+    if !in_preview && (p.start_drag_rotate || p.end_drag_rotate) {
+        let rot_end = if p.end_drag_rotate && !p.start_drag_rotate {
+            "end"
+        } else {
+            "start"
+        };
+        if let Ok(rg_raw) = crate::route_edit_mod::execute_route_edit(
+            &json!({
+                "harness_id": hid,
+                "action": "rotate_boot_start",
+                "boot_rotate_end": rot_end
+            })
+            .to_string(),
+        ) {
+            rot_guide_info = serde_json::from_str(&rg_raw).ok();
+        }
+    }
 
     let final_est_min_r = built
         .cable_curve_pts
@@ -15918,6 +15943,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "obstacle_bodies": edit_obstacle_bodies_used,
         "obstacle_clearance_mm": p.obstacle_clearance_mm,
         "obstacles_checked": edit_obstacles_checked,
+        "rot_guide": rot_guide_info,
         "obstacles_avoided": edit_obstacles_avoided,
         "hollowed": hollowed
     })
