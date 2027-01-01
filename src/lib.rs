@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.31.0");
+        assert_eq!(manifest["version"], "1.32.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -3202,6 +3202,8 @@ mod tests {
                     }
                     "storage.get" => Ok(saved_ref.borrow().to_string()),
                     "select.set" | "sketch.edit" => Ok(json!({ "ok": true }).to_string()),
+                    "inspect.distance_to_body" => Ok(json!({ "results": [] }).to_string()),
+                    "inspect.classify_points" => Ok(json!({ "results": [] }).to_string()),
                     other => panic!("unexpected cmd: {other}"),
                 }
             },
@@ -4712,6 +4714,7 @@ mod tests {
                     "sketch.constraint.fix" => Ok(json!({ "result": { "fixed": true, "changed": 2 } }).to_string()),
                     "blob.put" => Ok(json!({ "ok": true }).to_string()),
                     "select.set" | "sketch.edit" => Ok(json!({ "ok": true }).to_string()),
+                    "inspect.distance_to_body" => Ok(json!({ "results": [] }).to_string()),
                     other => panic!("unexpected cmd: {other}"),
                 }
             },
@@ -16335,5 +16338,250 @@ mod tests {
         assert_eq!(rec2["end_term_angle_deg"], json!(30.0));
         assert_eq!(rec2["start_term_orient"], json!("custom"));
         assert_eq!(rec2["end_term_orient"], json!("custom"));
+    }
+
+    #[test]
+    fn test_v1320_color_only_fast_path_drag_watch_and_large_storage_guard() {
+        let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "body": "Harness_R1_Body",
+                        "all_bodies": ["Harness_R1_Body"],
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "jacket_color": "gray",
+                        "bundle_od_mm": 3.0,
+                        "spline_points": [[0.0, 0.0, 5.0], [50.0, 12.0, 5.0], [100.0, 0.0, 5.0]],
+                        "raw_guide_waypoints": [[0.0, 0.0, 5.0], [50.0, 12.0, 5.0], [100.0, 0.0, 5.0]],
+                        "measured_length_mm": 103.0
+                    }
+                }
+            }
+        })));
+        let sr = saved_doc.clone();
+        let pipe_calls: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+        let pc = pipe_calls.clone();
+        let appearance_calls: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
+        let ac = appearance_calls.clone();
+        let storage_get_calls: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+        let sgc = storage_get_calls.clone();
+        let sketch_inspect_calls: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+        let sic = sketch_inspect_calls.clone();
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "storage.get" => {
+                        *sgc.borrow_mut() += 1;
+                        Ok(sr.borrow().to_string())
+                    }
+                    "storage.patch" => {
+                        if let Some(hm) = v.pointer("/patch/harnesses").and_then(|x| x.as_object()) {
+                            let mut d = sr.borrow_mut();
+                            for (k, val) in hm {
+                                d["document"]["harnesses"][k] = val.clone();
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "appearance.assign" => {
+                        ac.borrow_mut().push(v);
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "solid.pipe" => {
+                        *pc.borrow_mut() += 1;
+                        Ok(json!({ "body": "should_not_run" }).to_string())
+                    }
+                    "sketch.inspect" => {
+                        *sic.borrow_mut() += 1;
+                        Ok(json!({
+                            "editing": false,
+                            "wires": [{
+                                "id": "w1",
+                                "control": { "points": [[0.0, 0.0, 5.0], [50.0, 28.0, 5.0], [100.0, 0.0, 5.0]] }
+                            }]
+                        }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                // 1) Color-only quick edit must NOT call solid.pipe or alter spline_points
+                let ev_col = json!({
+                    "event": "change",
+                    "path": "/quick/jacket_color",
+                    "value": { "text": "red" },
+                    "rows": ["H_R1"]
+                }).to_string();
+                let r_col: Value = serde_json::from_str(&execute_entry("panel-quick-edit", &ev_col)?).unwrap();
+                assert_eq!(r_col["ok"], json!(true));
+                assert_eq!(r_col["mode"], json!("panel_color_only"));
+                assert_eq!(r_col["path_rebuilt"], json!(false));
+                assert_eq!(*pipe_calls.borrow(), 0, "color-only edit must never re-sweep pipe");
+                assert_eq!(appearance_calls.borrow().len(), 1);
+                assert_eq!(appearance_calls.borrow()[0]["bodies"], json!(["Harness_R1_Body"]));
+                assert_eq!(saved_doc.borrow()["document"]["harnesses"]["H_R1"]["jacket_color"], json!("red"));
+                assert_eq!(
+                    saved_doc.borrow()["document"]["harnesses"]["H_R1"]["spline_points"],
+                    json!([[0.0, 0.0, 5.0], [50.0, 12.0, 5.0], [100.0, 0.0, 5.0]])
+                );
+
+                // 2) sync-harness-panel uses lightweight user_storage cache (0 storage.get calls!)
+                *storage_get_calls.borrow_mut() = 0;
+                let s_cache: Value = serde_json::from_str(&execute_entry("sync-harness-panel", "{}")?).unwrap();
+                assert_eq!(s_cache["ok"], json!(true));
+                assert_eq!(*storage_get_calls.borrow(), 0, "cached sync must skip full storage.get");
+
+                // 3) Drag watch triggers 1 single sketch.inspect and auto-opens edit-route-points once when finished
+                panel_mod::set_drag_watch("H_R1", &json!(999), &[[0.0, 0.0, 5.0], [50.0, 12.0, 5.0], [100.0, 0.0, 5.0]]);
+                let s_pop1: Value = serde_json::from_str(&execute_entry("sync-harness-panel", "{}")?).unwrap();
+                assert_eq!(s_pop1["auto_opened_apply"], json!(true));
+                assert_eq!(*sketch_inspect_calls.borrow(), 1, "drag watch must inspect sketch only once");
+                let forms1 = host::take_mock_forms_opened();
+                assert_eq!(forms1.len(), 1);
+                assert_eq!(forms1[0].0, "edit-route-points");
+
+                // Same signature must not re-spam popup
+                let s_pop2: Value = serde_json::from_str(&execute_entry("sync-harness-panel", "{}")?).unwrap();
+                assert_eq!(s_pop2["auto_opened_apply"], json!(false));
+                assert!(host::take_mock_forms_opened().is_empty());
+                panel_mod::clear_drag_watch();
+
+                // 4) Large uncached storage.get (> 8KB) must defer safely instead of burning 1M fuel
+                let _ = host::user_storage_set("panel_rows_cache_v1", "");
+                let big_pad = "x".repeat(9000);
+                saved_doc.borrow_mut()["document"]["harnesses"]["H_R1"]["pad"] = json!(big_pad);
+                let s_big: Value = serde_json::from_str(&execute_entry("sync-harness-panel", "{}")?).unwrap();
+                assert_eq!(s_big["ok"], json!(true));
+                assert_eq!(s_big["deferred_large_storage"], json!(true));
+
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("v1.32.0 panel fast-path & fuel-guard test must pass");
+    }
+
+    #[test]
+    fn test_v1320_drag_sync_lifts_over_other_harness_and_checks_solid_obstacles() {
+        let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({
+            "document": {
+                "harnesses": {
+                    "H_R1": {
+                        "harness_id": "H_R1",
+                        "body": "Harness_R1_Body",
+                        "all_bodies": ["Harness_R1_Body"],
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "bundle_od_mm": 3.0,
+                        "avoid_obstacles": false,
+                        "obstacle_mode": "gravity_flush",
+                        "obstacle_bodies": [],
+                        "obstacle_clearance_mm": 0.0,
+                        "cross_layer": 1,
+                        "edit_sketch": 501,
+                        "raw_guide_waypoints": [[0.0, 0.0, 1.5], [50.0, 0.0, 1.5], [100.0, 0.0, 1.5]],
+                        "spline_points": [[0.0, 0.0, 1.5], [50.0, 0.0, 1.5], [100.0, 0.0, 1.5]]
+                    },
+                    "H_R2": {
+                        "harness_id": "H_R2",
+                        "body": "Harness_R2_Body",
+                        "all_bodies": ["Harness_R2_Body"],
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "bundle_od_mm": 3.0,
+                        "cross_layer": 1,
+                        "spline_points": [[50.0, -40.0, 1.5], [50.0, 40.0, 1.5]]
+                    }
+                }
+            }
+        })));
+        let sr = saved_doc.clone();
+        let checked_bodies: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let cb = checked_bodies.clone();
+        let next_sk = Rc::new(RefCell::new(600u64));
+        let sk_ref = next_sk.clone();
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(sr.borrow().to_string()),
+                    "storage.patch" => {
+                        if let Some(hm) = v.pointer("/patch/harnesses").and_then(|x| x.as_object()) {
+                            let mut d = sr.borrow_mut();
+                            for (k, val) in hm {
+                                d["document"]["harnesses"][k] = val.clone();
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "document.inspect" => Ok(json!({
+                        "bodies": [
+                            { "name": "Flange" },
+                            { "name": "Harness_R1_Body" },
+                            { "name": "Harness_R2_Body" }
+                        ],
+                        "timeline": []
+                    }).to_string()),
+                    "sketch.inspect" => Ok(json!({
+                        "wires": [{
+                            "id": "w1",
+                            "control": {
+                                "points": [[0.0, 0.0, 1.5], [50.0, 0.0, 1.5], [100.0, 0.0, 1.5]]
+                            }
+                        }]
+                    }).to_string()),
+                    "inspect.distance_to_body" => {
+                        let b = v["body"].as_str().unwrap_or("").to_string();
+                        cb.borrow_mut().push(b.clone());
+                        let pts = v["points"].as_array().cloned().unwrap_or_default();
+                        let results: Vec<Value> = pts.iter().map(|pt| {
+                            let x = pt[0].as_f64().unwrap_or(0.0);
+                            let y = pt[1].as_f64().unwrap_or(0.0);
+                            let z = pt[2].as_f64().unwrap_or(0.0);
+                            if b == "Harness_R2_Body" {
+                                let d = (x - 50.0).abs();
+                                json!({ "distance_mm": d, "closest": [50.0, y, 1.5] })
+                            } else {
+                                json!({ "distance_mm": z.max(0.0), "closest": [x, y, 0.0] })
+                            }
+                        }).collect();
+                        Ok(json!({ "results": results }).to_string())
+                    }
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = { let mut n = sk_ref.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id }).to_string())
+                    }
+                    "solid.pipe" => Ok(json!({ "body": "Harness_R1_New" }).to_string()),
+                    "inspect.measure" => Ok(json!({ "length_mm": 108.0 }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                let reply: Value = serde_json::from_str(&execute_entry(
+                    "edit-route-points",
+                    &json!({ "action": "sync_all_sketches", "lock_ends": true, "cascade_children": false }).to_string(),
+                )?).unwrap();
+                assert_eq!(reply["status"], json!("ok"));
+                let cb_ref = checked_bodies.borrow();
+                assert!(cb_ref.iter().any(|b| b == "Flange"), "drag sync must check solid scene body Flange even if obstacle_bodies was empty: {cb_ref:?}");
+                assert!(cb_ref.iter().any(|b| b == "Harness_R2_Body"), "drag sync must lift over other harness Harness_R2_Body: {cb_ref:?}");
+                let new_pts = saved_doc.borrow()["document"]["harnesses"]["H_R1"]["spline_points"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let max_z = new_pts
+                    .iter()
+                    .filter_map(|p| p[2].as_f64())
+                    .fold(0.0_f64, f64::max);
+                assert!(max_z > 3.0, "drag sync must create upward arch over crossing H_R2 (max_z={max_z:.2})");
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("v1.32.0 drag sync obstacle & cross-layer lift test must pass");
     }
 }

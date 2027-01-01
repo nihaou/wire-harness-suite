@@ -2944,6 +2944,34 @@ fn rebuild_single_harness_route(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn rebuild_single_harness_route_for_drag(
+    hid: &str,
+    old_rec: &Value,
+    raw_pts: &[[f64; 3]],
+    desired_route_kind: &str,
+    map: &serde_json::Map<String, Value>,
+    run_id: u64,
+    doc_snap: Option<&Value>,
+    in_preview: bool,
+) -> Result<RebuildResult, PluginError> {
+    let my_layer = get_cross_layer(old_rec);
+    let higher_excl = collect_higher_layer_body_exclusions(hid, my_layer, map);
+    rebuild_single_harness_route_ex_inner(
+        hid,
+        old_rec,
+        raw_pts,
+        desired_route_kind,
+        map,
+        run_id,
+        doc_snap,
+        in_preview,
+        &higher_excl,
+        &[],
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rebuild_single_harness_route_ex(
     hid: &str,
     old_rec: &Value,
@@ -2955,6 +2983,35 @@ fn rebuild_single_harness_route_ex(
     in_preview: bool,
     extra_excl: &HashSet<String>,
     force_lift_bodies: &[String],
+) -> Result<RebuildResult, PluginError> {
+    rebuild_single_harness_route_ex_inner(
+        hid,
+        old_rec,
+        raw_pts,
+        desired_route_kind,
+        map,
+        run_id,
+        doc_snap,
+        in_preview,
+        extra_excl,
+        force_lift_bodies,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebuild_single_harness_route_ex_inner(
+    hid: &str,
+    old_rec: &Value,
+    raw_pts: &[[f64; 3]],
+    desired_route_kind: &str,
+    map: &serde_json::Map<String, Value>,
+    run_id: u64,
+    doc_snap: Option<&Value>,
+    in_preview: bool,
+    extra_excl: &HashSet<String>,
+    force_lift_bodies: &[String],
+    drag_preserve_xy: bool,
 ) -> Result<RebuildResult, PluginError> {
     let mut est_calls = 4usize;
 
@@ -3224,7 +3281,7 @@ fn rebuild_single_harness_route_ex(
     let (e_exit_opt, e_stem) = resolve_saved_end_exit_and_stem(old_rec, false, eff_end_fin_re);
     let should_run_obs = !is_polyline_route
         && saved_obs_mode != "ignore_gravity"
-        && (saved_avoid_flag || !saved_obs_bodies.is_empty())
+        && (drag_preserve_xy || saved_avoid_flag || !saved_obs_bodies.is_empty())
         && pts.len() >= 2
         && doc_snap.is_some();
 
@@ -3243,7 +3300,7 @@ fn rebuild_single_harness_route_ex(
         for b in extra_excl {
             excl.insert(b.as_str());
         }
-        if saved_obs_mode == "gravity_flush" {
+        if saved_obs_mode == "gravity_flush" && !drag_preserve_xy {
             if let Some((draped_pts, _, _, _)) = crate::harness_mod::drape_cable_with_gravity(
                 &saved_raw_guide,
                 s_exit_opt,
@@ -3261,7 +3318,7 @@ fn rebuild_single_harness_route_ex(
                 is_control_spline = pts.len() >= 3;
                 rerouted_by_obs = true;
             }
-        } else if saved_avoid_flag || !saved_obs_bodies.is_empty() {
+        } else if drag_preserve_xy || saved_avoid_flag || !saved_obs_bodies.is_empty() {
             let (lead_pts, lead_added) = ensure_terminal_leads_and_arch(
                 &pts,
                 s_exit_opt,
@@ -3279,11 +3336,39 @@ fn rebuild_single_harness_route_ex(
             let eff_clear = if saved_obs_clear <= 0.01 { 2.5 } else { saved_obs_clear };
             let prot_s = if s_stem > 0.5 && pts.len() >= 3 { 2 } else { 1 };
             let prot_e = if e_stem > 0.5 && pts.len() >= 3 { 2 } else { 1 };
+            // v1.32.0: 드래그 반영(drag_preserve_xy) 시 저장된 장애물 목록이 비어 있어도
+            // 장면의 솔리드 바디(보스·플랜지 등)를 자동 수집해 파고듦 없이 밀어내고,
+            // 다른 하네스와 교차할 때 레이어 기준 위로 넘는 아치를 자동 적용합니다.
+            let mut eff_obs_bodies = saved_obs_bodies.clone();
+            if drag_preserve_xy && eff_obs_bodies.is_empty() {
+                if let Some(arr) = doc_snap.and_then(|d| d.get("bodies")).and_then(|v| v.as_array()) {
+                    for item in arr {
+                        let bname = item.as_str().or_else(|| item.get("name").and_then(|v| v.as_str()));
+                        if let Some(bn) = bname {
+                            if bn.is_empty()
+                                || bn.starts_with("Harness_")
+                                || bn.starts_with("H_R")
+                                || bn.starts_with("Flat_")
+                                || bn.starts_with("WH_Marker")
+                                || excl.contains(bn)
+                            {
+                                continue;
+                            }
+                            if !eff_obs_bodies.iter().any(|x| x == bn) {
+                                eff_obs_bodies.push(bn.to_string());
+                                if eff_obs_bodies.len() >= 8 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let _ = crate::harness_mod::avoid_scene_obstacles(
                 &mut pts,
                 is_control_spline,
                 bundle_od,
-                &saved_obs_bodies,
+                &eff_obs_bodies,
                 &excl,
                 eff_clear,
                 prot_s,
@@ -3294,16 +3379,110 @@ fn rebuild_single_harness_route_ex(
             // v1.14.0: 경로 수정 후에도 기존 하네스·보호피복과 겹치면 3D 자연 우회!
             let other_hs = crate::harness_mod::collect_other_harness_body_names(&excl);
             if !other_hs.is_empty() {
-                let pushed = crate::harness_mod::push_away_from_existing_harnesses_3d(
-                    &mut pts,
-                    &other_hs,
-                    bundle_od * 0.5,
-                    eff_clear,
-                    prot_s,
-                    prot_e,
+                if drag_preserve_xy {
+                    // 드래그된 경로는 X/Y 궤적을 보존하기 위해 밀어내기 대신 반중력 방향 코사인 벨 아치 적용
+                    if pts.len() < 9 {
+                        let total_len: f64 = (1..pts.len()).map(|i| dist3(pts[i - 1], pts[i])).sum();
+                        let steps = ((total_len / 12.0).round() as usize).clamp(8, 18);
+                        let mut dense: Vec<[f64; 3]> = Vec::with_capacity(steps + 1);
+                        for s in 0..=steps {
+                            let target_d = total_len * (s as f64) / (steps as f64);
+                            let mut acc = 0.0_f64;
+                            let mut pushed_pt = false;
+                            for i in 1..pts.len() {
+                                let seg = dist3(pts[i - 1], pts[i]);
+                                if acc + seg >= target_d || i + 1 == pts.len() {
+                                    let t = if seg > 1e-6 { ((target_d - acc) / seg).clamp(0.0, 1.0) } else { 0.0 };
+                                    dense.push([
+                                        pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * t,
+                                        pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * t,
+                                        pts[i - 1][2] + (pts[i][2] - pts[i - 1][2]) * t,
+                                    ]);
+                                    pushed_pt = true;
+                                    break;
+                                }
+                                acc += seg;
+                            }
+                            if !pushed_pt {
+                                dense.push(*pts.last().unwrap());
+                            }
+                        }
+                        pts = dense;
+                    }
+                    let up_hat = vec_scale(crate::harness_mod::gravity_dir_vector(&saved_grav_dir), -1.0);
+                    let arch_clear = if saved_obs_clear <= 0.01 { 0.5 } else { saved_obs_clear };
+                    let prot_sd = if s_stem > 0.5 && pts.len() >= 4 { 2 } else { 1 };
+                    let prot_ed = if e_stem > 0.5 && pts.len() >= 4 { 2 } else { 1 };
+                    let lifted = crate::harness_mod::lift_over_existing_harnesses(
+                        &mut pts,
+                        &other_hs,
+                        up_hat,
+                        bundle_od * 0.5,
+                        arch_clear,
+                        prot_sd,
+                        prot_ed,
+                    );
+                    if lifted > 0 {
+                        is_control_spline = pts.len() >= 3;
+                        // 아치 상승 직후 솔리드 장애물(보스·플랜지) 표면 재투영
+                        if !eff_obs_bodies.is_empty() && pts.len() >= 3 {
+                            let contact_r = (bundle_od * 0.5 + saved_obs_clear.max(0.0)).max(0.5);
+                            let probes: Vec<Value> = pts[1..(pts.len() - 1)].iter().map(|q| json!([q[0], q[1], q[2]])).collect();
+                            for bn in &eff_obs_bodies {
+                                if let Ok(resp) = run_cmd("inspect.distance_to_body", json!({ "body": bn, "points": probes })) {
+                                    if let Some(dres) = resp.get("results").and_then(|r| r.as_array()) {
+                                        for (k, item) in dres.iter().take(probes.len()).enumerate() {
+                                            let d = item.get("distance_mm").and_then(|v| v.as_f64()).unwrap_or(f64::INFINITY);
+                                            if d.is_finite() && d < contact_r {
+                                                let idx = k + 1;
+                                                let cl = item.get("closest").and_then(parse_vec3).unwrap_or(pts[idx]);
+                                                let n_out = if d > 1e-4 {
+                                                    vec_norm_re(vec_sub(pts[idx], cl)).unwrap_or(up_hat)
+                                                } else if d < -1e-4 {
+                                                    vec_norm_re(vec_sub(cl, pts[idx])).unwrap_or(up_hat)
+                                                } else {
+                                                    up_hat
+                                                };
+                                                pts[idx] = vec_add(cl, vec_scale(n_out, contact_r));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let pushed = crate::harness_mod::push_away_from_existing_harnesses_3d(
+                        &mut pts,
+                        &other_hs,
+                        bundle_od * 0.5,
+                        eff_clear,
+                        prot_s,
+                        prot_e,
+                    );
+                    if pushed > 0 {
+                        is_control_spline = pts.len() >= 3;
+                    }
+                }
+            }
+            if drag_preserve_xy && req_r_re > 0.5 && pts.len() >= 3 {
+                let mut prot_idx: HashSet<usize> = HashSet::new();
+                prot_idx.insert(0);
+                prot_idx.insert(pts.len() - 1);
+                if s_stem > 0.5 && pts.len() >= 4 {
+                    prot_idx.insert(1);
+                }
+                if e_stem > 0.5 && pts.len() >= 4 {
+                    prot_idx.insert(pts.len() - 2);
+                }
+                let (rounded, n_rnd, _) = crate::harness_mod::round_interior_corners_for_bend_radius(
+                    &pts,
+                    req_r_re,
+                    &prot_idx,
                 );
-                if pushed > 0 {
-                    is_control_spline = pts.len() >= 3;
+                if n_rnd > 0 && rounded.len() >= 3 {
+                    pts = rounded;
+                    is_control_spline = true;
                 }
             }
             rerouted_by_obs = lead_added;
@@ -4379,6 +4558,7 @@ fn handle_show_edit_sketch(
         );
         if opened_ids.is_empty() && !in_preview {
             let _ = run_cmd("sketch.edit", json!({ "sketch": final_sk }));
+            crate::panel_mod::set_drag_watch(&hid, &final_sk, &ctrl_pts);
         }
 
         opened_ids.push(hid);
@@ -4567,7 +4747,7 @@ fn handle_batch_sync_sketches(
 
         let rid = next_run_id;
         next_run_id += 1;
-        let res = rebuild_single_harness_route(
+        let res = rebuild_single_harness_route_for_drag(
             hid,
             &old_rec,
             &new_pts,
@@ -4589,6 +4769,9 @@ fn handle_batch_sync_sketches(
         sync_parent_branch_summary(hid, &res.new_rec, map, in_preview);
         synced_ids.push(hid.clone());
         last_res = Some((hid.clone(), res, new_pts));
+    }
+    if !in_preview && !synced_ids.is_empty() {
+        crate::panel_mod::clear_drag_watch();
     }
 
     // 부모→자식 자동 연쇄 추종

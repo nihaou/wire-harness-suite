@@ -20,6 +20,86 @@ use crate::host::{
 pub const PANEL_ID: &str = "harness-manager";
 const SELECTED_HIDS_KEY: &str = "panel_selected_hids";
 const LEGACY_SELECTED_HID_KEY: &str = "panel_selected_hid";
+const PANEL_CACHE_KEY: &str = "panel_rows_cache_v1";
+const PANEL_DRAG_WATCH_KEY: &str = "panel_drag_watch_v1";
+const SYNC_MAX_RAW_STORAGE_BYTES: usize = 8192;
+
+pub(crate) fn set_drag_watch(hid: &str, sk: &Value, baseline_pts: &[[f64; 3]]) {
+    let sig: String = baseline_pts
+        .iter()
+        .map(|p| format!("{:.1},{:.1},{:.1}", p[0], p[1], p[2]))
+        .collect::<Vec<_>>()
+        .join("|");
+    let payload = json!({
+        "id": hid,
+        "sk": sk,
+        "sig": sig,
+    });
+    if let Ok(enc) = serde_json::to_string(&payload) {
+        let _ = host::user_storage_set(PANEL_DRAG_WATCH_KEY, &enc);
+    }
+}
+
+pub(crate) fn clear_drag_watch() {
+    let _ = host::user_storage_set(PANEL_DRAG_WATCH_KEY, "");
+}
+
+fn cache_fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn save_panel_cache(updates: &[UiDatum]) {
+    let compact: Vec<Value> = updates
+        .iter()
+        .map(|d| match &d.value {
+            UiValue::Text(s) => json!([d.path, "s", s]),
+            UiValue::Number(n) => json!([d.path, "n", n]),
+            UiValue::Integer(i) => json!([d.path, "i", i]),
+            UiValue::Flag(b) => json!([d.path, "b", b]),
+            UiValue::GeometryRef(g) => json!([d.path, "g", g]),
+            UiValue::None => json!([d.path, "z", null]),
+        })
+        .collect();
+    if let Ok(body) = serde_json::to_string(&compact) {
+        let ver = cache_fnv1a(body.as_bytes());
+        let packed = format!("{ver}|{body}");
+        let _ = host::user_storage_set(PANEL_CACHE_KEY, &packed);
+    }
+}
+
+fn apply_panel_cache_body(body: &str) -> Option<usize> {
+    let arr: Vec<Value> = serde_json::from_str(body).ok()?;
+    let mut updates: Vec<UiDatum> = Vec::with_capacity(arr.len());
+    let mut count = 0usize;
+    for item in arr {
+        let a = item.as_array()?;
+        if a.len() != 3 {
+            continue;
+        }
+        let path = a[0].as_str()?.to_string();
+        if path.starts_with("/harnesses/") && path.ends_with("/id") {
+            count += 1;
+        }
+        let value = match a[1].as_str()? {
+            "s" => UiValue::Text(a[2].as_str().unwrap_or("").to_string()),
+            "n" => UiValue::Number(a[2].as_f64().unwrap_or(0.0)),
+            "i" => UiValue::Integer(a[2].as_i64().unwrap_or(0)),
+            "b" => UiValue::Flag(a[2].as_bool().unwrap_or(false)),
+            "g" => UiValue::GeometryRef(a[2].as_str().unwrap_or("").to_string()),
+            "z" => UiValue::None,
+            _ => continue,
+        };
+        updates.push(UiDatum { path, value });
+    }
+    let _ = host::ui_clear_data(PANEL_ID);
+    let _ = host::ui_set_data(PANEL_ID, &updates);
+    Some(count)
+}
 
 const QUICK_WIRE_SPECS: &[&str] = &[
     "kiv_0.5sq",
@@ -906,6 +986,10 @@ fn collect_panel_rows(doc: &Value) -> Vec<PanelRow> {
 }
 
 fn push_panel_data(rows: &[PanelRow], selected_hids: &[String]) -> Result<(), PluginError> {
+    push_panel_data_ex(rows, selected_hids, true)
+}
+
+fn push_panel_data_ex(rows: &[PanelRow], selected_hids: &[String], write_cache: bool) -> Result<(), PluginError> {
     host::ui_clear_data(PANEL_ID)?;
     let total_len: f64 = rows.iter().map(|r| r.length_mm).sum();
     let valid_sel: Vec<&PanelRow> = selected_hids
@@ -1142,6 +1226,9 @@ fn push_panel_data(rows: &[PanelRow], selected_hids: &[String]) -> Result<(), Pl
         });
     }
 
+    if write_cache {
+        save_panel_cache(&updates);
+    }
     host::ui_set_data(PANEL_ID, &updates)
 }
 
@@ -1279,34 +1366,172 @@ fn build_inline_edit_payload(hid: &str, rec: &Value, field_path: &str, new_val: 
 }
 
 pub fn execute_panel_entry(entry: &str, params: &str) -> Result<String, PluginError> {
-    // v1.31.0: sync-harness-panel은 SolidCraft 고정 1,000,000 fuel 제한 내에서 동작해야 하므로
-    // 원시 storage.get 문자열 FNV-1a 해시가 동일하면 즉시 조기 종료하고, sketch.inspect/forms_open을 생략!
+    // v1.32.0: sync-harness-panel은 SolidCraft 고정 1,000,000 fuel 제한 내에서 동작하도록
+    // (1) 편집 중 스케치 1개만 watch 키로 가볍게 확인해 종료/이동 시 반영 팝업을 자동 오픈하고
+    // (2) 전체 storage.get DOM 파싱 대신 초경량 user_storage 캐시(ver|json)만 읽어 오류를 원천 차단합니다.
     if entry == "sync-harness-panel" {
         thread_local! {
+            static LAST_CACHE_VER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
             static LAST_SYNC_HASH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+            static LAST_AUTO_POPUP_SIG: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
         }
+
+        // 1) 경로 편집(M이동) 감시 키가 있을 때만 단일 edit_sketch 조회 → 변경/종료 시 반영 팝업 1회 자동 오픈
+        let mut auto_opened = false;
+        if let Some(watch_raw) = host::user_storage_get(PANEL_DRAG_WATCH_KEY)
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+        {
+            if let Ok(wv) = serde_json::from_str::<Value>(&watch_raw) {
+                let wid = wv.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let base_sig = wv.get("sig").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(sk) = wv.get("sk").filter(|v| !v.is_null()) {
+                    if !wid.is_empty() {
+                        // 단일 sketch.inspect 호출로 제어점 시그니처와 편집 완료 여부를 동시에 확인 (fuel 절약)
+                        if let Some(insp) = host::run_command(
+                            "sketch.inspect",
+                            &json!({ "sketch": sk }).to_string(),
+                        )
+                        .ok()
+                        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+                        {
+                            let mut cur_pts: Vec<[f64; 3]> = Vec::new();
+                            if let Some(wires) = insp.get("wires").and_then(|v| v.as_array()) {
+                                for w in wires {
+                                    if let Some(arr) = w
+                                        .get("control")
+                                        .and_then(|c| c.get("points"))
+                                        .and_then(|p| p.as_array())
+                                    {
+                                        for item in arr {
+                                            if let Some(pt) = crate::harness_mod::parse_vec3(item) {
+                                                cur_pts.push(pt);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let cur_sig: String = cur_pts
+                                .iter()
+                                .map(|p| format!("{:.1},{:.1},{:.1}", p[0], p[1], p[2]))
+                                .collect::<Vec<_>>()
+                                .join("|");
+                            // 스케치 편집 중 여부 플래그가 제공되는 경우 종료 시점에만 팝업, 미제공 시 이동 감지로 팝업
+                            let still_editing = insp
+                                .get("editing")
+                                .or_else(|| insp.get("active"))
+                                .and_then(|b| b.as_bool())
+                                .unwrap_or(false);
+                            if !cur_sig.is_empty() && cur_sig != base_sig && !still_editing {
+                                let full_sig = format!("{wid}:{cur_sig}");
+                                let already = LAST_AUTO_POPUP_SIG.with(|c| *c.borrow() == full_sig);
+                                if !already {
+                                    let payload = json!({
+                                        "harness_id": wid,
+                                        "action": "sync_all_sketches"
+                                    })
+                                    .to_string();
+                                    if host::forms_open("edit-route-points", &payload).is_ok() {
+                                        LAST_AUTO_POPUP_SIG.with(|c| *c.borrow_mut() = full_sig);
+                                        auto_opened = true;
+                                    } else {
+                                        LAST_AUTO_POPUP_SIG.with(|c| *c.borrow_mut() = full_sig);
+                                        host::log(
+                                            Level::Info,
+                                            &format!(
+                                                "[Harness-Panel] {wid} 경로 변경 감지! [반영/완료] 버튼으로 바로 적용할 수 있습니다."
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            LAST_AUTO_POPUP_SIG.with(|c| {
+                if !c.borrow().is_empty() {
+                    c.borrow_mut().clear();
+                }
+            });
+        }
+
+        // 2) 초경량 user_storage 캐시 우선 확인 (대용량 storage.get JSON 파싱 완전 회피)
+        if let Some(packed) = host::user_storage_get(PANEL_CACHE_KEY)
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty())
+        {
+            if let Some((ver_s, body)) = packed.split_once('|') {
+                if let Ok(ver) = ver_s.parse::<u64>() {
+                    if ver != 0 && LAST_CACHE_VER.with(|c| c.get()) == ver {
+                        return Ok(json!({
+                            "ok": true,
+                            "panel": PANEL_ID,
+                            "cached": true,
+                            "auto_opened_apply": auto_opened,
+                        })
+                        .to_string());
+                    }
+                    if let Some(cnt) = apply_panel_cache_body(body) {
+                        LAST_CACHE_VER.with(|c| c.set(ver));
+                        return Ok(json!({
+                            "ok": true,
+                            "panel": PANEL_ID,
+                            "count": cnt,
+                            "from_cache": true,
+                            "auto_opened_apply": auto_opened,
+                        })
+                        .to_string());
+                    }
+                }
+            }
+        }
+
+        // 3) 캐시가 아직 없는 초기 상태·테스트 환경: 작은 문서(<= 8KB)만 안전하게 파싱
         let raw = match host::run_command("storage.get", "{}") {
             Ok(r) => r,
-            Err(_) => return Ok(json!({ "ok": true, "panel": PANEL_ID, "skipped": true }).to_string()),
+            Err(_) => {
+                return Ok(json!({
+                    "ok": true,
+                    "panel": PANEL_ID,
+                    "skipped": true,
+                    "auto_opened_apply": auto_opened,
+                })
+                .to_string());
+            }
         };
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in raw.bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x0100_0000_01b3);
+        if raw.len() > SYNC_MAX_RAW_STORAGE_BYTES {
+            return Ok(json!({
+                "ok": true,
+                "panel": PANEL_ID,
+                "deferred_large_storage": true,
+                "auto_opened_apply": auto_opened,
+            })
+            .to_string());
         }
+        let h = cache_fnv1a(raw.as_bytes());
         if h != 0 && LAST_SYNC_HASH.with(|c| c.get()) == h {
-            return Ok(json!({ "ok": true, "panel": PANEL_ID, "cached": true, "auto_opened_apply": false }).to_string());
+            return Ok(json!({
+                "ok": true,
+                "panel": PANEL_ID,
+                "cached": true,
+                "auto_opened_apply": auto_opened,
+            })
+            .to_string());
         }
         let doc = parse_storage_doc(&raw);
         let rows = collect_panel_rows(&doc);
         let sel = resolve_target_selection(&[], &rows);
-        let _ = push_panel_data(&rows, &sel);
+        let _ = push_panel_data_ex(&rows, &sel, false);
         LAST_SYNC_HASH.with(|c| c.set(h));
         return Ok(json!({
             "ok": true,
             "panel": PANEL_ID,
             "count": rows.len(),
-            "auto_opened_apply": false,
+            "auto_opened_apply": auto_opened,
         })
         .to_string());
     }
@@ -1499,6 +1724,88 @@ pub fn execute_panel_entry(entry: &str, params: &str) -> Result<String, PluginEr
                 let refreshed_rows = collect_panel_rows(&refreshed_doc);
                 let _ = push_panel_data(&refreshed_rows, &selected);
                 return Ok(json!({ "ok": true, "mode": "panel_boot_step", "harness_id": hid, "end_mode": end_mode, "delta_deg": delta_deg, "result": res }).to_string());
+            }
+            // v1.32.0: 외피 색상만 변경할 때는 edit-harness 전체 재생성/경로 재계산 없이
+            // 기존 바디에 appearance.assign + storage.patch만 즉시 적용해 경로를 100% 보존!
+            if path_tail == "jacket_color" {
+                let new_color = match new_val {
+                    UiValue::Text(s) => s.trim().to_string(),
+                    _ => "auto".to_string(),
+                };
+                let new_color = if new_color.is_empty() { "auto".to_string() } else { new_color };
+                let s_fin = row.raw_rec.get("terminal_finish").and_then(|v| v.as_str()).unwrap_or("none");
+                let e_fin_raw = row.raw_rec.get("terminal_end_finish").and_then(|v| v.as_str()).unwrap_or("same");
+                let e_fin = if e_fin_raw == "same" { s_fin } else { e_fin_raw };
+                let has_mil = crate::specs::is_military_connector_finish(s_fin)
+                    || crate::specs::is_military_connector_finish(e_fin);
+                let is_bare_twin = row.raw_rec.get("jacket_body").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).is_none()
+                    && row.bodies.iter().any(|b| b.ends_with("_Pos_Red") || b.ends_with("_Neg_Blk"));
+                let target_body = row
+                    .raw_rec
+                    .get("jacket_body")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| row.raw_rec.get("body").and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+                    .or_else(|| row.bodies.first().map(|s| s.as_str()))
+                    .map(String::from);
+                let assigned_hex = if is_bare_twin {
+                    host::log(
+                        Level::Info,
+                        &format!("[Harness-Panel] {hid}: XT 무외피 극성 배선(+적/-흑)은 색상만 별도 변경하지 않고 극성 색상을 유지합니다."),
+                    );
+                    None
+                } else {
+                    let hex_opt = crate::specs::resolve_swatch_color_hex(&new_color).map(String::from).or_else(|| {
+                        if new_color == "auto" {
+                            if has_mil {
+                                Some("#1f2937".to_string())
+                            } else if row.wire_count == 1
+                                && row.raw_rec.get("assign_colors").and_then(|v| v.as_bool()).unwrap_or(true)
+                            {
+                                row.raw_rec
+                                    .get("core_color_hex")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(String::from)
+                                    .or_else(|| Some("#9ca3af".to_string()))
+                            } else {
+                                Some("#9ca3af".to_string())
+                            }
+                        } else {
+                            None
+                        }
+                    });
+                    if let (Some(tgt), Some(hex)) = (target_body.as_deref(), hex_opt.as_deref()) {
+                        let _ = host::run_command(
+                            "appearance.assign",
+                            &json!({ "bodies": [tgt], "color": hex }).to_string(),
+                        );
+                        Some(hex.to_string())
+                    } else {
+                        None
+                    }
+                };
+                let mut updated_rec = row.raw_rec.clone();
+                updated_rec["jacket_color"] = json!(new_color);
+                crate::harness_mod::save_harness_record_checked(&hid, updated_rec, false)?;
+                save_selected_hids(&selected);
+                let refreshed_doc = load_storage_doc();
+                let refreshed_rows = collect_panel_rows(&refreshed_doc);
+                let _ = push_panel_data(&refreshed_rows, &selected);
+                host::log(
+                    Level::Info,
+                    &format!("[Harness-Panel] {hid} 외피 색상만 즉시 변경({new_color}) — 경로·형상 변경 없음"),
+                );
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "panel_color_only",
+                    "harness_id": hid,
+                    "jacket_color": new_color,
+                    "body": target_body,
+                    "color_hex": assigned_hex,
+                    "path_rebuilt": false,
+                })
+                .to_string());
             }
             let edit_payload = build_inline_edit_payload(&hid, &row.raw_rec, &ev_path, new_val)?;
             let edit_reply = crate::harness_mod::execute_harness_entry("edit-harness", &edit_payload.to_string())?;
