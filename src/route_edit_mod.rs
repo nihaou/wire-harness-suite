@@ -14,7 +14,7 @@ use crate::branch_sleeve_mod::{
 };
 use crate::harness_mod::{
     build_nonstripped_cable_with_terminals, build_stripped_from_points_kind,
-    cleanup_old_harness_with_doc, collect_protected_vg_assets, dedup_preserve_endpoints, dist3,
+    cleanup_old_harness_with_doc, corner_fillet_info, min_bend_radius_for_route, collect_protected_vg_assets, dedup_preserve_endpoints, dist3,
     extract_created_curves_3d, extract_scalar_sketch_ref, format_harness_summary,
     group_harness_bodies, group_harness_timeline, hide_sketches_in_browser, invalid_input,
     is_preview_mode, load_harness_records, log_msg, next_harness_run_id, parse_vec3,
@@ -3014,6 +3014,7 @@ fn rebuild_single_harness_route_ex_inner(
     drag_preserve_xy: bool,
 ) -> Result<RebuildResult, PluginError> {
     let mut est_calls = 4usize;
+    let _core_color_guard = crate::strip_engine::CoreColorGuard::enter(old_rec.get("core_assignments"));
 
     let sizing_mode = old_rec
         .get("sizing_mode")
@@ -3643,7 +3644,11 @@ fn rebuild_single_harness_route_ex_inner(
     let cut_len = measured_len + 2.0 * end_slack_mm.max(0.0);
     let req_r_mm = req_r_re;
     let (sample_pts, _) = sample_centerline_for_kind(&pts, eff_route_kind);
-    let est_min_r = compute_min_curvature_radius(&sample_pts).map(|(r, _)| r);
+    let est_min_r = if is_polyline_route {
+        min_bend_radius_for_route(&pts, eff_route_kind, req_r_mm).map(|(r, _)| r)
+    } else {
+        compute_min_curvature_radius(&sample_pts).map(|(r, _)| r)
+    };
     let (length_status, bend_status, overall_status) =
         evaluate_feasibility(measured_len, span, est_min_r, bundle_od, req_r_mm);
 
@@ -4078,6 +4083,11 @@ fn rebuild_single_harness_route_ex_inner(
     let new_rec = json!({
         "harness_id": hid,
         "route_kind": final_route_kind,
+        "corner_fillet": if final_route_kind == "polyline_fillet" {
+            corner_fillet_info("auto", req_r_mm, true)
+        } else {
+            Value::Null
+        },
         "owns_primary_sketch": true,
         "raw_guide_waypoints": saved_raw_guide,
         "base_waypoints": saved_raw_guide,
@@ -4165,6 +4175,8 @@ fn rebuild_single_harness_route_ex_inner(
         "core_index": old_rec.get("core_index").cloned().unwrap_or(Value::Null),
         "core_color": core_color_tag,
         "core_color_hex": core_color_hex,
+        "core_assignments": old_rec.get("core_assignments").cloned().unwrap_or(Value::Null),
+        "load_current_a": old_rec.get("load_current_a").cloned().unwrap_or(Value::Null),
         "display_name": old_rec.get("display_name").cloned().unwrap_or(Value::Null),
         "start_conn_gender": old_rec.get("start_conn_gender").cloned().unwrap_or_else(|| json!("auto")),
         "end_conn_gender": old_rec.get("end_conn_gender").cloned().unwrap_or_else(|| json!("auto")),

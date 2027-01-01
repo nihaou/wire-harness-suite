@@ -71,6 +71,27 @@ pub struct ResolvedWireSpec {
     pub ampacity_a: f64,
     #[serde(default)]
     pub shielded: bool,
+    /// 도체 최고 허용 온도(°C). 이전 버전에서 등록한 커스텀 규격은 PVC(70°C)로 봅니다.
+    #[serde(default = "default_max_temp_c")]
+    pub max_temp_c: f64,
+}
+
+fn default_max_temp_c() -> f64 { 70.0 }
+
+/// 내장 규격의 도체 최고 허용 온도(°C). 등급이 여러 가지거나 분명하지 않은 전선은 낮은 쪽을 씁니다.
+fn builtin_max_temp_c(w: &WireSpec) -> f64 {
+    match w.cable_family {
+        "HIV" => 75.0,
+        "UL1007" | "UL1061" | "AVSS" | "Robot" => 80.0,
+        "CV" => 90.0,
+        "UL1015" | "FLRY" => 105.0,
+        "MIL22759" => 150.0,
+        "Silicone" | "Teflon" => 200.0,
+        // PTFE 절연 동축(RG-316/142)만 고온용이고, 나머지는 PE 절연입니다.
+        "Coax" if matches!(w.id, "coax_rg316" | "coax_rg142") => 200.0,
+        // KIV, VCTF, CVV, CVVS, LIYCY, AWG 범용, 일반 동축
+        _ => 70.0,
+    }
 }
 
 fn default_area_sq() -> f64 { 1.5 }
@@ -1086,6 +1107,7 @@ pub fn find_wire_resolved(id: &str) -> Option<ResolvedWireSpec> {
             weight_g_per_m: w.weight_g_per_m,
             ampacity_a: w.ampacity_a,
             shielded: w.shielded,
+            max_temp_c: builtin_max_temp_c(w),
         });
     }
     load_custom_wire_specs()
@@ -1708,6 +1730,8 @@ struct ManageSpecsParams {
     ampacity_a: f64,
     #[serde(default)]
     shielded: bool,
+    #[serde(default = "default_max_temp_c")]
+    max_temp_c: f64,
 }
 
 fn default_list_action() -> String { "list".to_string() }
@@ -1740,7 +1764,7 @@ pub(crate) fn update_manage_specs_dialog(values_str: &str) -> Result<String, Plu
     let mut patch = serde_json::Map::new();
     patch.insert("saved_specs_info".to_string(), json!({ "value": sanitize_dialog_text(&msg, 280) }));
     patch.insert("spec_id".to_string(), json!({ "visible": show_id }));
-    for k in ["label", "od_mm", "fixed_bend_mult", "flexible_bend_mult", "weight_g_per_m", "ampacity_a", "shielded"] {
+    for k in ["label", "od_mm", "fixed_bend_mult", "flexible_bend_mult", "weight_g_per_m", "ampacity_a", "max_temp_c", "shielded"] {
         patch.insert(k.to_string(), json!({ "visible": is_add }));
     }
     Ok(Value::Object(patch).to_string())
@@ -1772,6 +1796,7 @@ pub(crate) fn execute_manage_specs(params: &str) -> Result<String, PluginError> 
                 weight_g_per_m: p.weight_g_per_m.clamp(0.1, 5000.0),
                 ampacity_a: p.ampacity_a.clamp(0.1, 1000.0),
                 shielded: p.shielded,
+                max_temp_c: p.max_temp_c.clamp(40.0, 300.0),
             };
             if let Some(slot) = list.iter_mut().find(|c| c.id.eq_ignore_ascii_case(&sid)) {
                 *slot = rec.clone();

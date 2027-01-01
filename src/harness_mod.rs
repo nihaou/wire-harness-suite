@@ -6476,6 +6476,35 @@ pub(crate) fn lift_over_existing_harnesses(
 }
 
 /// v1.14.0: 레코드에 사용자 지정 케이블명/도번(`display_name`)이 있으면 반환하고, 없으면 내부 ID(`hid`)를 반환합니다.
+/// 케이블 본체(외피 또는 단심)의 원래 색상. 본체가 적/흑 2선으로 나뉜 배선이면 + 심선 색입니다.
+pub(crate) fn base_cable_color_hex(rec: &Value, jacket_color: &str) -> String {
+    let text = |key: &str| rec.get(key).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let assign_colors = rec.get("assign_colors").and_then(|v| v.as_bool()).unwrap_or(true);
+    if text("jacket_body").is_none() && text("body").is_some_and(|b| b.ends_with("_Pos_Red")) {
+        return crate::strip_engine::CORE_PALETTE[0].1.to_string();
+    }
+    if let Some(hex) = crate::specs::resolve_swatch_color_hex(jacket_color) {
+        return hex.to_string();
+    }
+    if rec.get("merged_from").is_some_and(|v| v.is_array()) {
+        return "#232830".to_string(); // 한 묶음 통합(merge_bundles) 외피
+    }
+    let s_fin = text("terminal_finish").unwrap_or("none");
+    let e_fin = crate::specs::resolve_effective_end_finish(s_fin, text("terminal_end_finish").unwrap_or("same"));
+    if crate::specs::is_military_connector_finish(s_fin) || crate::specs::is_military_connector_finish(e_fin) {
+        return "#1f2937".to_string();
+    }
+    if assign_colors && rec.get("wire_count").and_then(|v| v.as_u64()).unwrap_or(1) <= 1 {
+        if let Some(hex) = text("core_color_hex") {
+            return hex.to_string();
+        }
+    }
+    if assign_colors && text("jacket_body").is_some() && rec.get("strip_jacket").and_then(|v| v.as_bool()) == Some(true) {
+        return crate::strip_engine::JACKET_COLOR_HEX.to_string();
+    }
+    "#9ca3af".to_string()
+}
+
 pub(crate) fn harness_display_label(hid: &str, rec: &Value) -> String {
     rec.get("display_name")
         .and_then(|v| v.as_str())
@@ -10573,6 +10602,74 @@ fn compute_safe_corner_radius(
     (eff * 10.0).floor() / 10.0
 }
 
+/// `polyline_fillet` 경로에 실제로 적용되는 코너 필렛 중 가장 작은 반경과 그 꼭짓점을 반환합니다.
+/// 생성 시 사용하는 `compute_safe_corner_radius`(짧은 구간 자동 축소 포함)를 그대로 사용하며,
+/// 필렛이 들어가지 않는 코너는 반경 0(꺾인 모서리)으로 봅니다. 꺾임이 없으면 `None`입니다.
+pub(crate) fn min_polyline_corner_radius(
+    poly: &[[f64; 3]],
+    target_radius: f64,
+    auto_fillet: bool,
+    auto_clamp: bool,
+) -> Option<(f64, [f64; 3])> {
+    let mut pts: Vec<[f64; 3]> = Vec::with_capacity(poly.len());
+    for p in poly {
+        if pts.last().map(|q| dist3(*q, *p) > 1e-6).unwrap_or(true) {
+            pts.push(*p);
+        }
+    }
+    if pts.len() < 3 {
+        return None;
+    }
+    let seg_count = pts.len() - 1;
+    let lengths: HashMap<String, f64> =
+        (0..seg_count).map(|i| (i.to_string(), dist3(pts[i], pts[i + 1]))).collect();
+    let mut worst: Option<(f64, [f64; 3])> = None;
+    for i in 0..(seg_count - 1) {
+        let (Some(u), Some(v)) =
+            (vec_norm(vec_sub(pts[i + 1], pts[i])), vec_norm(vec_sub(pts[i + 2], pts[i + 1])))
+        else {
+            continue;
+        };
+        let alpha = vec_dot(u, v).clamp(-1.0, 1.0).acos();
+        if alpha.to_degrees() < 2.0 {
+            continue;
+        }
+        let r = if !auto_fillet || target_radius <= 0.1 || alpha.to_degrees() > 178.0 {
+            0.0
+        } else {
+            let safe = compute_safe_corner_radius(
+                i, seg_count, &i.to_string(), &(i + 1).to_string(),
+                target_radius, auto_clamp, &lengths, Some(alpha),
+            );
+            if safe < 0.5 { 0.0 } else { safe }
+        };
+        if worst.map(|(w, _)| r < w).unwrap_or(true) {
+            worst = Some((r, pts[i + 1]));
+        }
+    }
+    worst
+}
+
+/// 경로 종류에 맞는 최소 굽힘 반경: 꺾은선은 적용 필렛, 스플라인은 곡선 곡률을 사용합니다.
+pub(crate) fn min_bend_radius_for_route(
+    pts: &[[f64; 3]],
+    route_kind: &str,
+    fillet_target_mm: f64,
+) -> Option<(f64, [f64; 3])> {
+    if route_kind == "polyline_fillet" {
+        min_polyline_corner_radius(pts, fillet_target_mm, true, true)
+    } else {
+        let (samples, _) = sample_centerline_for_kind(pts, route_kind);
+        compute_min_curvature_radius(&samples)
+    }
+}
+
+/// DRC가 꺾은선 코너 반경을 재현할 수 있도록 저장하는 필렛 적용 정보.
+/// `mode`: `auto`(자동 필렛) / `none`(필렛 없음) / `body_edges`(바디 모서리를 그대로 추종, 곡률 미상)
+pub(crate) fn corner_fillet_info(mode: &str, target_r_mm: f64, auto_clamp: bool) -> Value {
+    json!({ "mode": mode, "target_r_mm": target_r_mm, "auto_clamp": auto_clamp })
+}
+
 fn apply_bend_fillets(
     path_sketch: &Value,
     curves: &[String],
@@ -10941,6 +11038,19 @@ fn route_harness(p: &HarnessParams) -> Result<String, PluginError> {
                     json!({
                         "harness_id": hid,
                         "route_kind": "polyline_fillet",
+                        "corner_fillet": corner_fillet_info(
+                            if built.jacket_sketch.is_none() {
+                                "body_edges"
+                            } else if p.auto_bend_radius {
+                                "auto"
+                            } else {
+                                "none"
+                            },
+                            min_bend_r,
+                            p.auto_clamp_radius,
+                        ),
+                        "cable_points": built.cable_curve_pts.as_ref().unwrap_or(&ordered_poly),
+                        "cable_route_kind": "polyline_fillet",
                         "owns_primary_sketch": false,
                         "base_waypoints": ordered_poly,
                         "spline_points": ordered_poly,
@@ -11235,6 +11345,21 @@ fn route_harness(p: &HarnessParams) -> Result<String, PluginError> {
                     json!({
                         "harness_id": hid,
                         "route_kind": if all_straight { "polyline_fillet" } else { "sketch_route" },
+                        "corner_fillet": if all_straight {
+                            corner_fillet_info(
+                                if p.auto_bend_radius { "auto" } else { "none" },
+                                min_bend_r,
+                                p.auto_clamp_radius,
+                            )
+                        } else {
+                            Value::Null
+                        },
+                        "cable_points": if all_straight {
+                            json!(built.cable_curve_pts.as_ref().unwrap_or(&ordered_poly))
+                        } else {
+                            Value::Null
+                        },
+                        "cable_route_kind": if all_straight { json!("polyline_fillet") } else { Value::Null },
                         "owns_primary_sketch": false,
                         "base_waypoints": ordered_poly,
                         "spline_points": ordered_poly,
@@ -11846,6 +11971,15 @@ fn connect_points_line(p: &ConnectPointsParams) -> Result<String, PluginError> {
             json!({
                 "harness_id": hid,
                 "route_kind": if is_poly { "polyline_fillet" } else { "auto_spline_3d" },
+                "corner_fillet": if is_poly {
+                    corner_fillet_info(
+                        if built.jacket_sketch.is_some() { "auto" } else { "none" },
+                        bundle_od * 4.0,
+                        true,
+                    )
+                } else {
+                    Value::Null
+                },
                 "owns_primary_sketch": true,
                 "base_waypoints": pts,
                 "spline_points": pts,
@@ -14019,6 +14153,27 @@ fn delete_harness_entry(p: &DeleteHarnessParams) -> Result<String, PluginError> 
         }
     }
     let pmap_before = load_polarity_records();
+    // 표준 하네스에 `add-branch-core`로 덧붙인 가닥도 함께 삭제합니다.
+    let mut added_core_ids: Vec<&String> = Vec::new();
+    if !is_pol {
+        for did in &ids_to_delete {
+            let Some(arec) = pmap_before.get(did).filter(|r| r.get("plus").is_none() && r.get("minus").is_none()) else {
+                continue;
+            };
+            let (da, fc, rb) = cleanup_old_harness_ex(
+                arec,
+                u64::MAX,
+                &empty_bodies,
+                &empty_feats,
+                p.delete_source_sketch,
+                doc_snap.as_ref(),
+            );
+            deleted_any |= da;
+            feat_cnt += fc;
+            removed_bodies.extend(rb);
+            added_core_ids.push(did);
+        }
+    }
     let del_set_mk: HashSet<&str> = ids_to_delete.iter().map(String::as_str).collect();
     let remaining_ids: HashSet<String> = hmap_before
         .keys()
@@ -14086,7 +14241,11 @@ fn delete_harness_entry(p: &DeleteHarnessParams) -> Result<String, PluginError> 
                     }
                 }
             }
-            let _ = run_cmd("storage.patch", json!({ "patch": { "harnesses": Value::Object(h_patch) } }));
+            let mut patch = json!({ "harnesses": Value::Object(h_patch) });
+            for id in &added_core_ids {
+                patch["polarity_harnesses"][id.as_str()] = Value::Null;
+            }
+            let _ = run_cmd("storage.patch", json!({ "patch": patch }));
         }
     }
 
@@ -15297,7 +15456,11 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     };
     let cut_len = measured_len + 2.0 * p.end_slack_mm.max(0.0);
     if est_min_r.is_none() {
-        est_min_r = compute_min_curvature_radius(&sample_pts).map(|(r, _)| r);
+        est_min_r = if is_polyline_route {
+            min_bend_radius_for_route(&pts, edit_route_kind_for_sample, req_r_mm).map(|(r, _)| r)
+        } else {
+            compute_min_curvature_radius(&sample_pts).map(|(r, _)| r)
+        };
     }
     let (length_status, bend_status, overall_status) = evaluate_feasibility(
         target_total.unwrap_or(measured_len),
@@ -15384,6 +15547,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         end_core_targets: &[],
         straight_margin_mm: Some(p.terminal_straight_mm),
     };
+    let _core_color_guard = crate::strip_engine::CoreColorGuard::enter(old_rec.get("core_assignments"));
     let _edit_state_guard = ActiveBuildStateGuard::enter(
         &p.start_conn_gender,
         &p.end_conn_gender,
@@ -15823,6 +15987,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "harness_id": hid,
         "display_name": edit_custom_disp,
         "route_kind": new_route_kind,
+        "corner_fillet": if is_polyline_route { corner_fillet_info("auto", req_r_mm, true) } else { Value::Null },
         "owns_primary_sketch": true,
         "raw_guide_waypoints": base_pts,
         "base_waypoints": base_pts,
@@ -15929,6 +16094,8 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "core_index": old_rec.get("core_index").cloned().unwrap_or(Value::Null),
         "core_color": old_rec.get("core_color").cloned().unwrap_or(Value::Null),
         "core_color_hex": old_rec.get("core_color_hex").cloned().unwrap_or(Value::Null),
+        "core_assignments": old_rec.get("core_assignments").cloned().unwrap_or(Value::Null),
+        "load_current_a": old_rec.get("load_current_a").cloned().unwrap_or(Value::Null),
         "breakout_mm": old_rec.get("breakout_mm").cloned().unwrap_or(Value::Null),
         "breakout_pct": old_rec.get("breakout_pct").cloned().unwrap_or(Value::Null),
         "add_y_boot": old_rec.get("add_y_boot").cloned().unwrap_or(Value::Null),
@@ -15958,8 +16125,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         .as_deref()
         .and_then(|cpts| {
             let ck = built.cable_curve_kind.as_deref().unwrap_or(new_route_kind);
-            let (cs, _) = sample_centerline_for_kind(cpts, ck);
-            compute_min_curvature_radius(&cs).map(|(r, _)| r)
+            min_bend_radius_for_route(cpts, ck, req_r_mm).map(|(r, _)| r)
         })
         .or(est_min_r);
     let r_edit_str = final_est_min_r

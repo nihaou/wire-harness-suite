@@ -41,6 +41,11 @@ fn default_file_prefix() -> String { "harness_bom".to_string() }
 
 #[derive(Debug, Clone)]
 struct BomRow {
+    /// 저장소 키. 화면에 보이는 `harness_id`는 표시 이름이 있으면 그 이름입니다.
+    record_id: String,
+    core_color: Option<String>,
+    /// 넷리스트에서 배선한 심선별 전선 번호·핀·신호·색
+    cores: Vec<Value>,
     harness_id: String,
     category: String,
     from_port: String,
@@ -295,6 +300,13 @@ fn build_bom_rows(
 
         rows.push(BomRow {
             harness_id: crate::harness_mod::harness_display_label(&hid, rec),
+            record_id: hid.clone(),
+            core_color: rec
+                .get("core_color")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            cores: rec.get("core_assignments").and_then(|v| v.as_array()).cloned().unwrap_or_default(),
             category,
             from_port,
             to_port,
@@ -333,6 +345,15 @@ fn build_bom_rows(
                 }
             }
             let Some(rec) = pmap.get(&hid) else { continue };
+            // +/- 심선이 없는 기록은 표준 하네스에 덧붙인 가닥뿐이므로, 실제 가닥마다 한 줄씩 집계합니다.
+            if rec.get("plus").is_none() && rec.get("minus").is_none() {
+                let owner = hmap
+                    .get(&hid)
+                    .map(|h| crate::harness_mod::harness_display_label(&hid, h))
+                    .unwrap_or_else(|| hid.clone());
+                push_added_core_rows(&mut rows, &hid, &owner, rec);
+                continue;
+            }
             let core_od = rec.get("core_od_mm").and_then(|v| v.as_f64()).unwrap_or(2.4);
             let jacket_od = rec.get("jacket_od_mm").and_then(|v| v.as_f64()).unwrap_or(core_od * 2.5);
             let strip_s = rec.get("strip_start_mm").and_then(|v| v.as_f64()).unwrap_or(12.0);
@@ -355,6 +376,9 @@ fn build_bom_rows(
             let (unit_g, est_g) = estimate_harness_weight_g("custom", core_cnt, jacket_od, core_od, cut_avg, true);
             rows.push(BomRow {
                 harness_id: crate::harness_mod::harness_display_label(&hid, rec),
+                record_id: hid.clone(),
+                core_color: None,
+                cores: Vec::new(),
                 category: "Polarity".to_string(),
                 from_port: "-".to_string(),
                 to_port: "-".to_string(),
@@ -386,6 +410,50 @@ fn build_bom_rows(
     rows
 }
 
+/// 표준 하네스에 `add-branch-core`로 추가한 가닥을 실제 외경·길이로 한 줄씩 집계합니다.
+fn push_added_core_rows(rows: &mut Vec<BomRow>, hid: &str, owner: &str, rec: &Value) {
+    let branches = rec.get("branches").and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or(&[]);
+    for (idx, b) in branches.iter().enumerate() {
+        let num = |key: &str| b.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let role = b.get("role").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        // v1.32.2 이하 기록에는 외경이 없어 당시 기본값을 씁니다.
+        let od = b.get("core_od_mm").and_then(|v| v.as_f64()).unwrap_or(2.4);
+        let (strip_s, strip_e, len) = (num("strip_start_mm"), num("strip_end_mm"), num("length_mm"));
+        let cut = len + strip_s + strip_e;
+        let (unit_g, est_g) = estimate_harness_weight_g("custom", 1, od, od, cut, false);
+        rows.push(BomRow {
+            harness_id: format!("{owner} 추가가닥 {}", idx + 1),
+            record_id: hid.to_string(),
+            core_color: Some(role.clone()).filter(|s| !s.is_empty()),
+            cores: Vec::new(),
+            category: "AddedCore".to_string(),
+            from_port: "-".to_string(),
+            to_port: "-".to_string(),
+            signal_name: role,
+            wire_spec_label: format!("Core Ø{od:.1}mm"),
+            wire_count: 1,
+            jacket_od_mm: od,
+            core_od_mm: od,
+            harness_style: "solid".to_string(),
+            strip_start_mm: strip_s,
+            strip_end_mm: strip_e,
+            terminal_finish: "없음".to_string(),
+            terminal_qty: 0,
+            end_slack_mm: 0.0,
+            measured_length_mm: len,
+            cut_length_mm: cut,
+            total_core_cut_mm: cut,
+            unit_weight_g_per_m: unit_g,
+            est_weight_g: est_g,
+            ampacity_a: 0.0,
+            clamp_count: 0,
+            branch_count: 0,
+            sleeve_count: 0,
+            status: "PASS".to_string(),
+        });
+    }
+}
+
 fn aggregate_rollups(rows: &[BomRow]) -> BTreeMap<String, SpecRollup> {
     let mut map: BTreeMap<String, SpecRollup> = BTreeMap::new();
     for r in rows {
@@ -401,7 +469,7 @@ fn aggregate_rollups(rows: &[BomRow]) -> BTreeMap<String, SpecRollup> {
     map
 }
 
-fn csv_escape(s: &str) -> String {
+pub(crate) fn csv_escape(s: &str) -> String {
     if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
@@ -460,10 +528,10 @@ fn render_csv(rows: &[BomRow], rollups: &BTreeMap<String, SpecRollup>, netlist: 
     }
     if !netlist.is_empty() {
         out.push_str("\r\n# From_To_Wire_Netlist\r\n");
-        out.push_str("Wire_ID,From_Port,From_Pin,To_Port,To_Pin,Signal,Wire_Spec,Color\r\n");
+        out.push_str("Wire_ID,From_Port,From_Pin,To_Port,To_Pin,Signal,Wire_Spec,Color,Length_Hint_mm,Current_A\r\n");
         for w in netlist {
             out.push_str(&format!(
-                "{},{},{},{},{},{},{},{}\r\n",
+                "{},{},{},{},{},{},{},{},{},{}\r\n",
                 csv_escape(w.get("wire_id").and_then(|v| v.as_str()).unwrap_or("")),
                 csv_escape(w.get("from_port").and_then(|v| v.as_str()).unwrap_or("")),
                 csv_escape(w.get("from_pin").and_then(|v| v.as_str()).unwrap_or("")),
@@ -472,6 +540,8 @@ fn render_csv(rows: &[BomRow], rollups: &BTreeMap<String, SpecRollup>, netlist: 
                 csv_escape(w.get("signal").and_then(|v| v.as_str()).unwrap_or("")),
                 csv_escape(w.get("wire_spec").and_then(|v| v.as_str()).unwrap_or("")),
                 csv_escape(w.get("color").and_then(|v| v.as_str()).unwrap_or("")),
+                w.get("length_hint_mm").and_then(|v| v.as_f64()).map(|v| v.to_string()).unwrap_or_default(),
+                w.get("current_a").and_then(|v| v.as_f64()).map(|v| v.to_string()).unwrap_or_default(),
             ));
         }
     }
@@ -544,7 +614,7 @@ fn render_markdown(rows: &[BomRow], rollups: &BTreeMap<String, SpecRollup>, netl
     out
 }
 
-fn sanitize_file_prefix(raw: &str) -> String {
+pub(crate) fn sanitize_file_prefix(raw: &str, fallback: &str) -> String {
     let clean: String = raw
         .trim()
         .chars()
@@ -552,7 +622,7 @@ fn sanitize_file_prefix(raw: &str) -> String {
         .take(64)
         .collect();
     if clean.is_empty() {
-        "harness_bom".to_string()
+        fallback.to_string()
     } else {
         clean
     }
@@ -626,60 +696,57 @@ fn select_marker_tube_id_mm(wire_od_mm: f64) -> f64 {
 }
 
 /// 현장 열전사 튜브 마킹기(캐논/맥스/브라더 등) 임포트용 와이어 라벨 CSV를 생성합니다.
-fn render_wire_marker_csv(rows: &[BomRow], hmap: &serde_json::Map<String, Value>) -> String {
+/// 심선마다 양단에 하나씩 만들며, 넷리스트로 배선한 심선은 전선 번호·핀·신호·색을 그대로 씁니다.
+fn render_wire_marker_csv(rows: &[BomRow]) -> String {
     let mut out = String::from(
-        "Marker_No,Harness_ID,End_Side,Label_Text,Signal,Wire_Spec,Core_Color,Tube_ID_mm,Marker_Length_mm,Qty\n",
+        "Marker_No,Harness_ID,End_Side,Label_Text,Signal,Wire_Spec,Core_Color,Tube_ID_mm,Marker_Length_mm,Qty,Wire_ID,From_Pin,To_Pin\n",
     );
     let mut seq = 1usize;
     for r in rows {
-        let rec = hmap.get(&r.harness_id);
-        let stored_color = rec
-            .and_then(|v| v.get("core_color"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
-        let is_single_core = r.wire_count <= 1;
-        let tube_id = select_marker_tube_id_mm(if is_single_core { r.core_od_mm } else { r.jacket_od_mm });
-        let sig = if r.signal_name.is_empty() { "-" } else { r.signal_name.as_str() };
-        if is_single_core {
-            let col = stored_color.unwrap_or("BLK");
-            let lbl_from = format!("{}-{}({})", r.harness_id, r.from_port, col);
-            let lbl_to = format!("{}-{}({})", r.harness_id, r.to_port, col);
-            for (side, lbl) in [("FROM", lbl_from), ("TO", lbl_to)] {
+        let single = r.wire_count <= 1;
+        let tube_id = select_marker_tube_id_mm(r.core_od_mm);
+        for ci in 0..r.wire_count.max(1) as usize {
+            let core = r.cores.get(ci);
+            let text = |key: &str| core.and_then(|c| c.get(key)).and_then(|v| v.as_str()).unwrap_or("");
+            let palette = CORE_PALETTE[ci % CORE_PALETTE.len()].0;
+            let col = match text("color_tag") {
+                "" if single => r.core_color.as_deref().unwrap_or("BLK"),
+                "" => palette,
+                tag => tag,
+            };
+            let (wire_id, from_pin, to_pin) = (text("wire_id"), text("from_pin"), text("to_pin"));
+            let (lbl_from, lbl_to) = if !wire_id.is_empty() {
+                let end = |port: &str, pin: &str| if pin.is_empty() { port.to_string() } else { format!("{port}-{pin}") };
+                let (from, to) = (end(&r.from_port, from_pin), end(&r.to_port, to_pin));
+                (format!("{wire_id}[{col}] {from}->{to}"), format!("{wire_id}[{col}] {to}<-{from}"))
+            } else if single {
+                (
+                    format!("{}-{}({col})", r.harness_id, r.from_port),
+                    format!("{}-{}({col})", r.harness_id, r.to_port),
+                )
+            } else {
+                (
+                    format!("{}#{}[{col}]->{}", r.harness_id, ci + 1, r.to_port),
+                    format!("{}#{}[{col}]<-{}", r.harness_id, ci + 1, r.from_port),
+                )
+            };
+            let sig = [text("signal"), if core.is_some() { "" } else { r.signal_name.as_str() }, "-"]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or("-");
+            for (side, lbl) in [("FROM", &lbl_from), ("TO", &lbl_to)] {
                 out.push_str(&format!(
-                    "M{:03},{},{},{},{},{},{},{:.1},20.0,1\n",
-                    seq,
+                    "M{seq:03},{},{side},{},{},{},{},{tube_id:.1},20.0,1,{},{},{}\n",
                     csv_escape(&r.harness_id),
-                    side,
-                    csv_escape(&lbl),
+                    csv_escape(lbl),
                     csv_escape(sig),
                     csv_escape(&r.wire_spec_label),
                     csv_escape(col),
-                    tube_id
+                    csv_escape(wire_id),
+                    csv_escape(from_pin),
+                    csv_escape(to_pin),
                 ));
                 seq += 1;
-            }
-        } else {
-            // 다심 케이블: 외피 양단 라벨 + 심선별(최대 24심) 튜브 마커 생성
-            let n_cores = (r.wire_count as usize).min(24);
-            let core_tube = select_marker_tube_id_mm(r.core_od_mm);
-            for ci in 0..n_cores {
-                let col = CORE_PALETTE[ci % CORE_PALETTE.len()].0;
-                let lbl_from = format!("{}#{}[{}]->{}", r.harness_id, ci + 1, col, r.to_port);
-                let lbl_to = format!("{}#{}[{}]<-{}", r.harness_id, ci + 1, col, r.from_port);
-                for (side, lbl) in [("FROM", lbl_from), ("TO", lbl_to)] {
-                    out.push_str(&format!(
-                        "M{:03},{},{},{},{},{},{},{:.1},20.0,1\n",
-                        seq,
-                        csv_escape(&r.harness_id),
-                        side,
-                        csv_escape(&lbl),
-                        csv_escape(sig),
-                        csv_escape(&r.wire_spec_label),
-                        col,
-                        core_tube
-                    ));
-                    seq += 1;
-                }
             }
         }
     }
@@ -715,15 +782,15 @@ pub(crate) fn execute_bom_entry(params: &str) -> Result<String, PluginError> {
     let hmap = load_harness_records();
     let csv_text = render_csv(&rows, &rollups, &netlist);
     let md_text = render_markdown(&rows, &rollups, &netlist);
-    let markers_csv = render_wire_marker_csv(&rows, &hmap);
-    let prefix = sanitize_file_prefix(&p.file_prefix);
+    let markers_csv = render_wire_marker_csv(&rows);
+    let prefix = sanitize_file_prefix(&p.file_prefix, "harness_bom");
 
     // 스플라이스 · 관통 그로밋 · 케이블타이/테이핑 부자재 집계
     let mut splice_count = 0u32;
     let mut grommet_count = 0u32;
     let mut tie_count = 0u32;
-    for r in &rows {
-        if let Some(rec) = hmap.get(&r.harness_id) {
+    for r in rows.iter().filter(|r| !matches!(r.category.as_str(), "Polarity" | "AddedCore")) {
+        if let Some(rec) = hmap.get(&r.record_id) {
             if rec.get("is_splice").and_then(|v| v.as_bool()).unwrap_or(false) {
                 splice_count += 1;
             }
@@ -830,6 +897,7 @@ pub(crate) fn execute_bom_entry(params: &str) -> Result<String, PluginError> {
         .map(|r| {
             json!({
                 "harness_id": r.harness_id,
+                "record_id": r.record_id,
                 "category": r.category,
                 "from_port": r.from_port,
                 "to_port": r.to_port,

@@ -4,17 +4,77 @@
 //! - IEC 60364 다심 묶음 발열 디레이팅 + 주위 온도 보정 허용전류, 실측 선장 기반 전압강하(ΔV / %) + 권장 굵기 제안,
 //!   및 전원선↔신호/통신선 3D EMI 최소 이격 검사를 수행합니다.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::harness_mod::{
-    dist3, invalid_input, is_preview_mode, load_harness_records, log_msg, parse_vec3,
+    dist3, min_polyline_corner_radius, invalid_input, is_preview_mode, load_harness_records, log_msg, parse_vec3,
     resolve_harness_selection, run_cmd, sanitize_dialog_text, save_harness_record_inner,
 };
 use crate::host::{Level, PluginError};
 use crate::specs::{estimate_area_sq, find_wire_resolved, WIRE_TABLE};
 use crate::strip_engine::{compute_min_curvature_radius, sample_centerline_for_kind};
+
+/// 요청한 검사 중 하나라도 수행하지 못했고 다른 위반은 없을 때의 판정. PASS와 구분해야 합니다.
+pub(crate) const STATUS_INCOMPLETE: &str = "INCOMPLETE";
+
+enum BendCheck {
+    /// 꺾임·곡률이 없는 직선 경로
+    Straight,
+    Radius(f64, [f64; 3]),
+    Unknown(&'static str),
+}
+
+/// 실제 케이블 곡선(`cable_points` 우선)에서 최소 굽힘 반경을 구합니다.
+fn measure_min_bend(rec: &Value, default_fillet_r_mm: f64) -> BendCheck {
+    let route_kind = rec.get("route_kind").and_then(|v| v.as_str()).unwrap_or("auto_spline_3d");
+    let has_cable_pts = rec
+        .get("cable_points")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len() >= 2)
+        .unwrap_or(false);
+    let (pts, kind) = if has_cable_pts || route_kind != "polyline_fillet" {
+        crate::branch_sleeve_mod::resolve_actual_cable_curve(rec)
+    } else {
+        let pts = rec
+            .get("spline_points")
+            .or_else(|| rec.get("base_waypoints"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(parse_vec3).collect())
+            .unwrap_or_default();
+        (pts, route_kind.to_string())
+    };
+    if pts.len() < 2 {
+        return BendCheck::Unknown("저장된 경로 좌표가 없음");
+    }
+    if kind != "polyline_fillet" {
+        let (samples, _) = sample_centerline_for_kind(&pts, &kind);
+        return match compute_min_curvature_radius(&samples) {
+            Some((r, pt)) => BendCheck::Radius(r, pt),
+            None => BendCheck::Straight,
+        };
+    }
+    let info = rec.get("corner_fillet").filter(|v| v.is_object());
+    // 필렛 정보가 없는 이전 버전 레코드는 바디 이름(`*_Edge`)으로 모서리 추종 경로를 구분합니다.
+    let legacy_edge = info.is_none()
+        && rec.get("body").and_then(|v| v.as_str()).map(|b| b.ends_with("_Edge")).unwrap_or(false);
+    let mode = info.and_then(|i| i.get("mode")).and_then(|v| v.as_str()).unwrap_or("auto");
+    let target = info
+        .and_then(|i| i.get("target_r_mm"))
+        .or_else(|| rec.get("req_r_mm"))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(default_fillet_r_mm);
+    let clamp = info.and_then(|i| i.get("auto_clamp")).and_then(|v| v.as_bool()).unwrap_or(true);
+    match min_polyline_corner_radius(&pts, target, mode != "none", clamp) {
+        None => BendCheck::Straight,
+        Some(_) if mode == "body_edges" || legacy_edge => {
+            BendCheck::Unknown("바디 모서리를 따라간 경로라 코너 곡률을 알 수 없음")
+        }
+        Some((r, pt)) => BendCheck::Radius(r, pt),
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct DrcParams {
@@ -32,6 +92,8 @@ struct DrcParams {
     check_bend_radius: bool,
     #[serde(default)]
     load_current_a: f64,
+    #[serde(default)]
+    harness_currents: String,
     #[serde(default = "default_sys_v")]
     system_voltage_v: f64,
     #[serde(default = "default_max_vdrop")]
@@ -68,10 +130,42 @@ pub(crate) fn bundle_derating_factor(wire_count: u32) -> f64 {
     }
 }
 
-/// 주위 온도 보정 계수 (기준 30°C, PVC 도체 최고 허용 70°C)
-pub(crate) fn temp_derating_factor(ambient_c: f64) -> f64 {
-    let t = ambient_c.clamp(-20.0, 65.0);
-    (((70.0 - t) / 40.0).max(0.1)).sqrt().clamp(0.35, 1.22)
+/// 주위 온도 보정 계수 (기준 30°C, `max_temp_c`는 전선의 도체 최고 허용 온도).
+/// 주위 온도가 허용 온도에 이르면 흘릴 수 있는 전류가 없으므로 0입니다.
+pub(crate) fn temp_derating_factor(ambient_c: f64, max_temp_c: f64) -> f64 {
+    let (t, max) = (ambient_c.max(-20.0), max_temp_c.max(40.0));
+    ((max - t).max(0.0) / (max - 30.0)).sqrt().min(1.22)
+}
+
+/// `H_R1=40, H_R2=0.5` 형식의 하네스별 부하 전류를 읽습니다. 표시 이름도 쓸 수 있습니다.
+fn parse_harness_currents(raw: &str, map: &serde_json::Map<String, Value>) -> Result<HashMap<String, f64>, PluginError> {
+    let mut out = HashMap::new();
+    for item in raw.split([',', ';', '\n']).map(str::trim).filter(|s| !s.is_empty()) {
+        let bad = |why: &str| invalid_input("harness_currents", format!("'{item}': {why} (예: H_R1=40, H_R2=0.5)"));
+        let (name, amps) = item.rsplit_once('=').ok_or_else(|| bad("'하네스=전류' 형식이 아닙니다"))?;
+        let name = name.trim();
+        let amps = amps.trim().trim_end_matches(['A', 'a']).trim_end();
+        let amps = amps.parse::<f64>().ok().filter(|a| a.is_finite() && (0.0..=1000.0).contains(a));
+        let amps = amps.ok_or_else(|| bad("전류는 0~1000 사이 숫자여야 합니다"))?;
+        let mut ids: Vec<&String> = map.keys().filter(|id| id.eq_ignore_ascii_case(name)).collect();
+        if ids.is_empty() {
+            ids = map
+                .iter()
+                .filter(|(id, rec)| crate::harness_mod::harness_display_label(id, rec) == name)
+                .map(|(id, _)| id)
+                .collect();
+        }
+        match ids.as_slice() {
+            [id] => out.insert((*id).clone(), amps),
+            [] => return Err(bad("저장된 하네스가 아닙니다")),
+            _ => return Err(bad("같은 표시 이름이 여러 개라 하네스 ID로 적어 주세요")),
+        };
+    }
+    Ok(out)
+}
+
+fn stored_load_current(rec: &Value) -> Option<f64> {
+    rec.get("load_current_a").and_then(|v| v.as_f64()).filter(|a| a.is_finite() && *a > 0.0)
 }
 
 /// 구리 도체 왕복(DC/단상 2선) 전압 강하(ΔV, ΔV%) 계산 및 허용치 충족 권장 전선 규격 제안
@@ -137,24 +231,115 @@ fn classify_emi_role(rec: &Value, load_a: f64, area_sq: f64, shielded: bool) -> 
     }
 }
 
-fn min_dist_between_polylines(a: &[[f64; 3]], b: &[[f64; 3]]) -> Option<(f64, [f64; 3])> {
-    if a.is_empty() || b.is_empty() {
+/// EMI 이격 계산용 중심선. 실제 케이블 곡선(`cable_points`)이 저장돼 있으면 우선합니다.
+fn emi_centerline(rec: &Value) -> Vec<[f64; 3]> {
+    let points = |key: &str| -> Option<Vec<[f64; 3]>> {
+        let pts: Vec<[f64; 3]> = rec.get(key)?.as_array()?.iter().filter_map(parse_vec3).collect();
+        (pts.len() >= 2).then_some(pts)
+    };
+    let route_kind = rec.get("route_kind").and_then(|v| v.as_str()).unwrap_or("auto_spline_3d");
+    let (pts, kind) = if let Some(pts) = points("cable_points") {
+        (pts, rec.get("cable_route_kind").and_then(|v| v.as_str()).unwrap_or(route_kind))
+    } else if let Some(pts) = points("spline_points").or_else(|| points("base_waypoints")) {
+        (pts, route_kind)
+    } else {
+        return Vec::new();
+    };
+    if kind == "polyline_fillet" {
+        return pts;
+    }
+    sample_centerline_for_kind(&pts, kind).0
+}
+
+/// 두 선분 사이의 최근접점 쌍 (Ericson, Real-Time Collision Detection 5.1.9)
+fn closest_points_on_segments(
+    p1: [f64; 3],
+    q1: [f64; 3],
+    p2: [f64; 3],
+    q2: [f64; 3],
+) -> ([f64; 3], [f64; 3]) {
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let at = |p: [f64; 3], d: [f64; 3], t: f64| [p[0] + d[0] * t, p[1] + d[1] * t, p[2] + d[2] * t];
+    let (d1, d2, r) = (sub(q1, p1), sub(q2, p2), sub(p1, p2));
+    let (a, e, f) = (dot(d1, d1), dot(d2, d2), dot(d2, r));
+    const EPS: f64 = 1e-12;
+    let (s, t) = if a <= EPS && e <= EPS {
+        (0.0, 0.0)
+    } else if a <= EPS {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = dot(d1, r);
+        if e <= EPS {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = dot(d1, d2);
+            let denom = a * e - b * b;
+            let s = if denom > EPS * a * e { ((b * f - c * e) / denom).clamp(0.0, 1.0) } else { 0.0 };
+            let t = (b * s + f) / e;
+            if t < 0.0 {
+                ((-c / a).clamp(0.0, 1.0), 0.0)
+            } else if t > 1.0 {
+                (((b - c) / a).clamp(0.0, 1.0), 1.0)
+            } else {
+                (s, t)
+            }
+        }
+    };
+    (at(p1, d1, s), at(p2, d2, t))
+}
+
+fn bounds(pts: &[[f64; 3]]) -> ([f64; 3], [f64; 3]) {
+    pts.iter().fold(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |(mut lo, mut hi), p| {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+        (lo, hi)
+    })
+}
+
+fn bounds_gap(a: &([f64; 3], [f64; 3]), b: &([f64; 3], [f64; 3])) -> f64 {
+    (0..3).map(|k| (a.0[k] - b.1[k]).max(b.0[k] - a.1[k]).max(0.0).powi(2)).sum::<f64>().sqrt()
+}
+
+/// 두 중심선의 최단 거리와 그 중간점. 선분끼리 계산하며 `cutoff` 이상 떨어져 있으면 None입니다.
+fn min_dist_between_polylines(a: &[[f64; 3]], b: &[[f64; 3]], cutoff: f64) -> Option<(f64, [f64; 3])> {
+    const CHUNK: usize = 12;
+    if a.len() < 2 || b.len() < 2 || bounds_gap(&bounds(a), &bounds(b)) >= cutoff {
         return None;
     }
-    let step_a = (a.len() / 24).max(1);
-    let step_b = (b.len() / 24).max(1);
-    let mut best_d = f64::INFINITY;
-    let mut best_mid = a[0];
-    for pa in a.iter().step_by(step_a) {
-        for pb in b.iter().step_by(step_b) {
-            let d = dist3(*pa, *pb);
-            if d < best_d {
-                best_d = d;
-                best_mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])];
+    // 선분을 묶음으로 나눠 경계 상자가 먼 쌍은 건너뜁니다.
+    let chunks = |pts: &[[f64; 3]]| -> Vec<(usize, usize, ([f64; 3], [f64; 3]))> {
+        (0..pts.len() - 1)
+            .step_by(CHUNK)
+            .map(|i| {
+                let end = (i + CHUNK).min(pts.len() - 1);
+                (i, end, bounds(&pts[i..=end]))
+            })
+            .collect()
+    };
+    let (ca, cb) = (chunks(a), chunks(b));
+    let mut best: Option<(f64, [f64; 3])> = None;
+    let mut limit = cutoff;
+    for (a0, a1, abox) in &ca {
+        for (b0, b1, bbox) in &cb {
+            if bounds_gap(abox, bbox) >= limit {
+                continue;
+            }
+            for sa in a[*a0..=*a1].windows(2) {
+                for sb in b[*b0..=*b1].windows(2) {
+                    let (pa, pb) = closest_points_on_segments(sa[0], sa[1], sb[0], sb[1]);
+                    let d = dist3(pa, pb);
+                    if d < limit {
+                        limit = d;
+                        best = Some((d, [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])]));
+                    }
+                }
             }
         }
     }
-    if best_d.is_finite() { Some((best_d, best_mid)) } else { None }
+    best
 }
 
 pub(crate) fn update_drc_dialog_fields(values_str: &str) -> Result<String, PluginError> {
@@ -171,7 +356,11 @@ pub(crate) fn update_drc_dialog_fields(values_str: &str) -> Result<String, Plugi
     let mut patch = serde_json::Map::new();
 
     if check_all {
-        let msg = format!("전체 DRC 검사 대상: 총 {}개 하네스 (간섭·이격·굽힘반경 일괄 검사)", map.len());
+        let with_current = map.values().filter(|r| stored_load_current(r).is_some()).count();
+        let msg = format!(
+            "전체 DRC 검사 대상: 총 {}개 하네스 (간섭·이격·굽힘반경 일괄 검사, 부하 전류 저장 {with_current}개)",
+            map.len()
+        );
         patch.insert("selected_info".to_string(), json!({ "value": sanitize_dialog_text(&msg, 260) }));
     } else if let Some((hid, rec)) = resolve_harness_selection(&target_harness, manual_id, &map) {
         if hid.chars().count() <= 80 {
@@ -179,7 +368,8 @@ pub(crate) fn update_drc_dialog_fields(values_str: &str) -> Result<String, Plugi
         }
         let od = rec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let prev = rec.get("overall_status").and_then(|v| v.as_str()).unwrap_or("PASS");
-        let msg = format!("검사 대상: {hid} (외피 Ø{od:.1}mm, 현재 판정: {prev})");
+        let amps = stored_load_current(&rec).map(|a| format!(", 저장 전류 {a}A")).unwrap_or_default();
+        let msg = format!("검사 대상: {hid} (외피 Ø{od:.1}mm, 현재 판정: {prev}{amps})");
         patch.insert("selected_info".to_string(), json!({ "value": sanitize_dialog_text(&msg, 260) }));
     } else {
         let mut ids: Vec<String> = map.keys().cloned().collect();
@@ -193,6 +383,16 @@ pub(crate) fn update_drc_dialog_fields(values_str: &str) -> Result<String, Plugi
     }
 
     Ok(Value::Object(patch).to_string())
+}
+
+/// 현재 본체가 이전 DRC에서 경고색으로 칠해진 상태인지 판단합니다.
+fn was_tinted_by_drc(rec: &Value, body: Option<&str>) -> bool {
+    let Some(body) = body else { return false };
+    if let Some(saved) = rec.get("drc_tinted_body") {
+        return saved.as_str() == Some(body);
+    }
+    // v1.32.2 이하 기록에는 칠한 바디가 없으므로 이전 판정으로 추정합니다.
+    matches!(rec.pointer("/drc_report/status").and_then(|v| v.as_str()), Some("NG" | "WARN"))
 }
 
 /// SolidCraft 0.78.0+ 발광(Glow / emissive, #40816) 외관 적용 헬퍼.
@@ -276,9 +476,13 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
         return Err(invalid_input("target_harness", "검사할 저장된 하네스가 없습니다."));
     }
 
+    let harness_currents = parse_harness_currents(&p.harness_currents, &map)?;
+
     // 현재 디자인의 모든 바디 목록 조회 (간섭·이격 검사 대상 분리)
+    let mut doc_bodies_error: Option<String> = None;
     let all_doc_bodies: Vec<String> = if p.check_interference {
         run_cmd("document.inspect", json!({ "timeline": false, "bodies": "names" }))
+            .map_err(|e| doc_bodies_error = Some(format!("{e:?}")))
             .ok()
             .and_then(|d| {
                 d.get("bodies").and_then(|v| v.as_array()).map(|arr| {
@@ -297,13 +501,31 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
     let mut marker_bodies: Vec<String> = Vec::new();
     let mut total_ng = 0usize;
     let mut total_warn = 0usize;
+    let mut total_unchecked = 0usize;
     let doc_snap_markers = if !in_preview {
         run_cmd("document.inspect", json!({ "timeline": "summary", "bodies": "names" })).ok()
     } else {
         None
     };
 
+    // 다른 하네스의 중심선은 검사 대상마다 다시 계산하지 않고 재사용합니다.
+    // 입력한 전류 하나는 검사 대상이 하나일 때만 씁니다. 여러 하네스에 같은 전류를 적용하지 않습니다.
+    let single_target = targets.len() == 1;
+    let mut no_current: Vec<String> = Vec::new();
+    let mut emi_lines: HashMap<String, Vec<[f64; 3]>> = HashMap::new();
     for (hid, mut rec) in targets {
+        // 부하 전류는 하네스마다 따로 저장합니다. 이번에 입력한 값이 저장값보다 우선합니다.
+        let entered_a = harness_currents
+            .get(&hid)
+            .copied()
+            .or_else(|| (single_target && p.load_current_a > 0.0).then_some(p.load_current_a));
+        let load_a = entered_a.or_else(|| stored_load_current(&rec)).unwrap_or(0.0);
+        if let Some(a) = entered_a {
+            rec["load_current_a"] = json!(a);
+        }
+        if load_a <= 0.0 {
+            no_current.push(hid.clone());
+        }
         // v1.3.7: 재검사 시 기존 DRC 마커 구체가 누적되지 않도록 이전 DRC_{hid}_* 구체를 먼저 정리
         if !in_preview {
             let saved_b: Vec<String> = rec
@@ -326,15 +548,22 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
         let mut h_marker_bodies: Vec<String> = Vec::new();
         let mut h_marker_feats: Vec<u64> = Vec::new();
         let od = rec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(6.0);
-        let wire_spec = rec.get("wire_spec").and_then(|v| v.as_str()).unwrap_or("kiv_1.5sq");
+        // 생성·수정과 동일하게 커스텀 규격 ID가 있으면 `wire_spec`보다 우선합니다.
+        let wire_spec = rec
+            .get("custom_wire_spec_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| rec.get("wire_spec").and_then(|v| v.as_str()))
+            .unwrap_or("kiv_1.5sq");
         let duty = rec.get("routing_duty").and_then(|v| v.as_str()).unwrap_or("fixed");
         let override_m = rec.get("bend_mult_override").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let bend_r_mm = rec.get("bend_radius_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let bend_factor = rec.get("bend_factor").and_then(|v| v.as_f64()).unwrap_or(4.0);
-        let route_kind = rec.get("route_kind").and_then(|v| v.as_str()).unwrap_or("auto_spline_3d");
 
         let sizing_mode = rec.get("sizing_mode").and_then(|v| v.as_str()).unwrap_or("wire");
-        let spec_resolved = find_wire_resolved(wire_spec);
+        // 외경 직접 입력(custom)은 전선 규격을 모르므로 남아 있는 `wire_spec` 기본값으로 판정하지 않습니다.
+        let spec_resolved = if sizing_mode == "custom" { None } else { find_wire_resolved(wire_spec) };
         let (base_req_r_mm, _) = crate::harness_mod::resolve_effective_bend_radius_ex(
             sizing_mode,
             wire_spec,
@@ -364,20 +593,17 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
 
         let mut h_status = "PASS";
         let mut issues: Vec<String> = Vec::new();
+        // 요청했지만 수행하지 못한 검사 목록 (조용히 PASS로 넘어가지 않도록 별도 보고)
+        let mut unchecked: Vec<String> = Vec::new();
         let mut min_bend_r_mm: Option<f64> = None;
         let mut worst_bend_pt: Option<[f64; 3]> = None;
 
         // 1) 최소 굽힘 반경 검사
         if p.check_bend_radius {
-            let pts: Vec<[f64; 3]> = rec
-                .get("spline_points")
-                .or_else(|| rec.get("base_waypoints"))
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(parse_vec3).collect())
-                .unwrap_or_default();
-            if pts.len() >= 3 {
-                let (samples, _) = sample_centerline_for_kind(&pts, route_kind);
-                if let Some((min_r, wpt)) = compute_min_curvature_radius(&samples) {
+            match measure_min_bend(&rec, od * bend_factor.max(1.0)) {
+                BendCheck::Straight => {}
+                BendCheck::Unknown(why) => unchecked.push(format!("굽힘 반경 검사 불가: {why}")),
+                BendCheck::Radius(min_r, wpt) => {
                     min_bend_r_mm = Some((min_r * 100.0).round() / 100.0);
                     worst_bend_pt = Some(wpt);
                     if min_r < od * 0.5 {
@@ -455,6 +681,12 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
         let mut near_count = 0usize;
         let mut min_clearance_found: Option<f64> = None;
 
+        if p.check_interference && all_doc_bodies.is_empty() {
+            unchecked.push(match &doc_bodies_error {
+                Some(e) => format!("간섭·이격 검사 불가: 바디 목록 조회 실패 ({e})"),
+                None => "간섭·이격 검사 불가: 디자인의 바디 목록이 비어 있음".to_string(),
+            });
+        }
         if p.check_interference && !all_doc_bodies.is_empty() {
             let mut own_bodies: Vec<String> = rec
                 .get("all_bodies")
@@ -477,9 +709,12 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                 .cloned()
                 .collect();
 
+            if live_own.is_empty() {
+                unchecked.push("간섭·이격 검사 불가: 디자인에서 이 하네스의 바디를 찾을 수 없음".to_string());
+            }
             if !live_own.is_empty() && !against.is_empty() {
                 let clr_req = p.min_clearance_mm.clamp(0.0, 100.0);
-                if let Ok(clr_res) = run_cmd(
+                match run_cmd(
                     "inspect.clearance",
                     json!({
                         "bodies": live_own,
@@ -488,6 +723,8 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                         "min_volume": 0.01
                     }),
                 ) {
+                    Err(e) => unchecked.push(format!("간섭·이격 검사 불가: inspect.clearance 실패 ({e:?})")),
+                    Ok(clr_res) => {
                     if let Some(overlaps) = clr_res.get("overlaps").and_then(|v| v.as_array()) {
                         overlap_count = overlaps.len();
                         for (idx, ov) in overlaps.iter().enumerate() {
@@ -534,6 +771,7 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                             }
                         }
                     }
+                    }
                 }
             }
         }
@@ -551,10 +789,19 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
             .unwrap_or_else(|| estimate_area_sq(wire_spec, single_od));
         let measured_len = rec.get("measured_length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let derate_bundle = bundle_derating_factor(wire_count);
-        let derate_temp = temp_derating_factor(p.ambient_temp_c);
+        let max_temp_c = spec_resolved.as_ref().map(|w| w.max_temp_c).unwrap_or(70.0);
+        let derate_temp = temp_derating_factor(p.ambient_temp_c, max_temp_c);
         let derated_ampacity = spec_resolved
             .as_ref()
             .map(|w| w.ampacity_a * derate_bundle * derate_temp);
+
+        if let Some(ws) = spec_resolved.as_ref().filter(|w| p.ambient_temp_c >= w.max_temp_c) {
+            h_status = "NG";
+            issues.push(format!(
+                "주위 온도 초과: {:.0}°C ≥ {} 허용 온도 {:.0}°C",
+                p.ambient_temp_c, ws.label, ws.max_temp_c
+            ));
+        }
 
         let mut ampacity_status = "SKIPPED";
         let mut vdrop_v: Option<f64> = None;
@@ -580,23 +827,23 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                 crate::specs::format_military_part_code(eff_e, e_gen_drc, od, wire_count)
             });
 
-        if p.load_current_a > 0.0 {
+        if load_a > 0.0 {
             if let (Some(ref ws), Some(eff_amp)) = (&spec_resolved, derated_ampacity) {
-                if p.load_current_a > eff_amp {
+                if load_a > eff_amp {
                     h_status = "NG";
                     ampacity_status = "OVERLOAD";
                     issues.push(format!(
                         "전류 용량 초과(디레이팅 반영): 부하 {:.1}A > {} 유효허용전류 {:.1}A (단선 {:.1}A × {}심 {:.2} × {:.0}°C {:.2})",
-                        p.load_current_a, ws.label, eff_amp, ws.ampacity_a, wire_count, derate_bundle, p.ambient_temp_c, derate_temp
+                        load_a, ws.label, eff_amp, ws.ampacity_a, wire_count, derate_bundle, p.ambient_temp_c, derate_temp
                     ));
-                } else if p.load_current_a > eff_amp * 0.8 {
+                } else if load_a > eff_amp * 0.8 {
                     if h_status == "PASS" {
                         h_status = "WARN";
                     }
                     ampacity_status = "HIGH_LOAD";
                     issues.push(format!(
                         "전류 부하율 80% 초과(디레이팅 반영): {:.1}A / 유효 {:.1}A",
-                        p.load_current_a, eff_amp
+                        load_a, eff_amp
                     ));
                 } else {
                     ampacity_status = "OK";
@@ -605,14 +852,14 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
             if let Some((_, _, _, _, Some(conn_amp))) =
                 crate::specs::effective_connector_wire_range(s_fin_for_amp, e_fin_for_amp)
             {
-                if p.load_current_a > conn_amp {
+                if load_a > conn_amp {
                     h_status = "NG";
                     ampacity_status = "OVERLOAD";
                     issues.push(format!(
                         "커넥터 정격 전류 초과: 부하 {:.1}A > 커넥터 정격 {:.1}A",
-                        p.load_current_a, conn_amp
+                        load_a, conn_amp
                     ));
-                } else if p.load_current_a > conn_amp * 0.8 && ampacity_status != "OVERLOAD" {
+                } else if load_a > conn_amp * 0.8 && ampacity_status != "OVERLOAD" {
                     if h_status == "PASS" {
                         h_status = "WARN";
                     }
@@ -621,13 +868,25 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                     }
                     issues.push(format!(
                         "커넥터 전류 부하율 80% 초과: {:.1}A / 정격 {:.1}A",
-                        p.load_current_a, conn_amp
+                        load_a, conn_amp
                     ));
                 }
             }
-            if measured_len > 1.0 && p.system_voltage_v > 0.5 {
+            if spec_resolved.is_none() {
+                unchecked.push(if sizing_mode == "custom" {
+                    "허용 전류·전압 강하 검사 불가: 외경 직접 입력 전선이라 규격을 알 수 없음".to_string()
+                } else {
+                    format!("허용 전류·전압 강하 검사 불가: 등록되지 않은 전선 규격 '{wire_spec}'")
+                });
+            }
+            // 단면적을 모르면 전압 강하도 추정값으로 판정하지 않습니다.
+            let can_check_vdrop = spec_resolved.is_some() && p.system_voltage_v > 0.5;
+            if measured_len <= 1.0 && can_check_vdrop {
+                unchecked.push("전압 강하 검사 불가: 저장된 배선 길이가 없음".to_string());
+            }
+            if measured_len > 1.0 && can_check_vdrop {
                 let (dv, pct, rec_sp) = compute_voltage_drop(
-                    p.load_current_a,
+                    load_a,
                     measured_len,
                     area_sq,
                     p.system_voltage_v,
@@ -648,7 +907,7 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                         "전압 강하 초과: ΔV={dv:.2}V ({pct:.2}% > 기준 {:.1}%, {:.0}V/{:.1}A/{:.0}mm){}",
                         p.max_vdrop_pct,
                         p.system_voltage_v,
-                        p.load_current_a,
+                        load_a,
                         measured_len,
                         rec_sp.map(|s| format!(" → 권장 규격: {s}")).unwrap_or_default()
                     ));
@@ -662,16 +921,10 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
         let mut emi_violations: Vec<Value> = Vec::new();
         if p.check_emi_separation && map.len() >= 2 {
             let my_shielded = spec_resolved.as_ref().map(|w| w.shielded).unwrap_or(false);
-            let my_role = classify_emi_role(&rec, p.load_current_a, area_sq, my_shielded);
+            let my_role = classify_emi_role(&rec, load_a, area_sq, my_shielded);
             if my_role == "power" || my_role == "signal" {
-                let my_pts: Vec<[f64; 3]> = rec
-                    .get("spline_points")
-                    .or_else(|| rec.get("base_waypoints"))
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(parse_vec3).collect())
-                    .unwrap_or_default();
-                if my_pts.len() >= 2 {
-                    let (my_samp, _) = sample_centerline_for_kind(&my_pts, route_kind);
+                let my_line = emi_centerline(&rec);
+                if my_line.len() >= 2 {
                     let my_parent = rec.get("parent_harness_id").and_then(|v| v.as_str());
                     for (oid, orec) in &map {
                         if oid == &hid
@@ -684,28 +937,24 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                         let o_res = find_wire_resolved(ospec);
                         let o_area = o_res.as_ref().map(|w| w.area_sq).unwrap_or(1.5);
                         let o_shield = o_res.as_ref().map(|w| w.shielded).unwrap_or(false);
-                        let o_role = classify_emi_role(orec, 0.0, o_area, o_shield);
+                        let o_role = classify_emi_role(
+                            orec,
+                            harness_currents.get(oid).copied().or_else(|| stored_load_current(orec)).unwrap_or(0.0),
+                            o_area,
+                            o_shield,
+                        );
                         if !((my_role == "power" && o_role == "signal") || (my_role == "signal" && o_role == "power")) {
                             continue;
                         }
-                        let opts: Vec<[f64; 3]> = orec
-                            .get("spline_points")
-                            .or_else(|| orec.get("base_waypoints"))
-                            .and_then(|v| v.as_array())
-                            .map(|a| a.iter().filter_map(parse_vec3).collect())
-                            .unwrap_or_default();
-                        if opts.len() < 2 {
-                            continue;
-                        }
-                        let okind = orec.get("route_kind").and_then(|v| v.as_str()).unwrap_or("auto_spline_3d");
-                        let (osamp, _) = sample_centerline_for_kind(&opts, okind);
                         let o_od = orec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(4.0);
                         let req_emi = if my_shielded || o_shield {
                             (p.emi_min_clearance_mm * 0.4).max(5.0)
                         } else {
                             p.emi_min_clearance_mm.max(5.0)
                         };
-                        if let Some((center_d, mid_pt)) = min_dist_between_polylines(&my_samp, &osamp) {
+                        let o_line = emi_lines.entry(oid.clone()).or_insert_with(|| emi_centerline(orec));
+                        let cutoff = req_emi + 0.5 * (od + o_od);
+                        if let Some((center_d, mid_pt)) = min_dist_between_polylines(&my_line, o_line, cutoff) {
                             let surface_d = (center_d - 0.5 * (od + o_od)).max(0.0);
                             if surface_d < req_emi {
                                 if h_status == "PASS" {
@@ -734,7 +983,11 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
             }
         }
 
+        if h_status == "PASS" && !unchecked.is_empty() {
+            h_status = STATUS_INCOMPLETE;
+        }
         let mut glow_wire_applied = false;
+        let mut tinted_body: Option<String> = None;
         if p.show_violation_markers && matches!(h_status, "NG" | "WARN") {
             let wire_body_opt = rec
                 .get("jacket_body")
@@ -747,13 +1000,29 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                     ("#f4b400", 400.0)
                 };
                 glow_wire_applied = assign_drc_glow_appearance(&[wb], glow_col, glow_str);
+                tinted_body = Some(wb.to_string());
             }
+        }
+        let cur_body = rec
+            .get("jacket_body")
+            .or_else(|| rec.get("body"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if !in_preview && tinted_body.is_none() && was_tinted_by_drc(&rec, cur_body.as_deref()) {
+            // 이전 검사에서 빨강/노랑으로 칠한 배선을 원래 색으로 되돌립니다.
+            let jacket_color = rec.get("jacket_color").and_then(|v| v.as_str()).unwrap_or("auto");
+            let hex = crate::harness_mod::base_cable_color_hex(&rec, jacket_color);
+            let _ = run_cmd("appearance.assign", json!({ "bodies": [cur_body], "color": hex }));
         }
 
         if h_status == "NG" {
             total_ng += 1;
         } else if h_status == "WARN" {
             total_warn += 1;
+        }
+        if !unchecked.is_empty() {
+            total_unchecked += 1;
         }
 
         let drc_summary = json!({
@@ -769,6 +1038,8 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
             "overlap_count": overlap_count,
             "near_count": near_count,
             "min_clearance_mm": min_clearance_found,
+            "load_current_a": load_a,
+            "max_temp_c": spec_resolved.as_ref().map(|w| w.max_temp_c),
             "ampacity_status": ampacity_status,
             "derated_ampacity_a": derated_ampacity.map(|v| (v * 10.0).round() / 10.0),
             "bundle_derating": derate_bundle,
@@ -777,12 +1048,14 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
             "vdrop_status": vdrop_status,
             "recommended_wire": recommended_wire,
             "emi_violations": emi_violations,
-            "issues": issues
+            "issues": issues,
+            "unchecked": unchecked
         });
 
         if !in_preview {
             rec["drc_marker_bodies"] = json!(h_marker_bodies);
             rec["drc_marker_features"] = json!(h_marker_feats);
+            rec["drc_tinted_body"] = json!(tinted_body.unwrap_or_default());
             if p.update_harness_status {
                 rec["overall_status"] = json!(h_status);
                 rec["drc_report"] = drc_summary.clone();
@@ -791,15 +1064,22 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
         }
 
         log_msg(
-            if h_status == "NG" {
+            if h_status == "NG" || !unchecked.is_empty() {
                 Level::Warn
             } else {
                 Level::Info
             },
             &format!(
-                "[Harness-DRC] {hid} => {h_status} | 간섭={overlap_count}건, 이격미달={near_count}건, 최소R={:?}mm(기준 {req_r_mm:.1}mm) | {}",
+                "[Harness-DRC] {hid} => {h_status} | 간섭={overlap_count}건, 이격미달={near_count}건, 최소R={:?}mm(기준 {req_r_mm:.1}mm) | {}{}",
                 min_bend_r_mm,
-                if issues.is_empty() { "이상 없음".to_string() } else { issues.join(" ; ") }
+                if !issues.is_empty() {
+                    issues.join(" ; ")
+                } else if unchecked.is_empty() {
+                    "이상 없음".to_string()
+                } else {
+                    "발견된 위반 없음".to_string()
+                },
+                if unchecked.is_empty() { String::new() } else { format!(" | ⚠ {}", unchecked.join(" ; ")) }
             ),
         );
         reports.push(drc_summary);
@@ -809,18 +1089,36 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
         "NG"
     } else if total_warn > 0 {
         "WARN"
+    } else if total_unchecked > 0 {
+        STATUS_INCOMPLETE
     } else {
         "PASS"
     };
 
+    let any_current = no_current.len() < reports.len();
+    if !single_target && p.load_current_a > 0.0 {
+        log_msg(
+            Level::Warn,
+            "[Harness-DRC] 전체 검사에서는 한 전류를 모든 하네스에 적용하지 않습니다. '하네스별 전류'에 H_R1=40 형식으로 입력해 주세요.",
+        );
+    }
+    if any_current && !no_current.is_empty() {
+        log_msg(
+            Level::Info,
+            &format!("[Harness-DRC] 부하 전류가 없어 전류·전압 강하를 검사하지 않은 하네스: {}", no_current.join(", ")),
+        );
+    }
+
     Ok(json!({
         "status": "ok",
         "mode": "check_harness_drc",
+        "no_current_harnesses": no_current,
         "preview": in_preview,
         "overall_status": overall,
         "checked_count": reports.len(),
         "ng_count": total_ng,
         "warn_count": total_warn,
+        "unchecked_count": total_unchecked,
         "marker_bodies": marker_bodies,
         "reports": reports
     })

@@ -15,6 +15,7 @@ mod bom_mod;
 mod drc_mod;
 mod branch_sleeve_mod;
 mod formboard_mod;
+mod netlist_check_mod;
 
 use host::{FieldFailure, PluginError};
 
@@ -25,7 +26,48 @@ fn invalid_input(field: &str, reason: impl Into<String>) -> PluginError {
     })
 }
 
+/// 하네스 저장 데이터를 바꿀 수 있는, 패널 밖의 엔트리. 실행 후 관리 패널 캐시를 갱신합니다.
+fn changes_harness_records(entry: &str) -> bool {
+    matches!(
+        entry,
+        "connect-points"
+            | "auto-spline-harness"
+            | "route-harness"
+            | "edit-harness"
+            | "delete-harness"
+            | "route-between-ports"
+            | "branch-harness"
+            | "edit-route-points"
+            | "add-sleeve-cover"
+            | "check-harness-drc"
+            | "import-wire-netlist"
+            | "route-split-cores"
+            | "add-branch-core"
+    )
+}
+
 pub fn execute_entry(entry: &str, params: &str) -> Result<String, PluginError> {
+    let _ = host::take_storage_write_error();
+    let mut result = dispatch_entry(entry, params);
+    if let (Ok(_), Some(e)) = (&result, host::take_storage_write_error()) {
+        // 형상만 바뀌고 기록이 남지 않는 상태를 막기 위해 작업 전체를 실패로 돌려줍니다.
+        host::log(host::Level::Error, &format!("[Harness-Storage] {entry}: 하네스 기록을 저장하지 못해 작업을 취소합니다: {e:?}"));
+        result = Err(e);
+    }
+    if result.is_ok() && changes_harness_records(entry) {
+        let is_readonly_compare = entry == "import-wire-netlist"
+            && serde_json::from_str::<serde_json::Value>(params)
+                .ok()
+                .and_then(|v| v.get("netlist_mode").and_then(|m| m.as_str()).map(|s| s == "compare"))
+                .unwrap_or(false);
+        if !is_readonly_compare {
+            panel_mod::refresh_panel_cache_after_edit();
+        }
+    }
+    result
+}
+
+fn dispatch_entry(entry: &str, params: &str) -> Result<String, PluginError> {
     match entry {
         "connect-points"
         | "auto-spline-harness"
@@ -122,7 +164,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.32.1");
+        assert_eq!(manifest["version"], "1.33.1");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -5639,7 +5681,7 @@ mod tests {
                     "check-harness-drc",
                     &json!({
                         "check_all_harnesses": true,
-                        "load_current_a": 10.0,
+                        "harness_currents": "H_PWR=10",
                         "system_voltage_v": 24.0,
                         "max_vdrop_pct": 3.0,
                         "ambient_temp_c": 45.0,
@@ -5711,6 +5753,7 @@ mod tests {
         let icons: &[(&str, &str)] = &[
             ("icons/bom.svg", include_str!("../icons/bom.svg")),
             ("icons/branch.svg", include_str!("../icons/branch.svg")),
+            ("icons/compare.svg", include_str!("../icons/compare.svg")),
             ("icons/connect.svg", include_str!("../icons/connect.svg")),
             ("icons/connector.svg", include_str!("../icons/connector.svg")),
             ("icons/delete.svg", include_str!("../icons/delete.svg")),
@@ -16429,11 +16472,13 @@ mod tests {
                     json!([[0.0, 0.0, 5.0], [50.0, 12.0, 5.0], [100.0, 0.0, 5.0]])
                 );
 
-                // 2) sync-harness-panel uses lightweight user_storage cache (0 storage.get calls!)
+                // 2) sync-harness-panel uses the lightweight user_storage cache. It reads storage.get once, without parsing,
+                //    to confirm that the cache belongs to this document and is still current.
                 *storage_get_calls.borrow_mut() = 0;
                 let s_cache: Value = serde_json::from_str(&execute_entry("sync-harness-panel", "{}")?).unwrap();
                 assert_eq!(s_cache["ok"], json!(true));
-                assert_eq!(*storage_get_calls.borrow(), 0, "cached sync must skip full storage.get");
+                assert_eq!(s_cache["from_cache"], json!(true), "cached sync must not parse storage");
+                assert_eq!(*storage_get_calls.borrow(), 1, "cached sync must read storage only once");
 
                 // 3) Drag watch triggers 1 single sketch.inspect and auto-opens edit-route-points once when finished
                 panel_mod::set_drag_watch("H_R1", &json!(999), &[[0.0, 0.0, 5.0], [50.0, 12.0, 5.0], [100.0, 0.0, 5.0]]);
@@ -16450,7 +16495,7 @@ mod tests {
                 assert!(host::take_mock_forms_opened().is_empty());
                 panel_mod::clear_drag_watch();
 
-                // 4) Large uncached storage.get (> 8KB) must defer safely instead of burning 1M fuel
+                // 4) Large uncached storage.get (> 2KB) must defer safely instead of burning 1M fuel
                 let _ = host::user_storage_set("panel_rows_ver_v1", "null");
                 let _ = host::user_storage_set("panel_rows_cache_v1", "null");
                 let big_pad = "x".repeat(9000);
@@ -16586,3 +16631,5 @@ mod tests {
         res.expect("v1.32.0 drag sync obstacle & cross-layer lift test must pass");
     }
 }
+#[cfg(test)]
+mod audit_tests;

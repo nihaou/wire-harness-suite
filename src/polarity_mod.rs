@@ -507,6 +507,12 @@ fn add_branch_core(p: &AddBranchCoreParams) -> Result<String, PluginError> {
         )
     })?;
     let hid = hid.as_str();
+    if !load_harness_records().contains_key(hid) && !load_polarity_records().contains_key(hid) {
+        return Err(invalid_input(
+            "target_harness",
+            format!("'{hid}'(으)로 저장된 하네스가 없습니다. 가닥을 추가할 하네스를 뷰포트에서 클릭해 주세요."),
+        ));
+    }
 
     let in_preview = is_preview_mode();
     let tag = format!("{hid}_BR_{}", p.polarity_role);
@@ -532,6 +538,7 @@ fn add_branch_core(p: &AddBranchCoreParams) -> Result<String, PluginError> {
             "role": p.polarity_role,
             "body": body_name,
             "sketch": sk_ref,
+            "core_od_mm": p.core_od_mm,
             "length_mm": length_mm,
             "strip_start_mm": p.strip_start_mm,
             "strip_end_mm": p.strip_end_mm,

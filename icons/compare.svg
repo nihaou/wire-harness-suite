@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Netlist vs 3D Comparison</title>
+  <path d="M8 12 L26 12 L26 52 L8 52 Z" fill="none" stroke="currentColor" stroke-width="4.2"/>
+  <path d="M38 12 L56 12 L56 52 L38 52 Z" fill="none" stroke="currentColor" stroke-width="4.2"/>
+  <path d="M26 24 L38 24" fill="none" stroke="#236ead" stroke-width="4"/>
+  <path d="M26 40 L38 40" fill="none" stroke="#236ead" stroke-width="4" stroke-dasharray="4 4"/>
+</svg>

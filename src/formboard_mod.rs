@@ -264,7 +264,7 @@ fn to_ascii_label(s: &str) -> String {
     }
 }
 
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -1558,7 +1558,9 @@ fn render_formboard_svg(segs: &[LaidSegment], width_mm: f64, height_mm: f64, sca
             let cut_pt = to_svg(eval_polyline_2d(&seg.polyline, ss));
             for ci in 0..show_cores {
                 let dy = ((ci as f64) - 0.5 * ((show_cores - 1) as f64)) * 2.0;
-                let col = core_colors[ci % core_colors.len()];
+                let col = it.raw_record["core_assignments"][ci]["color_hex"]
+                    .as_str()
+                    .unwrap_or(core_colors[ci % core_colors.len()]);
                 svg.push_str(&format!(
                     "<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"{col}\" stroke-width=\"0.85\"/>\n",
                     cut_pt[0], cut_pt[1], p_first[0], p_first[1] + dy
@@ -1569,7 +1571,9 @@ fn render_formboard_svg(segs: &[LaidSegment], width_mm: f64, height_mm: f64, sca
             let cut_pt = to_svg(eval_polyline_2d(&seg.polyline, (len_s - se).max(0.0)));
             for ci in 0..show_cores {
                 let dy = ((ci as f64) - 0.5 * ((show_cores - 1) as f64)) * 2.0;
-                let col = core_colors[ci % core_colors.len()];
+                let col = it.raw_record["core_assignments"][ci]["color_hex"]
+                    .as_str()
+                    .unwrap_or(core_colors[ci % core_colors.len()]);
                 svg.push_str(&format!(
                     "<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"{col}\" stroke-width=\"0.85\"/>\n",
                     cut_pt[0], cut_pt[1], p_last[0], p_last[1] + dy
@@ -1752,6 +1756,8 @@ fn dxf_draw_term(
 
 #[derive(Debug, Clone)]
 struct CavityRow {
+    /// 넷리스트에 적힌 실제 결선이면 true, 심수만 보고 채운 추정 행이면 false
+    from_netlist: bool,
     pin: String,
     wire_id: String,
     spec: String,
@@ -1787,6 +1793,39 @@ fn pin_label_for_connector(is_vg: bool, idx: usize) -> String {
     }
 }
 
+fn port_pin_label(port: &str, pin: &str) -> String {
+    if pin.is_empty() { port.to_string() } else { format!("{port}-{pin}") }
+}
+
+/// 넷리스트 결선 한 줄을 핀 표에 넣습니다. 같은 핀의 추정 행은 지우고, 같은 전선은 한 번만 넣습니다.
+/// 서로 다른 전선이 한 핀을 쓰면 잘못된 결선을 볼 수 있도록 두 줄 모두 남깁니다.
+fn push_netlist_cavity(
+    tbl: &mut ConnectorCavityTable,
+    pin: &str,
+    wire_id: &str,
+    spec: &str,
+    (color_tag, color_hex): (&str, &str),
+    signal: &str,
+    dest: &str,
+) {
+    tbl.rows.retain(|r| r.from_netlist || r.pin != pin);
+    if tbl.rows.iter().any(|r| r.pin == pin && r.wire_id == wire_id) {
+        return;
+    }
+    tbl.rows.push(CavityRow {
+        from_netlist: true,
+        pin: pin.to_string(),
+        wire_id: if wire_id.is_empty() { "W".to_string() } else { wire_id.to_string() },
+        spec: spec.to_string(),
+        color_tag: color_tag.to_string(),
+        color_hex: color_hex.to_string(),
+        signal: if signal.is_empty() { "-".to_string() } else { signal.to_string() },
+        dest: dest.to_string(),
+        is_plug: false,
+    });
+    tbl.total_pins = tbl.total_pins.max(tbl.rows.len());
+}
+
 /// 전개 대상 하네스·하위 개별심선·등록 커넥터·넷리스트를 통합해 커넥터별 핀배열(Cavity / Pinout Table)을 자동 생성합니다.
 fn build_connector_cavity_tables(
     segs: &[LaidSegment],
@@ -1801,7 +1840,7 @@ fn build_connector_cavity_tables(
         let is_vg_s = it.vg_start_shell.is_some() || is_vg95234_finish(&it.start_finish);
         let is_vg_e = it.vg_end_shell.is_some() || is_vg95234_finish(&it.end_finish);
 
-        let mut register_end = |port_name: &str, is_vg: bool, shell: Option<&str>, other_port: &str| {
+        let mut register_end = |port_name: &str, is_vg: bool, shell: Option<&str>, other_port: &str, pin_keys: [&str; 2]| {
             if port_name.is_empty() || port_name == "END_A" || port_name == "END_B" || port_name.contains('@') {
                 return;
             }
@@ -1827,6 +1866,29 @@ fn build_connector_cavity_tables(
             });
             entry.total_pins = entry.total_pins.max(declared_pins);
 
+            // 넷리스트로 배선한 하네스는 실제 핀·전선 번호·색으로 채웁니다.
+            let cores = it.raw_record.get("core_assignments").and_then(|v| v.as_array());
+            if let Some(cores) = cores.filter(|c| c.iter().any(|x| x[pin_keys[0]].as_str().is_some_and(|p| !p.is_empty()))) {
+                for c in cores {
+                    let text = |key: &str| c.get(key).and_then(|v| v.as_str()).unwrap_or("");
+                    // 넷리스트를 다시 가져와 핀이 바뀌었으면 아래 2)단계의 최신 내용만 표시합니다.
+                    let in_netlist = netlist.iter().any(|w| w["wire_id"].as_str() == Some(text("wire_id")));
+                    if text(pin_keys[0]).is_empty() || in_netlist {
+                        continue;
+                    }
+                    push_netlist_cavity(
+                        entry,
+                        text(pin_keys[0]),
+                        text("wire_id"),
+                        &it.wire_spec_label,
+                        (text("color_tag"), text("color_hex")),
+                        text("signal"),
+                        &port_pin_label(other_port, text(pin_keys[1])),
+                    );
+                }
+                return;
+            }
+
             // 자식 개별 심선이 있으면 자식 기준으로 매핑, 아니면 세그먼트 심수만큼 표준 색상 배정
             let single_children: Vec<&FormboardNode> = it
                 .children
@@ -1847,6 +1909,7 @@ fn build_connector_cavity_tables(
                         ch.core_color_hex.clone().unwrap_or_else(|| CORE_PALETTE[ci % CORE_PALETTE.len()].1.to_string()),
                     );
                     entry.rows.push(CavityRow {
+                        from_netlist: false,
                         pin: pin_label_for_connector(is_vg, ci),
                         wire_id: ch.harness_id.clone(),
                         spec: ch.wire_spec_label.clone(),
@@ -1872,6 +1935,7 @@ fn build_connector_cavity_tables(
                         )
                     };
                     entry.rows.push(CavityRow {
+                        from_netlist: false,
                         pin: pin_label_for_connector(is_vg, ci),
                         wire_id: if it.wire_count <= 1 { it.harness_id.clone() } else { format!("{}#{}", it.harness_id, ci + 1) },
                         spec: it.wire_spec_label.clone(),
@@ -1886,42 +1950,36 @@ fn build_connector_cavity_tables(
         };
 
         if seg.depth == 0 && (is_vg_s || ports.contains_key(it.from_port.split(' ').next().unwrap_or(""))) {
-            register_end(&it.from_port, is_vg_s, it.vg_start_shell.as_deref(), &it.to_port);
+            register_end(&it.from_port, is_vg_s, it.vg_start_shell.as_deref(), &it.to_port, ["from_pin", "to_pin"]);
         }
         if is_vg_e || ports.contains_key(it.to_port.split(' ').next().unwrap_or("")) {
-            register_end(&it.to_port, is_vg_e, it.vg_end_shell.as_deref(), &it.from_port);
+            register_end(&it.to_port, is_vg_e, it.vg_end_shell.as_deref(), &it.from_port, ["to_pin", "from_pin"]);
         }
     }
 
-    // 2) 임포트된 From-To 넷리스트 핀 정보가 있으면 덮어쓰기/보강
+    // 2) 임포트된 From-To 넷리스트 핀 정보로 추정 행을 덮어쓰고 양쪽 커넥터를 보강
     for nw in netlist {
-        let fp = nw.get("from_port").and_then(|v| v.as_str()).unwrap_or("");
-        let fpin = nw.get("from_pin").and_then(|v| v.as_str()).unwrap_or("");
-        let tp = nw.get("to_port").and_then(|v| v.as_str()).unwrap_or("");
-        let wid = nw.get("wire_id").and_then(|v| v.as_str()).unwrap_or("W");
-        let sig = nw.get("signal").and_then(|v| v.as_str()).unwrap_or("-");
-        let sp = nw.get("wire_spec").and_then(|v| v.as_str()).unwrap_or("kiv_1.5sq");
-        let col = nw.get("color").and_then(|v| v.as_str()).unwrap_or("RED");
-        if !fp.is_empty() && !fpin.is_empty() {
-            let tbl = tables.entry(fp.to_string()).or_insert_with(|| ConnectorCavityTable {
-                connector_name: fp.to_string(),
+        let text = |key: &str| nw.get(key).and_then(|v| v.as_str()).unwrap_or("");
+        let (tag, hex) = match text("color") {
+            "" => ("-".to_string(), crate::strip_engine::UNKNOWN_CORE_HEX),
+            raw => crate::strip_engine::resolve_wire_color(raw)
+                .unwrap_or_else(|| (raw.to_string(), crate::strip_engine::UNKNOWN_CORE_HEX)),
+        };
+        let spec = find_wire_resolved(text("wire_spec")).map(|w| w.label).unwrap_or_else(|| text("wire_spec").to_string());
+        for (port, pin, other, other_pin) in [
+            (text("from_port"), text("from_pin"), text("to_port"), text("to_pin")),
+            (text("to_port"), text("to_pin"), text("from_port"), text("from_pin")),
+        ] {
+            if port.is_empty() || pin.is_empty() {
+                continue;
+            }
+            let tbl = tables.entry(port.to_string()).or_insert_with(|| ConnectorCavityTable {
+                connector_name: port.to_string(),
                 shell_or_type: "Netlist Connector".to_string(),
                 total_pins: 1,
                 rows: Vec::new(),
             });
-            if !tbl.rows.iter().any(|r| r.pin == fpin) {
-                tbl.rows.push(CavityRow {
-                    pin: fpin.to_string(),
-                    wire_id: wid.to_string(),
-                    spec: sp.to_string(),
-                    color_tag: col.to_string(),
-                    color_hex: resolve_core_hex(Some(col), None).unwrap_or_else(|| "#64748b".to_string()),
-                    signal: sig.to_string(),
-                    dest: tp.to_string(),
-                    is_plug: false,
-                });
-                tbl.total_pins = tbl.total_pins.max(tbl.rows.len());
-            }
+            push_netlist_cavity(tbl, pin, text("wire_id"), &spec, (&tag, hex), text("signal"), &port_pin_label(other, other_pin));
         }
     }
 
@@ -1929,11 +1987,18 @@ fn build_connector_cavity_tables(
     let mut result = Vec::new();
     for (_, mut tbl) in tables {
         let is_vg = tbl.shell_or_type.contains("VG95234");
-        let used = tbl.rows.len();
         let cap = tbl.total_pins.min(24);
-        for ci in used..cap {
+        for ci in 0..tbl.total_pins {
+            if tbl.rows.len() >= cap {
+                break;
+            }
+            let pin = pin_label_for_connector(is_vg, ci);
+            if tbl.rows.iter().any(|r| r.pin == pin) {
+                continue;
+            }
             tbl.rows.push(CavityRow {
-                pin: pin_label_for_connector(is_vg, ci),
+                from_netlist: false,
+                pin,
                 wire_id: "-".to_string(),
                 spec: "-".to_string(),
                 color_tag: "PLUG".to_string(),
@@ -2809,6 +2874,7 @@ fn build_3d_flat_unfolded_solids(
             };
             let req_tag = format!("Flat_{}", it.harness_id);
             let req_body = format!("Flat3D_R{run_id}_{}", it.harness_id);
+            let _core_color_guard = crate::strip_engine::CoreColorGuard::enter(raw.get("core_assignments"));
             let build_res = if strip_jacket && (eff_ss > 0.2 || eff_se > 0.2 || it.wire_count > 1) {
                 build_stripped_from_points_kind(
                     &cable_pts,
@@ -3602,6 +3668,7 @@ pub(crate) struct NetlistWire {
     pub wire_spec: String,
     pub color: String,
     pub length_hint_mm: Option<f64>,
+    pub current_a: Option<f64>,
 }
 
 fn parse_csv_line(line: &str) -> Vec<String> {
@@ -3634,6 +3701,133 @@ fn parse_csv_line(line: &str) -> Vec<String> {
     fields
 }
 
+/// CSV 파일을 읽습니다. UTF-8이 아니면 한글 엑셀의 기본 형식인 CP949(윈도우 확장 완성형)로 해석합니다.
+pub(crate) fn decode_csv_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) || bytes.contains(&0) {
+        return None; // UTF-16이나 엑셀 통합 문서(.xlsx)는 CSV가 아닙니다.
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Some(text.to_string());
+    }
+    encoding_rs::EUC_KR
+        .decode_without_bom_handling_and_without_replacement(bytes)
+        .map(|text| text.into_owned())
+}
+
+/// 저장하기 전에 잘못 결선될 수 있는 행을 찾습니다. 막지는 않고 알려 주기만 합니다.
+pub(crate) fn netlist_warnings(wires: &[Value]) -> Vec<String> {
+    let text = |w: &Value, key: &str| w.get(key).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let mut pins: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    let mut ids: BTreeMap<String, usize> = BTreeMap::new();
+    let mut bad_specs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut bad_colors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for w in wires {
+        let id = text(w, "wire_id");
+        *ids.entry(id.clone()).or_default() += 1;
+        for (port, pin) in [("from_port", "from_pin"), ("to_port", "to_pin")] {
+            let pin = text(w, pin);
+            if !pin.is_empty() {
+                pins.entry((text(w, port), pin)).or_default().push(id.clone());
+            }
+        }
+        let spec = text(w, "wire_spec");
+        if find_wire_resolved(&spec).is_none() {
+            bad_specs.entry(spec).or_default().push(id.clone());
+        }
+        let color = text(w, "color");
+        if !color.is_empty() && crate::strip_engine::resolve_wire_color(&color).is_none() {
+            bad_colors.entry(color).or_default().push(id);
+        }
+    }
+    let mut out = Vec::new();
+    for ((port, pin), users) in pins.iter().filter(|(_, u)| u.len() > 1) {
+        out.push(format!("핀 중복: {port}-{pin}을(를) {}개 전선이 함께 사용 ({})", users.len(), users.join(", ")));
+    }
+    for (spec, users) in &bad_specs {
+        out.push(format!("등록되지 않은 규격 '{spec}': {}", users.join(", ")));
+    }
+    for (id, n) in ids.iter().filter(|(_, n)| **n > 1) {
+        out.push(format!("전선 번호 중복: {id} ({n}줄)"));
+    }
+    for (color, users) in &bad_colors {
+        out.push(format!("알 수 없는 색 '{color}' (3D에서는 회색으로 표시): {}", users.join(", ")));
+    }
+    out
+}
+
+/// 붙여넣은 CSV 또는 bom-export 폴더의 CSV 파일 내용을 읽습니다.
+pub(crate) fn read_netlist_source(source_mode: &str, csv_filename: &str, netlist_text: &str) -> Result<String, PluginError> {
+    if source_mode != "file_csv" {
+        return Ok(netlist_text.to_string());
+    }
+    let fname = csv_filename.trim();
+    if fname.is_empty() || fname.contains("..") || fname.contains('/') || fname.contains('\\') {
+        return Err(invalid_input("csv_filename", "올바른 CSV 파일명을 입력해 주세요 (예: wire_netlist.csv)."));
+    }
+    decode_csv_bytes(&host::read_file("bom-export", fname)?).ok_or_else(|| {
+        invalid_input(
+            "csv_filename",
+            "CSV 파일의 글자 형식을 알 수 없습니다. 엑셀에서 'CSV UTF-8' 또는 'CSV(쉼표로 분리)'로 저장해 주세요.",
+        )
+    })
+}
+
+/// CSV 내용을 저장된 넷리스트와 같은 형식으로 바꿉니다.
+pub(crate) fn parse_netlist_json(raw: &str) -> Vec<Value> {
+    parse_netlist_csv(raw).iter().map(netlist_wire_json).collect()
+}
+
+fn netlist_wire_json(w: &NetlistWire) -> Value {
+    json!({
+        "wire_id": w.wire_id,
+        "from_port": w.from_port,
+        "from_pin": w.from_pin,
+        "to_port": w.to_port,
+        "to_pin": w.to_pin,
+        "signal": w.signal,
+        "wire_spec": w.wire_spec,
+        "color": w.color,
+        "length_hint_mm": w.length_hint_mm,
+        "current_a": w.current_a
+    })
+}
+
+/// 하네스 기록에 남길 심선별 배정표. 색을 비워 두면 기본 심선 색 순서를 따릅니다.
+fn core_assignment(ci: usize, w: &NetlistWire) -> Value {
+    let (tag, hex) = if w.color.trim().is_empty() {
+        let (tag, hex) = CORE_PALETTE[ci % CORE_PALETTE.len()];
+        (tag.to_string(), hex)
+    } else {
+        crate::strip_engine::resolve_wire_color(&w.color)
+            .unwrap_or_else(|| (w.color.trim().to_string(), crate::strip_engine::UNKNOWN_CORE_HEX))
+    };
+    json!({
+        "wire_id": w.wire_id,
+        "from_pin": w.from_pin,
+        "to_pin": w.to_pin,
+        "signal": w.signal,
+        "color_tag": tag,
+        "color_hex": hex
+    })
+}
+
+/// 넷리스트 머리글 행 판별(영문·한글). 첫 칸이 전선 번호 제목이거나, 열 제목이 2칸 이상이면 머리글로 봅니다.
+fn is_netlist_header(cols: &[String]) -> bool {
+    const ID_TITLES: &[&str] = &[
+        "id", "no", "wire", "wireid", "wireno", "wirename", "wirenumber", "전선", "전선번호", "전선id", "전선명",
+        "와이어", "와이어번호", "와이어id", "배선번호", "선번", "선번호", "번호", "순번",
+    ];
+    const OTHER_TITLES: &[&str] = &[
+        "from", "to", "fromport", "toport", "frompin", "topin", "signal", "signalname", "spec", "wirespec", "color",
+        "colour", "current", "currenta", "전류", "전류a", "length", "lengthhint", "lengthmm", "lengthhintmm", "출발", "도착", "출발포트", "도착포트", "출발핀",
+        "도착핀", "시작", "끝", "시작포트", "끝포트", "종료포트", "시작핀", "끝핀", "종료핀", "신호", "신호명", "규격",
+        "전선규격", "색", "색상", "길이", "예상길이", "길이mm",
+    ];
+    let norm = |s: &str| -> String { s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase() };
+    ID_TITLES.contains(&norm(&cols[0]).as_str())
+        || cols[1..].iter().filter(|c| OTHER_TITLES.contains(&norm(c).as_str())).count() >= 2
+}
+
 pub(crate) fn parse_netlist_csv(raw: &str) -> Vec<NetlistWire> {
     let cleaned = raw.trim_start_matches('\u{feff}');
     // 단일 행 입력창 대응: 줄바꿈이 없으면 ';'도 행 구분자로 허용
@@ -3644,7 +3838,8 @@ pub(crate) fn parse_netlist_csv(raw: &str) -> Vec<NetlistWire> {
     };
 
     let mut out = Vec::new();
-    for (idx, line) in normalized.lines().enumerate() {
+    let mut may_be_header = true;
+    for line in normalized.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -3653,13 +3848,12 @@ pub(crate) fn parse_netlist_csv(raw: &str) -> Vec<NetlistWire> {
         if cols.len() < 3 {
             continue;
         }
-        // 헤더 행 자동 건너뛰기
-        let first_low = cols[0].to_ascii_lowercase();
-        if idx == 0 && (first_low.contains("wire") || first_low == "id" || first_low == "no") {
+        // 주석·빈 줄을 뺀 첫 행이 머리글이면 건너뜁니다.
+        if std::mem::take(&mut may_be_header) && is_netlist_header(&cols) {
             continue;
         }
-        // 3~5열 축약형(Wire_ID, From_Port, To_Port[, Spec[, Signal]]) 또는 6+열 표준형(Wire_ID, From_Port, From_Pin, To_Port, To_Pin, Signal, Spec, Color, Length_Hint)
-        let (wire_id, from_port, from_pin, to_port, to_pin, signal, spec_raw, color, len_hint) =
+        // 3~5열 축약형(Wire_ID, From_Port, To_Port[, Spec[, Signal]]) 또는 6+열 표준형(Wire_ID, From_Port, From_Pin, To_Port, To_Pin, Signal, Spec, Color, Length_Hint, Current_A)
+        let (wire_id, from_port, from_pin, to_port, to_pin, signal, spec_raw, color, len_hint, current_a) =
             if cols.len() >= 6 {
                 (
                     cols[0].clone(),
@@ -3671,6 +3865,9 @@ pub(crate) fn parse_netlist_csv(raw: &str) -> Vec<NetlistWire> {
                     cols.get(6).cloned().unwrap_or_default(),
                     cols.get(7).cloned().unwrap_or_default(),
                     cols.get(8).and_then(|s| s.parse::<f64>().ok()),
+                    cols.get(9)
+                        .and_then(|s| s.trim_end_matches(['A', 'a']).trim().parse::<f64>().ok())
+                        .filter(|a| a.is_finite() && *a > 0.0),
                 )
             } else {
                 (
@@ -3682,6 +3879,7 @@ pub(crate) fn parse_netlist_csv(raw: &str) -> Vec<NetlistWire> {
                     cols.get(4).cloned().unwrap_or_default(),
                     cols.get(3).cloned().unwrap_or_default(),
                     String::new(),
+                    None,
                     None,
                 )
             };
@@ -3704,8 +3902,10 @@ pub(crate) fn parse_netlist_csv(raw: &str) -> Vec<NetlistWire> {
             to_pin,
             signal,
             wire_spec,
-            color,
+            // 엑셀에서 빈 칸 대신 적는 "-"는 색을 비워 둔 것으로 봅니다.
+            color: if color.chars().any(char::is_alphanumeric) { color } else { String::new() },
             length_hint_mm: len_hint,
+            current_a,
         });
     }
     out
@@ -3724,6 +3924,15 @@ pub(crate) fn load_stored_netlist() -> Vec<Value> {
 
 pub(crate) fn update_netlist_dialog_fields(values_str: &str) -> Result<String, PluginError> {
     let vals: Value = serde_json::from_str(values_str).unwrap_or_else(|_| json!({}));
+    if vals.get("netlist_mode").and_then(|v| v.as_str()) == Some("compare") {
+        let cmp_raw = crate::netlist_check_mod::update_compare_dialog_fields(values_str)?;
+        let cmp_val: Value = serde_json::from_str(&cmp_raw).unwrap_or_else(|_| json!({}));
+        let msg = cmp_val
+            .pointer("/compare_summary/value")
+            .and_then(|v| v.as_str())
+            .unwrap_or("비교 대기...");
+        return Ok(json!({ "netlist_summary": { "value": msg } }).to_string());
+    }
     let text = vals.get("netlist_text").and_then(|v| v.as_str()).unwrap_or("");
     let src_mode = vals.get("source_mode").and_then(|v| v.as_str()).unwrap_or("paste_csv");
     let stored = load_stored_netlist();
@@ -3754,8 +3963,13 @@ pub(crate) fn update_netlist_dialog_fields(values_str: &str) -> Result<String, P
                     matched_pairs.insert(key);
                 }
             }
+            let warnings = netlist_warnings(&parse_netlist_json(text));
+            let warn = match warnings.first() {
+                Some(first) => format!(" | ⚠ 경고 {}건: {first}", warnings.len()),
+                None => String::new(),
+            };
             format!(
-                "파싱됨: 와이어 {}줄 ({}개 포트 쌍, 등록 포트 매칭 {}쌍)",
+                "파싱됨: 와이어 {}줄 ({}개 포트 쌍, 등록 포트 매칭 {}쌍){warn}",
                 parsed.len(),
                 pairs.len(),
                 matched_pairs.len()
@@ -3766,28 +3980,67 @@ pub(crate) fn update_netlist_dialog_fields(values_str: &str) -> Result<String, P
     Ok(json!({ "netlist_summary": { "value": sanitize_dialog_text(&summary, 280) } }).to_string())
 }
 
+/// 같은 포트 쌍에 여러 하네스를 배선할 때 경로 중앙부를 옆으로 `offset_mm`만큼 띄우는 경유점을 만듭니다.
+/// 스플라인이 중앙에서 충분히 나란하도록 현의 35% · 65% 지점 2점을 사용합니다.
+fn netlist_lane_mid_points(from_rec: &Value, to_rec: &Value, offset_mm: f64) -> Vec<[f64; 3]> {
+    if offset_mm <= 0.0 {
+        return Vec::new();
+    }
+    let port_vec = |rec: &Value, key: &str| {
+        rec.get("cable_port").and_then(|c| c.get(key)).and_then(crate::harness_mod::parse_vec3)
+    };
+    let (Some(a), Some(b)) = (port_vec(from_rec, "xyz_mm"), port_vec(to_rec, "xyz_mm")) else {
+        return Vec::new();
+    };
+    let chord = vec_sub(b, a);
+    let Some(axis) = vec_norm(chord) else { return Vec::new() };
+    let out_dir = port_vec(from_rec, "dir_xyz").unwrap_or([0.0, 0.0, 1.0]);
+    let side = [out_dir, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]
+        .into_iter()
+        .map(|d| crate::harness_mod::vec_cross(axis, d))
+        .find(|c| crate::harness_mod::vec_len(*c) > 0.1)
+        .and_then(vec_norm)
+        .unwrap_or([0.0, 1.0, 0.0]);
+    [0.35, 0.65]
+        .into_iter()
+        .map(|t| {
+            [
+                a[0] + chord[0] * t + side[0] * offset_mm,
+                a[1] + chord[1] * t + side[1] * offset_mm,
+                a[2] + chord[2] * t + side[2] * offset_mm,
+            ]
+        })
+        .collect()
+}
+
 pub(crate) fn execute_import_netlist(params: &str) -> Result<String, PluginError> {
+    let pv: Value = serde_json::from_str(params).unwrap_or(Value::Null);
+    if pv.get("netlist_mode").and_then(|v| v.as_str()) == Some("compare") {
+        let mut cmp_obj = pv.clone();
+        if let Some(obj) = cmp_obj.as_object_mut() {
+            if !obj.contains_key("source_mode") {
+                obj.insert("source_mode".to_string(), json!("stored"));
+            }
+        }
+        return crate::netlist_check_mod::execute_compare_netlist(&cmp_obj.to_string());
+    }
     let p: ImportNetlistParams = serde_json::from_str(params)
         .map_err(|e| invalid_input("params", format!("입력 파라미터 오류: {e}")))?;
+    if p.source_mode == "stored" {
+        return Err(invalid_input(
+            "source_mode",
+            "'저장된 넷리스트'는 작업 선택을 '넷리스트·3D 대조표 비교'로 바꿨을 때 사용할 수 있습니다.",
+        ));
+    }
 
     let in_preview = is_preview_mode();
-    let raw_csv = if p.source_mode == "file_csv" {
-        let fname = p.csv_filename.trim();
-        if fname.is_empty() || fname.contains("..") || fname.contains('/') || fname.contains('\\') {
-            return Err(invalid_input("csv_filename", "올바른 CSV 파일명을 입력해 주세요 (예: wire_netlist.csv)."));
-        }
-        let bytes = host::read_file("bom-export", fname)?;
-        String::from_utf8(bytes)
-            .map_err(|_| invalid_input("csv_filename", "CSV 파일이 UTF-8 텍스트 형식이 아닙니다."))?
-    } else {
-        p.netlist_text.clone()
-    };
+    let raw_csv = read_netlist_source(&p.source_mode, &p.csv_filename, &p.netlist_text)?;
 
     let parsed = parse_netlist_csv(&raw_csv);
     if parsed.is_empty() {
         return Err(invalid_input(
             "netlist_text",
-            "유효한 From-To 와이어 행이 없습니다. 형식: Wire_ID,From_Port,From_Pin,To_Port,To_Pin,Signal,Spec,Color",
+            "유효한 From-To 와이어 행이 없습니다. 형식: Wire_ID,From_Port,From_Pin,To_Port,To_Pin,Signal,Spec,Color[,Length_mm,Current_A]",
         ));
     }
 
@@ -3797,17 +4050,12 @@ pub(crate) fn execute_import_netlist(params: &str) -> Result<String, PluginError
         load_stored_netlist()
     };
     for w in &parsed {
-        combined.push(json!({
-            "wire_id": w.wire_id,
-            "from_port": w.from_port,
-            "from_pin": w.from_pin,
-            "to_port": w.to_port,
-            "to_pin": w.to_pin,
-            "signal": w.signal,
-            "wire_spec": w.wire_spec,
-            "color": w.color,
-            "length_hint_mm": w.length_hint_mm
-        }));
+        combined.push(netlist_wire_json(w));
+    }
+
+    let warnings = netlist_warnings(&combined);
+    for w in &warnings {
+        log_msg(Level::Warn, &format!("[Harness-Netlist] ⚠ {w}"));
     }
 
     if !in_preview {
@@ -3817,6 +4065,8 @@ pub(crate) fn execute_import_netlist(params: &str) -> Result<String, PluginError
     // 선택: 등록된 VG95234 포트 쌍에 대해 자동 3D 하네스 묶음 배선 수행
     let mut routed: Vec<Value> = Vec::new();
     let mut unmatched_pairs: Vec<String> = Vec::new();
+    let mut split_pairs: Vec<Value> = Vec::new();
+    let mut skipped_wires: Vec<String> = Vec::new();
 
     if p.auto_route_matched {
         let ports = load_connector_ports();
@@ -3836,58 +4086,102 @@ pub(crate) fn execute_import_netlist(params: &str) -> Result<String, PluginError
                 unmatched_pairs.push(format!("{from_id}→{to_id}"));
                 continue;
             };
-            let rep_spec = wires
-                .first()
-                .map(|w| w.wire_spec.as_str())
-                .unwrap_or("kiv_1.5sq");
-            let sig_summary: String = wires
-                .iter()
-                .filter(|w| !w.signal.is_empty())
-                .map(|w| w.signal.as_str())
-                .take(4)
-                .collect::<Vec<_>>()
-                .join("/");
-            let res = route_between_ports_core(
-                &from_id,
-                frec,
-                &to_id,
-                trec,
-                &[],
-                &sig_summary,
-                rep_spec,
-                wires.len() as u32,
-                p.strip_jacket,
-                false,
-                p.strip_length_mm,
-                p.strip_length_mm,
-                0.8,
-                1.5,
-                &p.terminal_finish,
-                "same",
-                "auto",
-                "auto",
-                "bolt_center",
-                8.0,
-                p.add_marker_sleeves,
-                true,
-                0.0,
-                50.0,
-                p.hide_helper_sketches,
-                p.group_bodies,
-                p.group_timeline,
-            )?;
-            routed.push(res);
+            // 같은 포트 쌍이라도 규격(굵기)이 다르면 별도 하네스로 배선해 전선 규격·BOM·허용 전류를 보존합니다.
+            let mut by_spec: Vec<(String, Vec<&NetlistWire>)> = Vec::new();
+            for w in wires {
+                let key = find_wire_resolved(&w.wire_spec)
+                    .map(|r| r.id)
+                    .unwrap_or_else(|| w.wire_spec.trim().to_string());
+                match by_spec.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(&key)) {
+                    Some((_, group)) => group.push(w),
+                    None => by_spec.push((key, vec![w])),
+                }
+            }
+            if by_spec.len() > 1 {
+                log_msg(
+                    Level::Info,
+                    &format!(
+                        "[Harness-Netlist] {from_id}→{to_id}: 규격이 {}종이라 하네스를 규격별로 나누어 배선합니다 ({}). 포트 접속부에서는 서로 겹칠 수 있습니다.",
+                        by_spec.len(),
+                        by_spec.iter().map(|(k, g)| format!("{k}×{}", g.len())).collect::<Vec<_>>().join(", ")
+                    ),
+                );
+                split_pairs.push(json!({
+                    "from_port": from_id,
+                    "to_port": to_id,
+                    "specs": by_spec.iter().map(|(k, g)| json!({ "wire_spec": k, "wire_count": g.len() })).collect::<Vec<_>>()
+                }));
+            }
+            let mut lane_offset_mm = 0.0_f64;
+            let mut prev_od_mm: Option<f64> = None;
+            for (rep_spec, wires) in &by_spec {
+                if find_wire_resolved(rep_spec).is_none() {
+                    // 규격 오타 하나 때문에 나머지 배선까지 멈추지 않도록 해당 전선만 건너뜁니다.
+                    skipped_wires.extend(wires.iter().map(|w| w.wire_id.clone()));
+                    continue;
+                }
+                let (_, lane_od_mm, _) = crate::strip_engine::resolve_strip_specs(
+                    "wire", rep_spec, wires.len() as u32, 8.0, p.strip_jacket, 0.8,
+                )?;
+                // 두 번째 규격부터는 경로 중앙을 옆으로 띄워 앞 하네스와 겹치지 않게 합니다.
+                if let Some(prev) = prev_od_mm {
+                    lane_offset_mm += 0.5 * (prev + lane_od_mm) + 2.0;
+                }
+                prev_od_mm = Some(lane_od_mm);
+                let mid_pts = netlist_lane_mid_points(frec, trec, lane_offset_mm);
+                let sig_summary: String = wires
+                    .iter()
+                    .filter(|w| !w.signal.is_empty())
+                    .map(|w| w.signal.as_str())
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let res = route_between_ports_core(
+                    &from_id,
+                    frec,
+                    &to_id,
+                    trec,
+                    &mid_pts,
+                    &sig_summary,
+                    rep_spec,
+                    wires.len() as u32,
+                    p.strip_jacket,
+                    false,
+                    p.strip_length_mm,
+                    p.strip_length_mm,
+                    0.8,
+                    1.5,
+                    &p.terminal_finish,
+                    "same",
+                    "auto",
+                    "auto",
+                    "bolt_center",
+                    8.0,
+                    p.add_marker_sleeves,
+                    true,
+                    0.0,
+                    50.0,
+                    p.hide_helper_sketches,
+                    p.group_bodies,
+                    p.group_timeline,
+                    wires.iter().enumerate().map(|(ci, w)| core_assignment(ci, w)).collect(),
+                    wires.iter().filter_map(|w| w.current_a).reduce(f64::max),
+                )?;
+                routed.push(res);
+            }
         }
     }
 
     log_msg(
         Level::Info,
         &format!(
-            "[Harness-Netlist] 와이어 {}줄 임포트 완료 (총 저장 {}줄) | 자동배선 {}건, 미매칭 포트쌍 {}건",
+            "[Harness-Netlist] 와이어 {}줄 임포트 완료 (총 저장 {}줄) | 자동배선 {}건, 미매칭 포트쌍 {}건, 규격 오류로 건너뜀 {}건, 경고 {}건",
             parsed.len(),
             combined.len(),
             routed.len(),
-            unmatched_pairs.len()
+            unmatched_pairs.len(),
+            skipped_wires.len(),
+            warnings.len()
         ),
     );
 
@@ -3898,7 +4192,10 @@ pub(crate) fn execute_import_netlist(params: &str) -> Result<String, PluginError
         "imported_wires": parsed.len(),
         "total_stored_wires": combined.len(),
         "routed_harnesses": routed,
-        "unmatched_pairs": unmatched_pairs
+        "unmatched_pairs": unmatched_pairs,
+        "split_by_spec": split_pairs,
+        "skipped_wires": skipped_wires,
+        "warnings": warnings
     })
     .to_string())
 }

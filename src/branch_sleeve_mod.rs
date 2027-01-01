@@ -2154,7 +2154,7 @@ pub(crate) fn update_sleeve_dialog_fields(values_str: &str) -> Result<String, Pl
 /// 1) `cable_points` + `cable_route_kind` (v1.0.7+ 저장값 — 단자 후퇴·직선 동축 포함 실제 케이블 곡선)
 /// 2) `jacket_sketch` 실시간 `sketch.inspect` 조회 (v1.0.6 이하 기존 하네스에서도 실제 `CableSk` 제어점 추출)
 /// 3) 폴백: `spline_points` + `route_kind`
-fn resolve_actual_cable_curve(rec: &Value) -> (Vec<[f64; 3]>, String) {
+pub(crate) fn resolve_actual_cable_curve(rec: &Value) -> (Vec<[f64; 3]>, String) {
     let saved_cable_pts: Vec<[f64; 3]> = rec
         .get("cable_points")
         .and_then(|v| v.as_array())
@@ -5237,8 +5237,12 @@ pub(crate) fn route_between_ports_core(
     hide_helper_sketches: bool,
     group_bodies: bool,
     group_timeline: bool,
+    core_assignments: Vec<Value>,
+    load_current_a: Option<f64>,
 ) -> Result<Value, PluginError> {
     let in_preview = is_preview_mode();
+    let core_assignments = if core_assignments.is_empty() { Value::Null } else { json!(core_assignments) };
+    let _core_color_guard = crate::strip_engine::CoreColorGuard::enter(Some(&core_assignments));
     let p_start = from_rec
         .get("cable_port")
         .and_then(|c| c.get("xyz_mm"))
@@ -5366,6 +5370,17 @@ pub(crate) fn route_between_ports_core(
         2.5,
     )?;
 
+    // 외피를 벗기지 않는 단심은 본체 자체가 전선이므로 지정 색을 바로 칠합니다.
+    let (body_color_tag, body_color_hex) = if wire_count == 1 && !strip_jacket && assign_colors {
+        let c = core_assignments.get(0).cloned().unwrap_or(Value::Null);
+        (c["color_tag"].clone(), c["color_hex"].clone())
+    } else {
+        (Value::Null, Value::Null)
+    };
+    if body_color_hex.as_str().is_some_and(|h| !h.is_empty()) {
+        let _ = run_cmd("appearance.assign", json!({ "bodies": [&built.primary_body], "color": body_color_hex }));
+    }
+
     if hide_helper_sketches {
         hide_sketches_in_browser(&built.owned_sketches);
     }
@@ -5400,6 +5415,10 @@ pub(crate) fn route_between_ports_core(
         "from_port": from_id,
         "to_port": to_id,
         "signal_name": sig_val,
+        "core_assignments": core_assignments,
+        "core_color": body_color_tag,
+        "core_color_hex": body_color_hex,
+        "load_current_a": load_current_a,
         "base_waypoints": [p_start, p_end],
         "spline_points": spline_pts,
         "sketch": built.jacket_sketch,
@@ -5524,6 +5543,8 @@ pub(crate) fn execute_route_between_ports(params: &str) -> Result<String, Plugin
         p.hide_helper_sketches,
         p.group_bodies,
         p.group_timeline,
+        Vec::new(),
+        None,
     )?;
     if let Some(hid) = out.get("harness_id").and_then(|v| v.as_str()).map(String::from) {
         let mut hmap = load_harness_records();

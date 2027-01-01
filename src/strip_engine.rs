@@ -1357,6 +1357,79 @@ pub(crate) const CORE_PALETTE: &[(&str, &str)] = &[
     ("TEL", "#00897b"),
 ];
 
+/// 넷리스트·도면에서 쓰는 전선 색 이름(영문·한글·IEC 60757 두 글자)을 표준 태그와 색상값으로 바꿉니다.
+/// `Red/White` 같은 2색 전선은 바탕색(첫 색)으로 칠하고 태그에는 두 색을 모두 남깁니다.
+/// 뜻이 갈리는 약어(`B`, `GR` 등)는 추측하지 않고 None을 돌려줍니다.
+pub(crate) fn resolve_wire_color(raw: &str) -> Option<(String, &'static str)> {
+    let one = |word: &str| -> Option<(&'static str, &'static str)> {
+        let w = word.to_lowercase();
+        let w = w.strip_suffix('색').filter(|s| !s.is_empty()).unwrap_or(&w);
+        let tag = match w {
+            "red" | "rd" | "빨강" | "빨간" | "적" => "RED",
+            "black" | "blk" | "bk" | "검정" | "검은" | "흑" => "BLK",
+            "green" | "grn" | "gn" | "초록" | "녹" => "GRN",
+            "white" | "wht" | "wh" | "흰" | "하양" | "백" => "WHT",
+            "yellow" | "yel" | "ye" | "노랑" | "노란" | "황" => "YEL",
+            "blue" | "blu" | "bu" | "파랑" | "파란" | "청" => "BLU",
+            "orange" | "orn" | "org" | "og" | "주황" => "ORN",
+            "brown" | "brn" | "bn" | "갈" => "BRN",
+            "violet" | "purple" | "vio" | "vt" | "보라" | "자" => "VIO",
+            "gray" | "grey" | "gry" | "gy" | "회" => "GRY",
+            "pink" | "pnk" | "pk" | "분홍" => "PNK",
+            "sky" | "skyblue" | "하늘" => return Some(("SKY", "#03a9f4")),
+            _ => "",
+        };
+        CORE_PALETTE
+            .iter()
+            .find(|(t, _)| *t == tag || t.eq_ignore_ascii_case(w))
+            .copied()
+    };
+    let parts: Vec<&str> = raw.split(['/', '-', '+', ' ']).filter(|s| !s.is_empty()).collect();
+    let found: Option<Vec<_>> = parts.iter().map(|w| one(w)).collect();
+    let found = found.filter(|f| !f.is_empty())?;
+    Some((found.iter().map(|(t, _)| *t).collect::<Vec<_>>().join("/"), found[0].1))
+}
+
+/// 알아보지 못한 색 이름에 쓰는 중립 회색
+pub(crate) const UNKNOWN_CORE_HEX: &str = "#64748b";
+
+thread_local! {
+    /// 지금 만드는 하네스의 심선별 (태그, 색상값). 비어 있거나 모자라면 `CORE_PALETTE` 순서를 씁니다.
+    static ACTIVE_CORE_COLORS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 기록의 `core_assignments` 색상을 형상 생성 동안만 적용하고, 끝나면 이전 상태로 되돌립니다.
+pub(crate) struct CoreColorGuard(Vec<(String, String)>);
+
+impl CoreColorGuard {
+    pub(crate) fn enter(core_assignments: Option<&Value>) -> Self {
+        let text = |v: &Value, key: &str| v.get(key).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let colors = core_assignments
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().map(|c| (text(c, "color_tag"), text(c, "color_hex"))).collect())
+            .unwrap_or_default();
+        Self(ACTIVE_CORE_COLORS.with(|c| c.replace(colors)))
+    }
+}
+
+impl Drop for CoreColorGuard {
+    fn drop(&mut self) {
+        ACTIVE_CORE_COLORS.with(|c| *c.borrow_mut() = std::mem::take(&mut self.0));
+    }
+}
+
+/// 심선 `ci`의 (바디 이름용 태그, 색상값)
+fn active_core_color(ci: usize) -> (String, String) {
+    ACTIVE_CORE_COLORS.with(|c| {
+        if let Some((tag, hex)) = c.borrow().get(ci).filter(|(_, hex)| !hex.is_empty()) {
+            let safe: String = tag.chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' }).collect();
+            return (safe, hex.clone());
+        }
+        let (tag, hex) = CORE_PALETTE[ci % CORE_PALETTE.len()];
+        (tag.to_string(), hex.to_string())
+    })
+}
+
 /// 원형 심선 N가닥을 겹치지 않게 묶었을 때의 외접원 지름 배수(D_bundle / d_single)
 pub(crate) fn core_pack_factor(count: u32) -> f64 {
     match count {
@@ -3301,7 +3374,7 @@ pub(crate) fn build_stripped_cores_and_colors(
                     if clean_pts.len() < 2 {
                         continue;
                     }
-                    let (color_tag, _) = CORE_PALETTE[ci % CORE_PALETTE.len()];
+                    let (color_tag, _) = active_core_color(ci);
                     planned.push(PlannedCoreWire {
                         is_start,
                         is_terminal: false,
@@ -3366,7 +3439,7 @@ pub(crate) fn build_stripped_cores_and_colors(
                 let is_jeono_lug = matches!(core_fin, "ring_terminal" | "fork_terminal" | "pin_terminal")
                     || crate::specs::is_builtin_connector_finish(core_fin);
                 let cyl_spec = terminal_finish_spec(core_fin, single_core_od_mm);
-                let (color_tag, _) = CORE_PALETTE[ci % CORE_PALETTE.len()];
+                let (color_tag, _) = active_core_color(ci);
 
                 // (B) 심선 ci에 개별 목표 위치(Fan-out Target)가 지정된 경우:
                 // 외피 입구에서 해당 심선만의 목표 구멍/장착면으로 부드럽게 분기하고 개별 단자를 정밀 체결
@@ -3769,7 +3842,7 @@ pub(crate) fn build_stripped_cores_and_colors(
             if clean_pts.len() < 2 {
                 continue;
             }
-            let (color_tag, _) = CORE_PALETTE[ci % CORE_PALETTE.len()];
+            let (color_tag, _) = active_core_color(ci);
             planned.push(PlannedCoreWire {
                 is_start: true,
                 is_terminal: false,
@@ -3946,7 +4019,7 @@ pub(crate) fn build_stripped_cores_and_colors(
         }
         for (ci, bucket) in color_buckets.iter().enumerate() {
             if !bucket.is_empty() {
-                let (_, hex) = CORE_PALETTE[ci % CORE_PALETTE.len()];
+                let (_, hex) = active_core_color(ci);
                 let _ = run_cmd("appearance.assign", json!({ "bodies": bucket, "color": hex }));
             }
         }

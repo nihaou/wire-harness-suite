@@ -112,7 +112,6 @@ mod imp {
         craft::plugin::forms::open(entry, &params_str)
     }
 
-    #[allow(dead_code)]
     pub fn design_get_token() -> Result<String, PluginError> {
         craft::plugin::design_state::get_token()
     }
@@ -123,6 +122,22 @@ mod imp {
             .map(|d| craft::plugin::types::Datum {
                 path: d.path.clone(),
                 value: to_wit_value(&d.value),
+            })
+            .collect();
+        craft::plugin::ui_v2::set_data(panel, &wit_updates)
+    }
+
+    /// 값을 복사하지 않고 넘깁니다. fuel이 적은 `sync-harness-panel` 리스너 전용입니다.
+    pub fn ui_set_data_owned(panel: &str, updates: Vec<UiDatum>) -> Result<(), PluginError> {
+        use craft::plugin::types as t;
+        let wit_updates: Vec<t::Datum> = updates
+            .into_iter()
+            .map(|d| t::Datum {
+                path: d.path,
+                value: match d.value {
+                    UiValue::Text(s) => t::Value::Text(s),
+                    other => to_wit_value(&other),
+                },
             })
             .collect();
         craft::plugin::ui_v2::set_data(panel, &wit_updates)
@@ -467,7 +482,6 @@ mod imp {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn design_get_token() -> Result<String, PluginError> {
         Ok(r#"{"document_id":"test-doc","revision":"1"}"#.to_string())
     }
@@ -477,6 +491,10 @@ mod imp {
             ud.borrow_mut().push((panel.to_string(), updates.to_vec()));
         });
         Ok(())
+    }
+
+    pub fn ui_set_data_owned(panel: &str, updates: Vec<UiDatum>) -> Result<(), PluginError> {
+        ui_set_data(panel, &updates)
     }
 
     pub fn ui_clear_data(panel: &str) -> Result<(), PluginError> {
@@ -512,13 +530,34 @@ pub fn truncate_log_message_utf8(message: &str, max_bytes: usize) -> std::borrow
     std::borrow::Cow::Owned(out)
 }
 
+thread_local! {
+    static STORAGE_WRITE_ERROR: std::cell::RefCell<Option<PluginError>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 호스트 명령을 실행합니다. `storage.patch` 실패는 호출한 쪽이 무시하더라도 기억해 두어,
+/// `execute_entry`가 저장되지 않은 작업을 "ok"로 끝내지 않게 합니다.
+pub fn run_command(cmd: &str, args: &str) -> Result<String, PluginError> {
+    let result = imp::run_command(cmd, args);
+    if let (Err(e), "storage.patch") = (&result, cmd) {
+        STORAGE_WRITE_ERROR.with(|s| {
+            s.borrow_mut().get_or_insert_with(|| e.clone());
+        });
+    }
+    result
+}
+
+/// 마지막 호출 이후 처음 발생한 저장 실패를 꺼냅니다.
+pub fn take_storage_write_error() -> Option<PluginError> {
+    STORAGE_WRITE_ERROR.with(|s| s.borrow_mut().take())
+}
+
 pub fn log(level: Level, message: &str) {
     let safe = truncate_log_message_utf8(message, 960);
     imp::log(level, &safe);
 }
 
 pub use imp::{
-    forms_open, put_blob, read_file, run_command, ui_clear_data, ui_set_data, ui_show_panel,
+    design_get_token, forms_open, put_blob, read_file, ui_clear_data, ui_set_data, ui_set_data_owned, ui_show_panel,
     user_storage_get, user_storage_set, write_file, CommandFailure, FieldFailure, Level,
     PluginError,
 };
