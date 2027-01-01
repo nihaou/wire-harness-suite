@@ -2547,6 +2547,18 @@ pub(crate) fn rotate_harness_boot_angle(
         let next_r = (next * 10.0).round() / 10.0;
         old_rec["start_term_orient"] = json!("custom");
         old_rec["start_term_angle_deg"] = json!(next_r);
+        // v1.27.3: 링단자(JOR)·Y단자(JOY)도 실제 회전하도록 start_exit_dir을 장착면 법선 기준으로 함께 회전!
+        if delta_deg.abs() > 1e-4 {
+            if let (Some(ex), Some(nf)) = (
+                old_rec.get("start_exit_dir").and_then(parse_vec3).and_then(vec_norm_re),
+                old_rec.get("start_face_normal").and_then(parse_vec3).and_then(vec_norm_re),
+            ) {
+                let rot_ex = crate::harness_mod::rotate_vec_around_unit_axis(ex, nf, delta_deg);
+                if let Some(rn) = vec_norm_re(rot_ex) {
+                    old_rec["start_exit_dir"] = json!(rn);
+                }
+            }
+        }
         applied_desc.push(format!("시작 {cur:.0}°→{next_r:.0}°"));
     }
     if matches!(eff_mode, "end" | "both") {
@@ -2555,6 +2567,17 @@ pub(crate) fn rotate_harness_boot_angle(
         let next_r = (next * 10.0).round() / 10.0;
         old_rec["end_term_orient"] = json!("custom");
         old_rec["end_term_angle_deg"] = json!(next_r);
+        if delta_deg.abs() > 1e-4 {
+            if let (Some(ex), Some(nf)) = (
+                old_rec.get("end_exit_dir").and_then(parse_vec3).and_then(vec_norm_re),
+                old_rec.get("end_face_normal").and_then(parse_vec3).and_then(vec_norm_re),
+            ) {
+                let rot_ex = crate::harness_mod::rotate_vec_around_unit_axis(ex, nf, delta_deg);
+                if let Some(rn) = vec_norm_re(rot_ex) {
+                    old_rec["end_exit_dir"] = json!(rn);
+                }
+            }
+        }
         applied_desc.push(format!("끝 {cur:.0}°→{next_r:.0}°"));
     }
 
@@ -2618,10 +2641,20 @@ fn handle_rotate_boot_start(
     } else {
         rec.get("start_term_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0)
     };
+    // v1.27.3: 실제 링/Y단자 배럴·부트 출구 방향(start_exit_dir/end_exit_dir)을 화살표 시작 방향으로 우선 사용!
+    let saved_exit_dir = if is_end {
+        rec.get("end_exit_dir").and_then(parse_vec3)
+    } else {
+        rec.get("start_exit_dir").and_then(parse_vec3)
+    };
     let u0 = basis_perp_vec(axis);
     let v0 = vec_norm_re(vec_cross_re(axis, u0)).unwrap_or([0.0, 1.0, 0.0]);
     let rad = base_deg.to_radians();
-    let cur_dir = vec_norm_re(vec_add(vec_scale(u0, rad.cos()), vec_scale(v0, rad.sin()))).unwrap_or(u0);
+    let cur_dir = saved_exit_dir
+        .map(|d| vec_sub(d, vec_scale(axis, vec_dot(d, axis))))
+        .and_then(vec_norm_re)
+        .or_else(|| vec_norm_re(vec_add(vec_scale(u0, rad.cos()), vec_scale(v0, rad.sin()))))
+        .unwrap_or(u0);
     let tip = vec_add(origin, vec_scale(cur_dir, 40.0));
     let side = vec_norm_re(vec_cross_re(axis, cur_dir)).unwrap_or(v0);
     let tick = vec_add(vec_add(origin, vec_scale(cur_dir, 30.0)), vec_scale(side, 8.0));
@@ -2658,6 +2691,7 @@ fn handle_rotate_boot_start(
     )?;
     let _ = run_cmd("sketch.finish", json!({}));
     let _ = run_cmd("select.set", json!({ "sketches": [sk_ref] }));
+    let _ = run_cmd("sketch.edit", json!({ "sketch": sk_ref }));
 
     rec["rot_guide_sketch"] = sk_ref.clone();
     rec["rot_guide_end"] = json!(if is_end { "end" } else { "start" });
@@ -2738,9 +2772,25 @@ fn handle_apply_boot_rotation(
     if end_str == "end" {
         rec["end_term_orient"] = json!("custom");
         rec["end_term_angle_deg"] = json!(new_deg);
+        if let (Some(ex), Some(nf)) = (
+            rec.get("end_exit_dir").and_then(parse_vec3).and_then(vec_norm_re),
+            rec.get("end_face_normal").and_then(parse_vec3).and_then(vec_norm_re),
+        ) {
+            if let Some(rn) = vec_norm_re(crate::harness_mod::rotate_vec_around_unit_axis(ex, nf, delta_deg)) {
+                rec["end_exit_dir"] = json!(rn);
+            }
+        }
     } else {
         rec["start_term_orient"] = json!("custom");
         rec["start_term_angle_deg"] = json!(new_deg);
+        if let (Some(ex), Some(nf)) = (
+            rec.get("start_exit_dir").and_then(parse_vec3).and_then(vec_norm_re),
+            rec.get("start_face_normal").and_then(parse_vec3).and_then(vec_norm_re),
+        ) {
+            if let Some(rn) = vec_norm_re(crate::harness_mod::rotate_vec_around_unit_axis(ex, nf, delta_deg)) {
+                rec["start_exit_dir"] = json!(rn);
+            }
+        }
     }
     map.insert(hid.clone(), rec.clone());
     let out = rotate_harness_boot_angle(&hid, &end_str, 0.0, map, in_preview)?;
