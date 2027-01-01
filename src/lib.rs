@@ -164,7 +164,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.35.0");
+        assert_eq!(manifest["version"], "1.35.1");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -17030,6 +17030,74 @@ mod tests {
         assert!(r_unmate.is_ok(), "unmate failed: {r_unmate:?}");
         assert_eq!(ports.borrow()["document"]["connectors"]["P1"]["mated_to"], Value::Null);
         assert_eq!(ports.borrow()["document"]["connectors"]["J1"]["mated_to"], Value::Null);
+    }
+
+    #[test]
+    fn test_v1351_edit_route_points_auto_switches_to_sync_and_preview_is_readonly() {
+        let doc = json!({
+            "document": {
+                "harnesses": {
+                    "H_R2": {
+                        "harness_id": "H_R2",
+                        "body": "Harness_R2_Body",
+                        "all_bodies": ["Harness_R2_Body"],
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "bundle_od_mm": 3.0,
+                        "edit_sketch": 701,
+                        "raw_guide_waypoints": [[0.0, 0.0, 5.0], [50.0, 0.0, 5.0], [100.0, 0.0, 5.0]],
+                        "spline_points": [[0.0, 0.0, 5.0], [50.0, 0.0, 5.0], [100.0, 0.0, 5.0]]
+                    }
+                }
+            }
+        });
+        let create_calls = Rc::new(RefCell::new(Vec::<String>::new()));
+        let cc = create_calls.clone();
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": true }).to_string()),
+                    "storage.get" => Ok(doc.to_string()),
+                    "sketch.create3d" => {
+                        let nm = v["name"].as_str().unwrap_or("").to_string();
+                        cc.borrow_mut().push(nm);
+                        Ok(json!({ "sketch": 999 }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                // 1) Dialog hook MUST set action.value = "sync_all_sketches" (not just default!)
+                let patch: Value = serde_json::from_str(&update_dialog_fields(
+                    "edit-route-points",
+                    &json!({ "action": "show_edit_sketch" }).to_string(),
+                )?).unwrap();
+                assert_eq!(patch["action"]["value"], json!("sync_all_sketches"));
+                assert!(patch["selected_info"]["value"].as_str().unwrap_or("").contains("반영 대기"));
+
+                // 2) Preview mode with empty target_harness MUST NOT error when pending drag exists
+                let pv_empty: Value = serde_json::from_str(&execute_entry(
+                    "edit-route-points",
+                    &json!({ "action": "show_edit_sketch" }).to_string(),
+                )?).unwrap();
+                assert_eq!(pv_empty["status"], json!("ok"));
+
+                // 3) Preview mode with selected target MUST NOT create real EditCtrl sketch
+                let pv_sel: Value = serde_json::from_str(&execute_entry(
+                    "edit-route-points",
+                    &json!({ "action": "show_edit_sketch", "harness_id": "H_R2" }).to_string(),
+                )?).unwrap();
+                assert_eq!(pv_sel["mode"], json!("show_edit_sketch_preview"));
+                assert!(
+                    !create_calls.borrow().iter().any(|n| n.contains("_EditCtrl")),
+                    "preview must never create real EditCtrl sketch: {:?}",
+                    *create_calls.borrow()
+                );
+                Ok::<(), PluginError>(())
+            },
+        );
+        assert!(res.is_ok(), "v1.35.1 route edit auto-sync/preview test failed: {res:?}");
     }
 }
 #[cfg(test)]

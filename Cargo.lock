@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "wire-harness-suite"
-version = "1.35.0"
+version = "1.35.1"
 dependencies = [
  "encoding_rs",
  "serde",

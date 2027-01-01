@@ -1651,6 +1651,7 @@ pub fn execute_panel_entry(entry: &str, params: &str) -> Result<String, PluginEr
         thread_local! {
             static LAST_SHOWN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
             static LAST_AUTO_POPUP_SIG: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+            static LAST_POPUP_REFUSED_SIG: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
         }
 
         // 1) 경로 편집(M이동) 감시 키가 있을 때만 단일 edit_sketch 조회 → 변경/종료 시 반영 팝업 1회 자동 오픈
@@ -1704,7 +1705,7 @@ pub fn execute_panel_entry(entry: &str, params: &str) -> Result<String, PluginEr
                                 .and_then(|b| b.as_bool())
                                 .unwrap_or(false);
                             if !cur_sig.is_empty() && cur_sig != base_sig && !still_editing {
-                                let full_sig = format!("{wid}:{cur_sig}");
+                                let full_sig = format!("{wid}:{base_sig}->{cur_sig}");
                                 let already = LAST_AUTO_POPUP_SIG.with(|c| *c.borrow() == full_sig);
                                 if !already {
                                     let payload = json!({
@@ -1716,13 +1717,25 @@ pub fn execute_panel_entry(entry: &str, params: &str) -> Result<String, PluginEr
                                         LAST_AUTO_POPUP_SIG.with(|c| *c.borrow_mut() = full_sig);
                                         auto_opened = true;
                                     } else {
-                                        LAST_AUTO_POPUP_SIG.with(|c| *c.borrow_mut() = full_sig);
-                                        host::log(
-                                            Level::Info,
-                                            &format!(
-                                                "[Harness-Panel] {wid} 경로 변경 감지! [반영/완료] 버튼으로 바로 적용할 수 있습니다."
-                                            ),
-                                        );
+                                        // 호스트가 일시적으로 팝업을 거절하면 LAST_AUTO_POPUP_SIG는 비워 두고
+                                        // 중복 로그만 LAST_POPUP_REFUSED_SIG로 막아 이후 완료 시 재시도할 수 있게 합니다.
+                                        let should_log = LAST_POPUP_REFUSED_SIG.with(|c| {
+                                            let mut prev = c.borrow_mut();
+                                            if *prev != full_sig {
+                                                *prev = full_sig;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        });
+                                        if should_log {
+                                            host::log(
+                                                Level::Info,
+                                                &format!(
+                                                    "[Harness-Panel] {wid} 경로 변경 감지! [반영/완료] 버튼으로 바로 적용할 수 있습니다."
+                                                ),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -1732,6 +1745,11 @@ pub fn execute_panel_entry(entry: &str, params: &str) -> Result<String, PluginEr
             }
         } else {
             LAST_AUTO_POPUP_SIG.with(|c| {
+                if !c.borrow().is_empty() {
+                    c.borrow_mut().clear();
+                }
+            });
+            LAST_POPUP_REFUSED_SIG.with(|c| {
                 if !c.borrow().is_empty() {
                     c.borrow_mut().clear();
                 }

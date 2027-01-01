@@ -1806,8 +1806,18 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
     pending_drag.sort();
 
     // 1단계 3D 드래그 스케치 또는 회전 가이드가 열려 있으면 자동으로 반영 액션으로 전환!
+    // v1.35.1: SolidCraft 다이얼로그가 기본값(show_edit_sketch)으로 열릴 때 "default"만 보내면 드롭다운이 바뀌지 않으므로
+    // 명시적 대상 선택이 없을 때 "value": "sync_all_sketches"까지 함께 반환해 즉시 [④ 반영/완료]로 전환!
+    let mut eff_action = action;
     if !pending_drag.is_empty() {
-        patch.insert("action".to_string(), json!({ "default": "sync_all_sketches" }));
+        let should_force_sync = target_harness.is_empty()
+            && matches!(action, "show_edit_sketch" | "add_and_move");
+        if should_force_sync {
+            patch.insert("action".to_string(), json!({ "value": "sync_all_sketches", "default": "sync_all_sketches" }));
+            eff_action = "sync_all_sketches";
+        } else {
+            patch.insert("action".to_string(), json!({ "default": "sync_all_sketches" }));
+        }
     }
 
     let finalize = |mut p: serde_json::Map<String, Value>| -> Result<String, PluginError> {
@@ -1817,7 +1827,7 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
         Ok(Value::Object(p).to_string())
     };
 
-    if action == "sync_all_sketches" {
+    if eff_action == "sync_all_sketches" {
         let msg = if pending_drag.is_empty() {
             "편집 대기 선 없음 → '① 경로 편집(M 이동)'으로 먼저 여세요."
                 .to_string()
@@ -4385,10 +4395,43 @@ fn handle_show_edit_sketch(
 ) -> Result<String, PluginError> {
     let targets = resolve_multiple_harnesses(&p.target_harness, &p.harness_id, map);
     if targets.is_empty() {
+        // v1.35.1: 이미 편집 중인 드래그 스케치가 열려 있으면 미리보기 오류 대신 대기 상태를 안내
+        if in_preview {
+            let pending: Vec<String> = map
+                .iter()
+                .filter(|(_, r)| r.get("edit_sketch").is_some_and(|v| !v.is_null()))
+                .map(|(k, _)| k.clone())
+                .collect();
+            if !pending.is_empty() {
+                return Ok(json!({
+                    "status": "ok",
+                    "mode": "show_edit_sketch_pending_sync",
+                    "preview": true,
+                    "pending_ids": pending
+                })
+                .to_string());
+            }
+        }
         return Err(invalid_input(
             "target_harness",
             "3D 드래그 스케치를 열 하네스(기본·묶음·소묶음)를 1개 이상 클릭해 주세요.",
         ));
+    }
+    // v1.35.1: 미리보기 모드에서는 실제 EditCtrl 스케치를 만들거나 케이블 바디를 숨기지 않고 안전하게 안내만 반환!
+    if in_preview {
+        let ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
+        let preview_pts = extract_sparse_guide_waypoints(&targets[0].1);
+        if preview_pts.len() >= 2 {
+            let od = targets[0].1.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(8.0);
+            let _ = emit_route_edit_live_preview(&preview_pts, "control_spline_3d", None, None, od);
+        }
+        return Ok(json!({
+            "status": "ok",
+            "mode": "show_edit_sketch_preview",
+            "preview": true,
+            "harness_ids": ids
+        })
+        .to_string());
     }
 
     let mut opened_ids: Vec<String> = Vec::new();
