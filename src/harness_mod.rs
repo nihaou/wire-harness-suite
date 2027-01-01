@@ -3248,6 +3248,30 @@ fn circumradius_3pts(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> Option<f64> {
     Some((l1 * l2 * l3) / (2.0 * area2))
 }
 
+/// v1.21.0: 외피가 존재하는 경우(탈피 ON · 방산용 연결기 · 무외피 2선이 아닌 다심 케이블)
+/// 곡률반경 계산 기준 외경을 실제 외피 OD(+ 2 × jacket_wall_mm)로 반환합니다.
+/// 반환: `(bend_ref_od_mm, uses_outer_jacket)`
+pub(crate) fn resolve_bend_reference_od(
+    bundle_od: f64,
+    single_core_od: f64,
+    wire_count: u32,
+    strip_jacket: bool,
+    has_military: bool,
+    twin_bare_active: bool,
+    jacket_wall_mm: f64,
+) -> (f64, bool) {
+    let wall = jacket_wall_mm.clamp(0.2, 15.0);
+    if twin_bare_active && !has_military {
+        (single_core_od.max(1.5), false)
+    } else if strip_jacket || has_military {
+        (bundle_od.max(single_core_od), true)
+    } else if wire_count >= 2 {
+        ((bundle_od + 2.0 * wall).max(bundle_od), true)
+    } else {
+        (bundle_od.max(single_core_od), false)
+    }
+}
+
 /// v1.2.1: `routing_duty == "radius_mm"` 직접 곡률반경(mm)까지 통합 해석합니다.
 /// - `fixed` / `flexible` 모드에서는 숨겨진 `bend_mult_override` 기본값(4.0)이 규격 배수를 덮어쓰지 않도록 차단합니다.
 pub(crate) fn resolve_effective_bend_radius_ex(
@@ -8837,15 +8861,36 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
     let end_stub = p.end_stub_mm.max(0.0);
     // 전선 규격 및 곡률반경 설정 기반 최소 굽힘 반경(req_r_mm) 및 유효 굽힘 배수(eff_bend_mult)를 진출 방향 계산 전에 미리 산출
     let pipe_radius_early = bundle_od * 0.5;
+    let twin_bare_auto = p.twin_polarized_no_jacket
+        && !has_military_auto
+        && (crate::specs::is_twin_power_connector_finish(&p.terminal_finish)
+            || crate::specs::is_twin_power_connector_finish(eff_end_finish_orig));
+    let (bend_ref_od, bend_uses_jacket) = resolve_bend_reference_od(
+        bundle_od,
+        single_core_od,
+        p.wire_count,
+        effective_strip_flag,
+        has_military_auto,
+        twin_bare_auto,
+        p.jacket_wall_mm,
+    );
     let (req_r_mm, eff_bend_mult) = resolve_effective_bend_radius_ex(
         &p.sizing_mode,
         spec_key,
-        bundle_od,
+        bend_ref_od,
         &p.routing_duty,
         p.bend_mult_override,
         p.bend_radius_mm,
         4.0,
     );
+    if bend_uses_jacket && (bend_ref_od - bundle_od).abs() > 0.05 {
+        log_msg(
+            Level::Info,
+            &format!(
+                "[Harness-Bend] 외피 기준 곡률반경 적용: 외피 Ø{bend_ref_od:.2}mm × {eff_bend_mult:.1}배 → R_req={req_r_mm:.1}mm"
+            ),
+        );
+    }
 
     let is_catenary_mode = matches!(
         p.mid_bulge_mode.as_str(),
@@ -12763,6 +12808,36 @@ pub(crate) fn update_harness_dialog_fields(
             let base = calc_bundle_od(eff_core_od_hk, eff_wc_hk.max(1));
             if strip_on || has_mil { base + 2.0 * wall_mm } else { base }
         };
+        let (bend_ref_od_hk, bend_is_jacket_hk) = {
+            let has_mil = crate::specs::is_military_connector_finish(s_fin_hk)
+                || crate::specs::is_military_connector_finish(eff_e_fin_hk);
+            let strip_on = vals.get("strip_jacket").and_then(|v| v.as_bool()).unwrap_or(false);
+            let wall_mm = vals.get("jacket_wall_mm").and_then(|v| v.as_f64()).unwrap_or(0.8).clamp(0.2, 15.0);
+            let twin_pref = vals.get("twin_polarized_no_jacket").and_then(|v| v.as_bool()).unwrap_or(true);
+            let twin_bare = twin_pref
+                && !has_mil
+                && (crate::specs::is_twin_power_connector_finish(s_fin_hk)
+                    || crate::specs::is_twin_power_connector_finish(eff_e_fin_hk));
+            resolve_bend_reference_od(
+                eff_bundle_od_hk,
+                eff_core_od_hk,
+                eff_wc_hk.max(1),
+                strip_on,
+                has_mil,
+                twin_bare,
+                wall_mm,
+            )
+        };
+        let duty_hk = vals.get("routing_duty").and_then(|v| v.as_str()).unwrap_or("fixed");
+        let bmo_hk = vals.get("bend_mult_override").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let brm_hk = vals.get("bend_radius_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let smode_hk = vals.get("sizing_mode").and_then(|v| v.as_str()).unwrap_or("wire");
+        let (req_r_hk, _) = resolve_effective_bend_radius_ex(smode_hk, &eff_spec_hk, bend_ref_od_hk, duty_hk, bmo_hk, brm_hk, 4.0);
+        let bend_tag_hk = if bend_is_jacket_hk {
+            format!("R={req_r_hk:.1}(외피Ø{bend_ref_od_hk:.1})")
+        } else {
+            format!("R={req_r_hk:.1}(심선Ø{bend_ref_od_hk:.1})")
+        };
         if entry == "auto-spline-harness" {
             let tgt_len = vals.get("target_length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let slack = vals.get("end_slack_mm").and_then(|v| v.as_f64()).unwrap_or(50.0).max(0.0);
@@ -12812,10 +12887,10 @@ pub(crate) fn update_harness_dialog_fields(
             );
             let fb_note = if conn_fallback { " | ⚠이 전선종류에 허용굵기 없음(전체표시·KIV/AWG권장)" } else { "" };
             let combined = match sizing_info {
-                Some(si) if conn_conflict => format!("{si}{fb_note} | {len_info}"),
-                Some(si) => format!("{len_info} | {si}{fb_note}"),
-                None if conn_fallback => format!("{len_info}{fb_note}"),
-                None => len_info,
+                Some(si) if conn_conflict => format!("{si} | {bend_tag_hk}{fb_note} | {len_info}"),
+                Some(si) => format!("{len_info} | {bend_tag_hk} | {si}{fb_note}"),
+                None if conn_fallback => format!("{len_info} | {bend_tag_hk}{fb_note}"),
+                None => format!("{len_info} | {bend_tag_hk}"),
             };
             patch.insert(
                 "preview_length_info".to_string(),
@@ -14411,10 +14486,23 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         .and_then(|v| v.as_str())
         .unwrap_or("auto_spline_3d");
     let bend_factor = p.bend_factor.clamp(1.0, 20.0);
+    let twin_bare_edit = p.twin_polarized_no_jacket
+        && !has_military_edit
+        && (crate::specs::is_twin_power_connector_finish(&p.terminal_finish)
+            || crate::specs::is_twin_power_connector_finish(new_e_fin_eff));
+    let (bend_ref_od_edit, _bend_edit_is_jacket) = resolve_bend_reference_od(
+        bundle_od,
+        single_core_od,
+        p.wire_count,
+        p.strip_jacket,
+        has_military_edit,
+        twin_bare_edit,
+        p.jacket_wall_mm,
+    );
     let (req_r_mm, eff_bend_mult) = resolve_effective_bend_radius_ex(
         &p.sizing_mode,
         spec_key,
-        bundle_od,
+        bend_ref_od_edit,
         &p.routing_duty,
         p.bend_mult_override,
         p.bend_radius_mm,

@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.20.0, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.21.0, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.20.0");
+        assert_eq!(manifest["version"], "1.21.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -160,8 +160,8 @@ mod tests {
             let p_br = slice.find("\"bend_radius_mm\":").unwrap();
             let p_bm = slice.find("\"bend_mult_override\":").unwrap();
             assert!(
-                p_ws < p_wc && p_wc < p_jc && p_jc < p_tf && p_tf < p_te && p_te < p_ts && p_ts < p_rd && p_rd < p_br && p_br < p_bm,
-                "{ename} must declare wire -> jacket_color -> start terminal -> end terminal -> bend radius"
+                p_ws < p_wc && p_wc < p_jc && p_jc < p_rd && p_rd < p_br && p_br < p_bm && p_bm < p_tf && p_tf < p_te && p_te < p_ts,
+                "{ename} must declare wire -> jacket_color -> bend radius -> start terminal -> end terminal"
             );
         }
         assert_eq!(
@@ -15416,10 +15416,11 @@ mod tests {
         let raw = include_str!("../plugin.json");
         let expected_titles = [
             "지점 · 예상 길이",
-            "선 종류 · 색상 · 외피",
+            "선 종류 · 색상 · 외피 · 곡률",
             "시작단 단자 · 커넥터",
             "끝단 단자 · 커넥터",
             "길이 · 처짐 조절",
+            "중력 · 장애물 회피",
             "기본 · 고급 옵션",
         ];
         for ename in ["auto-spline-harness", "edit-harness"] {
@@ -15449,5 +15450,13 @@ mod tests {
                 assert!(pt < ps && ps < pc, "edit-harness must put target_harness, selected_info, custom_name at the top");
             }
         }
+
+        // v1.21.0: Outer-jacket bend radius basis checks
+        let (od_mc, is_jk_mc) = crate::harness_mod::resolve_bend_reference_od(7.0, 3.0, 4, false, false, false, 0.8);
+        assert!(is_jk_mc && (od_mc - 8.6).abs() < 1e-6, "multi-core must include 2*wall outer jacket for bend R: {od_mc}");
+        let (od_tw, is_jk_tw) = crate::harness_mod::resolve_bend_reference_od(3.0, 3.0, 2, false, false, true, 0.8);
+        assert!(!is_jk_tw && (od_tw - 3.0).abs() < 1e-6, "bare twin XT wires must use core OD: {od_tw}");
+        let (od_mil, is_jk_mil) = crate::harness_mod::resolve_bend_reference_od(4.6, 3.0, 1, false, true, false, 0.8);
+        assert!(is_jk_mil && (od_mil - 4.6).abs() < 1e-6, "military 1-core already includes jacket wall: {od_mil}");
     }
 }
