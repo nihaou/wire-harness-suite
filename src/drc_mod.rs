@@ -179,7 +179,7 @@ pub(crate) fn compute_voltage_drop(
 ) -> (f64, f64, Option<&'static str>) {
     let rho = 0.01724 * (1.0 + 0.00393 * (ambient_c - 20.0)); // Ω·mm²/m
     let len_m = (length_mm / 1000.0).max(0.0);
-    let dv = 2.0 * load_a * len_m * rho / area_sq.max(0.1);
+    let dv = 2.0 * load_a * len_m * rho / area_sq.max(0.01);
     let pct = if system_v > 0.5 { (dv / system_v) * 100.0 } else { 0.0 };
     let rec_spec = if pct > max_vdrop_pct && system_v > 0.5 {
         let req_area = 2.0 * load_a * len_m * rho / (system_v * max_vdrop_pct / 100.0).max(1e-4);
@@ -885,18 +885,19 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                 unchecked.push("전압 강하 검사 불가: 저장된 배선 길이가 없음".to_string());
             }
             if measured_len > 1.0 && can_check_vdrop {
+                let eff_max_vd = p.max_vdrop_pct.clamp(0.5, 20.0);
                 let (dv, pct, rec_sp) = compute_voltage_drop(
                     load_a,
                     measured_len,
                     area_sq,
                     p.system_voltage_v,
                     p.ambient_temp_c,
-                    p.max_vdrop_pct.clamp(0.5, 20.0),
+                    eff_max_vd,
                 );
                 vdrop_v = Some((dv * 1000.0).round() / 1000.0);
                 vdrop_pct = Some((pct * 100.0).round() / 100.0);
-                if pct > p.max_vdrop_pct.clamp(0.5, 20.0) {
-                    if pct > p.max_vdrop_pct * 1.5 {
+                if pct > eff_max_vd {
+                    if pct > eff_max_vd * 1.5 {
                         h_status = "NG";
                     } else if h_status == "PASS" {
                         h_status = "WARN";
@@ -905,7 +906,7 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                     recommended_wire = rec_sp.map(String::from);
                     issues.push(format!(
                         "전압 강하 초과: ΔV={dv:.2}V ({pct:.2}% > 기준 {:.1}%, {:.0}V/{:.1}A/{:.0}mm){}",
-                        p.max_vdrop_pct,
+                        eff_max_vd,
                         p.system_voltage_v,
                         load_a,
                         measured_len,

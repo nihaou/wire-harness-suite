@@ -6499,7 +6499,11 @@ pub(crate) fn base_cable_color_hex(rec: &Value, jacket_color: &str) -> String {
             return hex.to_string();
         }
     }
-    if assign_colors && text("jacket_body").is_some() && rec.get("strip_jacket").and_then(|v| v.as_bool()) == Some(true) {
+    if assign_colors
+        && (rec.get("wire_count").and_then(|v| v.as_u64()).unwrap_or(1) >= 2
+            || rec.get("strip_jacket").and_then(|v| v.as_bool()) == Some(true))
+        && text("jacket_body").is_some()
+    {
         return crate::strip_engine::JACKET_COLOR_HEX.to_string();
     }
     "#9ca3af".to_string()

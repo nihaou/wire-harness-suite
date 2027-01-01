@@ -164,7 +164,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.34.1");
+        assert_eq!(manifest["version"], "1.34.2");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -16843,6 +16843,87 @@ mod tests {
             },
         );
         assert!(res.is_ok(), "panel-quick-edit none terminal failed: {res:?}");
+    }
+
+    #[test]
+    fn test_v1342_drc_fine_gauge_bom_conn_qty_display_filter_and_read_guard() {
+        // 1) DRC compute_voltage_drop must NOT clamp 0.05SQ up to 0.1SQ (double the drop!)
+        let (dv_005, _, _) = drc_mod::compute_voltage_drop(1.0, 1000.0, 0.05, 24.0, 20.0, 3.0);
+        let (dv_010, _, _) = drc_mod::compute_voltage_drop(1.0, 1000.0, 0.10, 24.0, 20.0, 3.0);
+        assert!(
+            (dv_005 - dv_010 * 2.0).abs() < 1e-4,
+            "0.05SQ drop ({dv_005:.4}) should be 2x 0.10SQ drop ({dv_010:.4})"
+        );
+
+        // 2) base_cable_color_hex restores multi-core non-stripped auto cable to JACKET_COLOR_HEX (#2b3038)
+        let mc_rec = json!({
+            "wire_count": 4,
+            "strip_jacket": false,
+            "assign_colors": true,
+            "jacket_body": "Harness_R1_Jacket"
+        });
+        assert_eq!(harness_mod::base_cable_color_hex(&mc_rec, "auto"), strip_engine::JACKET_COLOR_HEX);
+
+        // 3) BOM non-MIL multi-core connector counts as 1 per end (not wire_count) and matches display_name
+        let doc = json!({
+            "document": {
+                "harnesses": {
+                    "H_B1": {
+                        "harness_id": "H_B1",
+                        "display_name": "PWR-MAIN-01",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 4,
+                        "bundle_od_mm": 6.5,
+                        "strip_jacket": true,
+                        "strip_start_mm": 15.0,
+                        "strip_end_mm": 15.0,
+                        "terminal_finish": "conn_xt60",
+                        "terminal_end_finish": "conn_xt60",
+                        "measured_length_mm": 200.0,
+                        "estimated_cut_length_mm": 300.0
+                    }
+                }
+            }
+        });
+        let (r_bom, _) = host::with_mock_host(
+            move |cmd, _| match cmd {
+                "storage.get" => Ok(doc.to_string()),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || {
+                let out: Value = serde_json::from_str(&execute_entry(
+                    "export-harness-bom",
+                    &json!({ "harness_id": "PWR-MAIN-01", "output_mode": "summary_only" }).to_string(),
+                )?).unwrap();
+                assert_eq!(out["rows"].as_array().map(|a| a.len()), Some(1), "display_name filter must match H_B1");
+                assert_eq!(out["rows"][0]["terminal_qty"], json!(2), "conn_xt60 on 4-core cable must count 1 per end = 2, not 8");
+                Ok::<(), PluginError>(())
+            },
+        );
+        assert!(r_bom.is_ok(), "BOM test failed: {r_bom:?}");
+
+        // 4) ALL effect:"read" entries MUST NEVER call storage.patch or user_storage_set
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let read_entries: Vec<String> = manifest["runtime"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["effect"] == json!("read"))
+            .map(|e| e["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(read_entries.len(), 3, "expected 3 read entries: {read_entries:?}");
+        for ename in &read_entries {
+            let doc_r = json!({ "document": { "harnesses": {}, "connectors": {} } });
+            let (rr, _) = host::with_mock_host(
+                move |cmd, _| match cmd {
+                    "storage.get" => Ok(doc_r.to_string()),
+                    "storage.patch" => panic!("read entry called storage.patch!"),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                },
+                || execute_entry(ename, "{}"),
+            );
+            assert!(rr.is_ok(), "read entry {ename} failed: {rr:?}");
+        }
     }
 }
 #[cfg(test)]

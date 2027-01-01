@@ -283,7 +283,7 @@ fn resolve_core_hex(tag: Option<&str>, stored_hex: Option<&str>) -> Option<Strin
 }
 
 fn build_node_from_record(hid: &str, rec: &Value) -> FormboardNode {
-    let wire_spec = rec.get("wire_spec").and_then(|v| v.as_str()).unwrap_or("custom");
+    let wire_spec = crate::specs::record_wire_spec_key(rec, "custom");
     let wire_count = rec.get("wire_count").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as u32;
     let bundle_od = rec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(6.0);
     let core_od = rec
@@ -2812,7 +2812,7 @@ fn build_3d_flat_unfolded_solids(
                 }
             }
 
-            let wire_spec = raw.get("wire_spec").and_then(|v| v.as_str()).unwrap_or("custom");
+            let wire_spec = crate::specs::record_wire_spec_key(raw, "custom");
             let single_core_od = (raw
                 .get("single_core_od_mm")
                 .and_then(|v| v.as_f64())

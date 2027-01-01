@@ -95,12 +95,13 @@ fn build_bom_rows(
     h_ids.sort();
 
     for hid in h_ids {
+        let Some(rec) = hmap.get(&hid) else { continue };
         if let Some(fid) = filter_id {
-            if !hid.eq_ignore_ascii_case(fid) {
+            let disp = rec.get("display_name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if !hid.eq_ignore_ascii_case(fid) && !disp.eq_ignore_ascii_case(fid) {
                 continue;
             }
         }
-        let Some(rec) = hmap.get(&hid) else { continue };
         let sizing_mode = rec.get("sizing_mode").and_then(|v| v.as_str()).unwrap_or("wire");
         let wire_spec = crate::specs::record_wire_spec_key(rec, "custom");
         let wire_count = rec.get("wire_count").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as u32;
@@ -229,7 +230,10 @@ fn build_bom_rows(
             if default_fin.is_empty() || default_fin == "none" {
                 return (0, None);
             }
-            let qty = if strip_on { wire_count } else { 1 };
+            let is_conn_end = default_fin.starts_with("conn_")
+                || crate::specs::is_military_connector_finish(default_fin)
+                || crate::specs::is_builtin_connector_finish(default_fin);
+            let qty = if strip_on && !is_conn_end { wire_count } else { 1 };
             (qty, Some(format_terminal_label(default_fin, area_sq, core_od, bolt_size)))
         };
 
@@ -372,7 +376,7 @@ fn build_bom_rows(
                 0.0
             };
             let cut_avg = avg_len + strip_s + strip_e;
-            let cut_sum = (plus_len + 2.0 * strip_s) + (minus_len + 2.0 * strip_e) + branch_len_sum;
+            let cut_sum = (plus_len + strip_s + strip_e) + (minus_len + strip_s + strip_e) + branch_len_sum;
             let (unit_g, est_g) = estimate_harness_weight_g("custom", core_cnt, jacket_od, core_od, cut_avg, true);
             rows.push(BomRow {
                 harness_id: crate::harness_mod::harness_display_label(&hid, rec),
