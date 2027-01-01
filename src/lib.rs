@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.19.0, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.20.0, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.19.0");
+        assert_eq!(manifest["version"], "1.20.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -152,15 +152,16 @@ mod tests {
             let slice = &raw[start..];
             let p_ws = slice.find("\"wire_spec\":").unwrap();
             let p_wc = slice.find("\"wire_count\":").unwrap();
-            let p_rd = slice.find("\"routing_duty\":").unwrap();
-            let p_br = slice.find("\"bend_radius_mm\":").unwrap();
-            let p_bm = slice.find("\"bend_mult_override\":").unwrap();
+            let p_jc = slice.find("\"jacket_color\":").unwrap();
             let p_tf = slice.find("\"terminal_finish\":").unwrap();
             let p_te = slice.find("\"terminal_end_finish\":").unwrap();
             let p_ts = slice.find("\"terminal_straight_mm\":").unwrap();
+            let p_rd = slice.find("\"routing_duty\":").unwrap();
+            let p_br = slice.find("\"bend_radius_mm\":").unwrap();
+            let p_bm = slice.find("\"bend_mult_override\":").unwrap();
             assert!(
-                p_ws < p_wc && p_wc < p_rd && p_rd < p_br && p_br < p_bm && p_bm < p_tf && p_tf < p_te && p_te < p_ts,
-                "{ename} must declare bend radius below wire_count and terminal_straight_mm below terminal_end_finish"
+                p_ws < p_wc && p_wc < p_jc && p_jc < p_tf && p_tf < p_te && p_te < p_ts && p_ts < p_rd && p_rd < p_br && p_br < p_bm,
+                "{ename} must declare wire -> jacket_color -> start terminal -> end terminal -> bend radius"
             );
         }
         assert_eq!(
@@ -15408,5 +15409,45 @@ mod tests {
         let drc_s = drc_r.expect("DRC must succeed");
         assert!(drc_s.contains("커넥터 정격 전류 초과"), "DRC must detect connector current overload: {drc_s}");
         assert!(drc_s.contains("MIL-PWR-9") && drc_s.contains("D38999/26-"), "DRC must include display_name and MIL part code: {drc_s}");
+    }
+
+    #[test]
+    fn test_v1200_section_order_and_open_states() {
+        let raw = include_str!("../plugin.json");
+        let expected_titles = [
+            "지점 · 예상 길이",
+            "선 종류 · 색상 · 외피",
+            "시작단 단자 · 커넥터",
+            "끝단 단자 · 커넥터",
+            "길이 · 처짐 조절",
+            "기본 · 고급 옵션",
+        ];
+        for ename in ["auto-spline-harness", "edit-harness"] {
+            let needle = format!("\"name\":\"{ename}\"");
+            let start = raw.find(&needle).expect("entry must exist");
+            let next_entry = raw[start + needle.len()..].find("{\"name\":").map(|o| start + needle.len() + o).unwrap_or(raw.len());
+            let slice = &raw[start..next_entry];
+            let mut prev_pos = 0usize;
+            for (idx, title) in expected_titles.iter().enumerate() {
+                let pat = format!("\"x-solidcraft-section\":\"{title}\"");
+                let pos = slice.find(&pat).unwrap_or_else(|| panic!("{ename} missing section {title}"));
+                assert!(pos > prev_pos || idx == 0, "{ename} section out of order: {title}");
+                prev_pos = pos;
+                let expected_open = idx < 5;
+                let open_pat = format!("\"x-solidcraft-section\":\"{title}\",\"x-solidcraft-section-open\":{expected_open}");
+                assert!(slice.contains(&open_pat), "{ename} section {title} open state mismatch (expected {expected_open})");
+            }
+            if ename == "auto-spline-harness" {
+                let pw = slice.find("\"waypoints\":").unwrap();
+                let pc = slice.find("\"custom_name\":").unwrap();
+                let pl = slice.find("\"preview_length_info\":").unwrap();
+                assert!(pw < pc && pc < pl, "auto-spline-harness must put preview_length_info right below waypoints & custom_name");
+            } else {
+                let pt = slice.find("\"target_harness\":").unwrap();
+                let ps = slice.find("\"selected_info\":").unwrap();
+                let pc = slice.find("\"custom_name\":").unwrap();
+                assert!(pt < ps && ps < pc, "edit-harness must put target_harness, selected_info, custom_name at the top");
+            }
+        }
     }
 }
