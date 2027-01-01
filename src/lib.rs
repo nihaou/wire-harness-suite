@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.24.0");
+        assert_eq!(manifest["version"], "1.25.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -15700,5 +15700,190 @@ mod tests {
             let l = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
             assert!(dz / l > 0.98, "boot exit must stay vertical (+Z) after delete_point ({obs_mode}), got {:?}", (dx / l, dy / l, dz / l));
         }
+    }
+
+    #[test]
+    fn test_v1250_swap_order_rebuilds_lower_flat_and_lifts_higher() {
+        let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({
+            "document": {
+                "harnesses": {
+                    "H_A": {
+                        "harness_id": "H_A",
+                        "route_kind": "control_spline_3d",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "bundle_od_mm": 3.0,
+                        "single_core_od_mm": 3.0,
+                        "terminal_finish": "none",
+                        "terminal_end_finish": "none",
+                        "obstacle_mode": "gravity_flush",
+                        "avoid_obstacles": true,
+                        "gravity_dir": "nz",
+                        "obstacle_bodies": [],
+                        "cross_layer": 0,
+                        "body": "Harness_R1_A",
+                        "all_bodies": ["Harness_R1_A"],
+                        "raw_guide_waypoints": [[0.0, 0.0, 2.0], [100.0, 0.0, 2.0]],
+                        "base_waypoints": [[0.0, 0.0, 2.0], [100.0, 0.0, 2.0]],
+                        "spline_points": [[0.0, 0.0, 2.0], [50.0, 0.0, 8.0], [100.0, 0.0, 2.0]]
+                    },
+                    "H_B": {
+                        "harness_id": "H_B",
+                        "route_kind": "control_spline_3d",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "bundle_od_mm": 3.0,
+                        "single_core_od_mm": 3.0,
+                        "terminal_finish": "none",
+                        "terminal_end_finish": "none",
+                        "obstacle_mode": "gravity_flush",
+                        "avoid_obstacles": true,
+                        "gravity_dir": "nz",
+                        "obstacle_bodies": [],
+                        "cross_layer": 0,
+                        "body": "Harness_R2_B",
+                        "all_bodies": ["Harness_R2_B"],
+                        "raw_guide_waypoints": [[50.0, -50.0, 2.0], [50.0, 50.0, 2.0]],
+                        "base_waypoints": [[50.0, -50.0, 2.0], [50.0, 50.0, 2.0]],
+                        "spline_points": [[50.0, -50.0, 2.0], [50.0, 0.0, 2.0], [50.0, 50.0, 2.0]]
+                    }
+                }
+            }
+        })));
+        let saved_ref = saved_doc.clone();
+        let nid = Rc::new(std::cell::Cell::new(2000u64));
+        let nid_c = nid.clone();
+        let cur_sk = Rc::new(RefCell::new(String::new()));
+        let cur_sk_c = cur_sk.clone();
+        let rebuilt_order: Rc<RefCell<Vec<(String, Vec<[f64; 3]>)>>> = Rc::new(RefCell::new(Vec::new()));
+        let ro_c = rebuilt_order.clone();
+        let queried_bodies_for_a: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let qb_c = queried_bodies_for_a.clone();
+        let step_idx = Rc::new(std::cell::Cell::new(0usize));
+        let si_c = step_idx.clone();
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(saved_ref.borrow().to_string()),
+                    "storage.patch" => {
+                        if let Some(hmap) = v.get("patch").and_then(|p| p.get("harnesses")).and_then(|o| o.as_object()) {
+                            let mut doc = saved_ref.borrow_mut();
+                            for (k, val) in hmap {
+                                doc["document"]["harnesses"][k] = val.clone();
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "document.inspect" => {
+                        let doc = saved_ref.borrow();
+                        let mut bodies = vec![json!("Floor")];
+                        if let Some(hmap) = doc["document"]["harnesses"].as_object() {
+                            for rec in hmap.values() {
+                                if let Some(b) = rec.get("body").and_then(|x| x.as_str()) {
+                                    bodies.push(json!(b));
+                                }
+                            }
+                        }
+                        Ok(json!({ "bodies": bodies, "timeline": [], "sketches": [] }).to_string())
+                    }
+                    "inspect.distance_to_body" => {
+                        let body = v["body"].as_str().unwrap_or("");
+                        if si_c.get() == 0 && body.starts_with("Harness_") {
+                            qb_c.borrow_mut().push(body.to_string());
+                        }
+                        let pts = v["points"].as_array().cloned().unwrap_or_default();
+                        let results: Vec<Value> = pts
+                            .iter()
+                            .map(|p| {
+                                let x = p[0].as_f64().unwrap_or(0.0);
+                                let y = p[1].as_f64().unwrap_or(0.0);
+                                let z = p[2].as_f64().unwrap_or(0.0);
+                                if body == "Floor" {
+                                    json!({ "distance_mm": z, "closest": [x, y, 0.0], "exact": true })
+                                } else {
+                                    // Crossing body sits along X or Y axis at z=2.0, radius=1.5
+                                    let d_center = if body.contains("_A") || si_c.get() == 1 {
+                                        (y * y + (z - 2.0) * (z - 2.0)).sqrt()
+                                    } else {
+                                        ((x - 50.0) * (x - 50.0) + (z - 2.0) * (z - 2.0)).sqrt()
+                                    };
+                                    json!({
+                                        "distance_mm": d_center - 1.5,
+                                        "closest": [x, y, 3.5],
+                                        "exact": true
+                                    })
+                                }
+                            })
+                            .collect();
+                        Ok(json!({ "results": results }).to_string())
+                    }
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = nid_c.get();
+                        nid_c.set(id + 1);
+                        *cur_sk_c.borrow_mut() = v["name"].as_str().unwrap_or("").to_string();
+                        Ok(json!({ "sketch": id, "id": id }).to_string())
+                    }
+                    "sketch.spline3d.control_point" | "sketch.spline3d" | "sketch.line3d" => {
+                        if cur_sk_c.borrow().ends_with("_Route") {
+                            let pts: Vec<[f64; 3]> = v["points"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|p| Some([p[0].as_f64()?, p[1].as_f64()?, p[2].as_f64()?]))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            ro_c.borrow_mut().push((cur_sk_c.borrow().clone(), pts));
+                            si_c.set(si_c.get() + 1);
+                        }
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "solid.pipe" | "solid.extrude" => {
+                        let id = nid_c.get();
+                        nid_c.set(id + 1);
+                        let bn = v["body_name"].as_str().unwrap_or("b").to_string();
+                        Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                // Single-wire auto-partner swap! H_A was higher (z=8 at x=50), so H_A MUST drop to L0 (first) and H_B MUST rise to L1 (second)
+                execute_entry(
+                    "edit-route-points",
+                    &json!({
+                        "harness_id": "H_A",
+                        "action": "swap_order",
+                        "cross_layer": 0
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        let out: Value = serde_json::from_str(&res.expect("swap_order must succeed")).unwrap();
+        assert_eq!(out["mode"], "swap_order");
+        let rebuilt = out["rebuilt"].as_array().expect("rebuilt array");
+        assert_eq!(rebuilt.len(), 2, "auto-partner must rebuild both H_A and H_B: {out}");
+        assert_eq!(rebuilt[0], "H_A", "previously higher H_A must be rebuilt FIRST (lowered)");
+        assert_eq!(rebuilt[1], "H_B", "previously lower H_B must be rebuilt SECOND (lifted)");
+        assert!(
+            queried_bodies_for_a.borrow().is_empty(),
+            "lowered H_A must exclude higher H_B body during drape, got {:?}",
+            queried_bodies_for_a.borrow()
+        );
+        let ro = rebuilt_order.borrow();
+        assert_eq!(ro.len(), 2, "must emit 2 _Route sketches");
+        let max_z_a = ro[0].1.iter().map(|q| q[2]).fold(f64::NEG_INFINITY, f64::max);
+        let max_z_b = ro[1].1.iter().map(|q| q[2]).fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            max_z_b > max_z_a + 1.5,
+            "newly higher H_B must arch OVER newly lower H_A (max_z_a={max_z_a:.2}, max_z_b={max_z_b:.2})"
+        );
+        let doc = saved_doc.borrow();
+        assert_eq!(doc["document"]["harnesses"]["H_A"]["cross_layer"], 0);
+        assert_eq!(doc["document"]["harnesses"]["H_B"]["cross_layer"], 1);
     }
 }

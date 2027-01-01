@@ -81,6 +81,9 @@ struct RouteEditParams {
     /// 공통 구간 드레싱 색상(`x-solidcraft-swatch` 키: auto / black / gray / ...)
     #[serde(default = "default_auto_str")]
     dress_color: String,
+    /// 겹침 순서 변경(`swap_order`) 시 직접 지정할 적층 레이어 (-10..=10, 0=자동 맞바꾸기)
+    #[serde(default)]
+    cross_layer: i32,
 }
 
 fn default_action() -> String { "add_and_move".to_string() }
@@ -1758,6 +1761,7 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
     patch.insert("merge_clamp_pitch_mm".to_string(), json!({ "visible": matches!(action, "merge_bundles" | "dress_shared_run") }));
     patch.insert("dress_style".to_string(), json!({ "visible": action == "dress_shared_run" }));
     patch.insert("dress_color".to_string(), json!({ "visible": action == "dress_shared_run" }));
+    patch.insert("cross_layer".to_string(), json!({ "visible": action == "swap_order" }));
     patch.insert("hide_while_editing".to_string(), json!({ "visible": action == "show_edit_sketch" }));
     patch.insert("split_pct".to_string(), json!({ "visible": matches!(action, "add_and_move" | "split_segment") }));
     patch.insert("segment_index".to_string(), json!({ "visible": matches!(action, "add_and_move" | "split_segment") }));
@@ -1818,6 +1822,48 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
     }
 
     let multi = resolve_multiple_harnesses(&target_harness, manual_id, &map);
+    if action == "swap_order" {
+        let ids: Vec<String> = multi.iter().map(|(id, _)| id.clone()).collect();
+        if let Some(bounded_ids) = join_harness_ids_bounded(&ids, 120) {
+            patch.insert("harness_id".to_string(), json!({ "value": bounded_ids }));
+        }
+        let cross_layer_val = vals
+            .get("cross_layer")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .clamp(-10, 10) as i32;
+        let msg = if ids.len() >= 2 {
+            let desc: Vec<String> = multi
+                .iter()
+                .map(|(id, rec)| format!("{id}(L{})", get_cross_layer(rec)))
+                .collect();
+            format!("겹침 순서 맞바꾸기 준비: {} → [실행] 시 아래 선 먼저 평탄화 후 위 선 아치!", desc.join(" ↔ "))
+        } else if ids.len() == 1 {
+            let (id_a, rec_a) = &multi[0];
+            let la = get_cross_layer(rec_a);
+            if cross_layer_val != 0 {
+                format!("{id_a}(L{la}) → L{cross_layer_val} 직접 지정 (높을수록 위)")
+            } else if let Some((id_b, md, _, _)) = find_closest_crossing_partner(id_a, rec_a, &map) {
+                let lb = map.get(&id_b).map(get_cross_layer).unwrap_or(0);
+                format!("자동 탐색: {id_a}(L{la}) ↔ {id_b}(L{lb}, 거리 {md:.1}mm) 맞바꾸기 준비!")
+            } else {
+                format!("{id_a}(L{la}) — 겹치는 상대 선 없음. 2개 Ctrl+클릭 또는 레이어 숫자 직접 지정")
+            }
+        } else {
+            "① 뷰포트에서 겹친 전선을 2개(또는 1개) 선택하세요".to_string()
+        };
+        patch.insert("selected_info".to_string(), json!({ "value": sanitize_dialog_text(&msg, 260) }));
+        let wp_raw = if ids.is_empty() {
+            "1~2개 이상 선택 필요".to_string()
+        } else {
+            ids.join(", ")
+        };
+        patch.insert(
+            "waypoints_summary".to_string(),
+            json!({ "value": sanitize_dialog_text(&wp_raw, 300) }),
+        );
+        return finalize(patch);
+    }
     if matches!(action, "merge_bundles" | "bunch_wires" | "dress_shared_run") {
         let ids: Vec<String> = multi.iter().map(|(id, _)| id.clone()).collect();
         if let Some(bounded_ids) = join_harness_ids_bounded(&ids, 120) {
@@ -2171,6 +2217,402 @@ fn ensure_terminal_leads_and_arch(
     (out, changed)
 }
 
+/// v1.25.0: 하네스 적층 레이어(`cross_layer`, 기본 0, -10..=10, 높을수록 위) 읽기
+fn get_cross_layer(rec: &Value) -> i32 {
+    rec.get("cross_layer")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .clamp(-10, 10) as i32
+}
+
+/// v1.25.0: 단일 하네스 레코드의 모든 관련 바디명(본체·외피·보호피복·심선) 수집
+fn collect_harness_body_names_owned(rec: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |s: &str| {
+        if !s.is_empty() && !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+    };
+    if let Some(b) = rec.get("body").and_then(|v| v.as_str()) {
+        push(b);
+    }
+    if let Some(b) = rec.get("jacket_body").and_then(|v| v.as_str()) {
+        push(b);
+    }
+    if let Some(arr) = rec.get("all_bodies").and_then(|v| v.as_array()) {
+        for b in arr.iter().filter_map(|v| v.as_str()) {
+            push(b);
+        }
+    }
+    if let Some(sarr) = rec.get("sleeves").and_then(|v| v.as_array()) {
+        for sv in sarr {
+            if let Some(bs) = sv.get("bodies").and_then(|v| v.as_array()) {
+                for b in bs.iter().filter_map(|v| v.as_str()) {
+                    push(b);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// v1.25.0: 나보다 `cross_layer`가 높은 다른 하네스 바디 목록(아래 선이 높은 선 때문에 들뜨지 않도록 제외)
+fn collect_higher_layer_body_exclusions(
+    hid: &str,
+    my_layer: i32,
+    map: &serde_json::Map<String, Value>,
+) -> HashSet<String> {
+    let mut excl: HashSet<String> = HashSet::new();
+    for (other_id, other_rec) in map {
+        if other_id == hid {
+            continue;
+        }
+        if get_cross_layer(other_rec) > my_layer {
+            for b in collect_harness_body_names_owned(other_rec) {
+                excl.insert(b);
+            }
+        }
+    }
+    excl
+}
+
+/// v1.25.0: 3D 선분 ↔ 선분 최단거리 및 최근접 점 반환 `(dist, p_on_a, p_on_b)`
+fn seg_to_seg_closest_3d(
+    a0: [f64; 3],
+    a1: [f64; 3],
+    b0: [f64; 3],
+    b1: [f64; 3],
+) -> (f64, [f64; 3], [f64; 3]) {
+    let d1 = vec_sub(a1, a0);
+    let d2 = vec_sub(b1, b0);
+    let r = vec_sub(a0, b0);
+    let a = vec_dot(d1, d1);
+    let e = vec_dot(d2, d2);
+    let f = vec_dot(d2, r);
+    let (s, t) = if a <= 1e-8 && e <= 1e-8 {
+        (0.0, 0.0)
+    } else if a <= 1e-8 {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = vec_dot(d1, r);
+        if e <= 1e-8 {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = vec_dot(d1, d2);
+            let denom = a * e - b * b;
+            let mut s = if denom.abs() > 1e-8 {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s, t)
+        }
+    };
+    let pa = vec_add(a0, vec_scale(d1, s));
+    let pb = vec_add(b0, vec_scale(d2, t));
+    (dist3(pa, pb), pa, pb)
+}
+
+fn record_route_pts_for_cross(rec: &Value) -> Vec<[f64; 3]> {
+    let mut pts = extract_record_waypoints(rec);
+    if pts.len() < 2 {
+        pts = extract_sparse_guide_waypoints(rec);
+    }
+    pts
+}
+
+fn closest_crossing_info(pts_a: &[[f64; 3]], pts_b: &[[f64; 3]]) -> Option<(f64, f64, f64)> {
+    if pts_a.len() < 2 || pts_b.len() < 2 {
+        return None;
+    }
+    // 양단 단자 공유 접속점(동일 커넥터) 오탐 방지를 위해 내부 구간 우선 검사
+    let a_lo = if pts_a.len() >= 4 { 1 } else { 0 };
+    let a_hi = if pts_a.len() >= 4 { pts_a.len() - 1 } else { pts_a.len() };
+    let b_lo = if pts_b.len() >= 4 { 1 } else { 0 };
+    let b_hi = if pts_b.len() >= 4 { pts_b.len() - 1 } else { pts_b.len() };
+    let mut best: Option<(f64, f64, f64)> = None;
+    for i in a_lo..(a_hi.saturating_sub(1)) {
+        for j in b_lo..(b_hi.saturating_sub(1)) {
+            let (d, pa, pb) = seg_to_seg_closest_3d(pts_a[i], pts_a[i + 1], pts_b[j], pts_b[j + 1]);
+            // 정확히 같은 양단에서 만나는 경우는 건너뛰기
+            let near_end_a = dist3(pa, pts_a[0]) < 1.5 || dist3(pa, *pts_a.last().unwrap()) < 1.5;
+            let near_end_b = dist3(pb, pts_b[0]) < 1.5 || dist3(pb, *pts_b.last().unwrap()) < 1.5;
+            if near_end_a && near_end_b {
+                continue;
+            }
+            if best.is_none_or(|(bd, _, _)| d < bd) {
+                best = Some((d, pa[2], pb[2]));
+            }
+        }
+    }
+    best
+}
+
+fn find_closest_crossing_partner(
+    hid: &str,
+    rec_a: &Value,
+    map: &serde_json::Map<String, Value>,
+) -> Option<(String, f64, f64, f64)> {
+    let pts_a = record_route_pts_for_cross(rec_a);
+    let r_a = rec_a.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(5.0) * 0.5;
+    let p_a = rec_a.get("parent_harness_id").and_then(|v| v.as_str());
+    let mut best: Option<(String, f64, f64, f64)> = None;
+    for (other_id, rec_b) in map {
+        if other_id == hid {
+            continue;
+        }
+        // 직계 부모-자식 연결선은 교차 상대 자동 탐색에서 제외
+        if p_a == Some(other_id.as_str())
+            || rec_b.get("parent_harness_id").and_then(|v| v.as_str()) == Some(hid)
+        {
+            continue;
+        }
+        let pts_b = record_route_pts_for_cross(rec_b);
+        let r_b = rec_b.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(5.0) * 0.5;
+        let max_d = (r_a + r_b) * 2.5 + 10.0;
+        if let Some((d, za, zb)) = closest_crossing_info(&pts_a, &pts_b) {
+            if d <= max_d && best.as_ref().is_none_or(|(_, bd, _, _)| d < *bd) {
+                best = Some((other_id.clone(), d, za, zb));
+            }
+        }
+    }
+    best
+}
+
+/// v1.25.0: 전선 겹침 순서 맞바꾸기(`swap_order`) 및 레이어 직접 지정
+/// - 2개 선택: A ↔ B 위/아래 맞바꾸기 (동일 레이어 시 현재 더 높은 쪽을 아래로, 낮은 쪽을 위로!)
+/// - 3개 이상 선택: 가장 낮은 선을 맨 위로 올리고 나머지를 한 칸씩 내려 순환 배치
+/// - 1개 선택: `cross_layer != 0`이면 레이어 직접 지정, `0`이면 가장 가까이 겹치는 상대 선 자동 탐색 후 맞바꿈
+/// - 재생성 순서: 아래 선 먼저(위 선 바디 제외 → 혹 제거·바닥 안착) → 위 선 나중(새 아래 선 위로 아치!)
+fn handle_swap_order(
+    p: &RouteEditParams,
+    map: &mut serde_json::Map<String, Value>,
+    in_preview: bool,
+) -> Result<String, PluginError> {
+    let multi = resolve_multiple_harnesses(&p.target_harness, &p.harness_id, map);
+    if multi.is_empty() {
+        return Err(invalid_input(
+            "target_harness",
+            "겹침 순서를 바꿀 전선을 2개(또는 1개) 선택해 주세요.",
+        ));
+    }
+
+    let mut targets: Vec<(String, i32, i32)> = Vec::new(); // (hid, old_layer, new_layer)
+    if multi.len() >= 2 {
+        if multi.len() == 2 {
+            let (id_a, rec_a) = &multi[0];
+            let (id_b, rec_b) = &multi[1];
+            let la = get_cross_layer(rec_a);
+            let lb = get_cross_layer(rec_b);
+            let (new_la, new_lb) = if la != lb {
+                (lb, la)
+            } else {
+                let pts_a = record_route_pts_for_cross(rec_a);
+                let pts_b = record_route_pts_for_cross(rec_b);
+                let a_is_higher = if let Some((_, za, zb)) = closest_crossing_info(&pts_a, &pts_b) {
+                    if (za - zb).abs() > 0.05 {
+                        za > zb
+                    } else {
+                        id_a > id_b
+                    }
+                } else {
+                    let avg_a = pts_a.iter().map(|q| q[2]).sum::<f64>() / (pts_a.len().max(1) as f64);
+                    let avg_b = pts_b.iter().map(|q| q[2]).sum::<f64>() / (pts_b.len().max(1) as f64);
+                    if (avg_a - avg_b).abs() > 0.05 { avg_a > avg_b } else { id_a > id_b }
+                };
+                if a_is_higher {
+                    if la >= 10 { (9, 10) } else { (la, la + 1) }
+                } else if lb >= 10 {
+                    (10, 9)
+                } else {
+                    (la + 1, la)
+                }
+            };
+            targets.push((id_a.clone(), la, new_la));
+            targets.push((id_b.clone(), lb, new_lb));
+        } else {
+            // 3개 이상 선택: 고유 레이어를 부여한 뒤 순환(최하단 → 최상단)
+            let mut order: Vec<(String, i32, f64)> = multi
+                .iter()
+                .map(|(id, rec)| {
+                    let pts = record_route_pts_for_cross(rec);
+                    let avg_z = pts.iter().map(|q| q[2]).sum::<f64>() / (pts.len().max(1) as f64);
+                    (id.clone(), get_cross_layer(rec), avg_z)
+                })
+                .collect();
+            order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
+            let base = order[0].1.clamp(-10, 10 - (order.len() as i32));
+            let n = order.len();
+            for (i, (id, old_l, _)) in order.into_iter().enumerate() {
+                let new_l = if i == 0 {
+                    base + (n as i32 - 1)
+                } else {
+                    base + (i as i32 - 1)
+                }
+                .clamp(-10, 10);
+                targets.push((id, old_l, new_l));
+            }
+        }
+    } else {
+        let (id_a, rec_a) = &multi[0];
+        let la = get_cross_layer(rec_a);
+        if p.cross_layer != 0 {
+            let new_la = p.cross_layer.clamp(-10, 10);
+            targets.push((id_a.clone(), la, new_la));
+        } else if let Some((id_b, _, za, zb)) = find_closest_crossing_partner(id_a, rec_a, map) {
+            let rec_b = map.get(&id_b).cloned().unwrap_or(Value::Null);
+            let lb = get_cross_layer(&rec_b);
+            let (new_la, new_lb) = if la != lb {
+                (lb, la)
+            } else if za >= zb {
+                if la >= 10 { (9, 10) } else { (la, la + 1) }
+            } else if lb >= 10 {
+                (10, 9)
+            } else {
+                (la + 1, la)
+            };
+            targets.push((id_a.clone(), la, new_la));
+            targets.push((id_b, lb, new_lb));
+        } else {
+            return Err(invalid_input(
+                "target_harness",
+                "가까이 겹치는 다른 전선을 찾지 못했습니다. 두 전선을 Ctrl+클릭으로 함께 선택하거나 '겹침 레이어' 숫자를 직접 지정해 주세요.",
+            ));
+        }
+    }
+
+    // 아래 레이어 → 위 레이어 순서로 정렬해 재생성!
+    targets.sort_by_key(|(_, _, new_l)| *new_l);
+
+    let summary_parts: Vec<String> = targets
+        .iter()
+        .map(|(id, old_l, new_l)| {
+            let pos = if *new_l == targets.last().unwrap().2 && targets.len() >= 2 {
+                "위"
+            } else if *new_l == targets[0].2 && targets.len() >= 2 {
+                "아래"
+            } else {
+                "지정"
+            };
+            format!("{id}: L{old_l}→L{new_l}({pos})")
+        })
+        .collect();
+    let summary = format!("겹침 순서 변경: {}", summary_parts.join(" · "));
+
+    if in_preview {
+        // 미리보기에서는 맨 위로 올라갈 선만 가볍게 표시
+        if let Some((top_id, _, _)) = targets.last() {
+            if let Some(rec) = map.get(top_id) {
+                let pts = extract_sparse_guide_waypoints(rec);
+                let kind = rec
+                    .get("route_kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("auto_spline_3d");
+                let od = rec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(8.0);
+                if pts.len() >= 2 {
+                    let _ = emit_route_edit_live_preview(&pts, kind, None, None, od);
+                }
+            }
+        }
+        return Ok(json!({
+            "status": "ok",
+            "mode": "swap_order_preview",
+            "preview": true,
+            "summary": summary,
+            "targets": targets.iter().map(|(id, o, n)| json!({ "harness_id": id, "old_layer": o, "new_layer": n })).collect::<Vec<_>>()
+        })
+        .to_string());
+    }
+
+    // 새 레이어를 먼저 메모리에 반영해 아래 선 재빌드 시 위 선이 즉시 제외되도록 함
+    for (id, _, new_l) in &targets {
+        if let Some(rec) = map.get_mut(id) {
+            rec["cross_layer"] = json!(new_l);
+        }
+    }
+
+    let doc_snap = run_cmd("document.inspect", json!({ "timeline": "summary", "bodies": "names" })).ok();
+    let mut next_run_id = next_safe_run_id(map);
+    let mut rebuilt_ids: Vec<String> = Vec::new();
+    let mut lowered_bodies_acc: Vec<String> = Vec::new();
+    let mut est_calls_used = 2usize;
+
+    for (idx, (hid, _old_l, new_l)) in targets.iter().enumerate() {
+        let Some(old_rec) = map.get(hid).cloned() else { continue };
+        let pts = extract_sparse_guide_waypoints(&old_rec);
+        let pts = if pts.len() >= 2 { pts } else { extract_record_waypoints(&old_rec) };
+        if pts.len() < 2 {
+            continue;
+        }
+        let kind = old_rec
+            .get("route_kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("auto_spline_3d")
+            .to_string();
+        let extra_excl = collect_higher_layer_body_exclusions(hid, *new_l, map);
+        // 바로 앞 단계에서 아래로 재배치된 선의 새 바디 위로 확실하게 넘어가기!
+        let lift_targets: Vec<String> = if idx > 0 {
+            lowered_bodies_acc.clone()
+        } else {
+            Vec::new()
+        };
+        let rid = next_run_id;
+        next_run_id += 1;
+        let res = rebuild_single_harness_route_ex(
+            hid,
+            &old_rec,
+            &pts,
+            &kind,
+            map,
+            rid,
+            doc_snap.as_ref(),
+            in_preview,
+            &extra_excl,
+            &lift_targets,
+        )?;
+        est_calls_used += res.est_calls_spent;
+        let new_primary = res.body.clone();
+        if !new_primary.is_empty() {
+            lowered_bodies_acc.push(new_primary);
+        }
+        map.insert(hid.clone(), res.new_rec.clone());
+        sync_parent_branch_summary(hid, &res.new_rec, map, in_preview);
+        rebuilt_ids.push(hid.clone());
+    }
+
+    let (cascaded, deferred) = if p.cascade_children && !rebuilt_ids.is_empty() {
+        cascade_update_descendants(
+            &rebuilt_ids,
+            map,
+            &mut next_run_id,
+            &mut est_calls_used,
+            doc_snap.as_ref(),
+            in_preview,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    Ok(json!({
+        "status": "ok",
+        "mode": "swap_order",
+        "summary": summary,
+        "rebuilt": rebuilt_ids,
+        "cascaded_children": cascaded,
+        "deferred_children": deferred,
+        "targets": targets.iter().map(|(id, o, n)| json!({ "harness_id": id, "old_layer": o, "new_layer": n })).collect::<Vec<_>>()
+    })
+    .to_string())
+}
+
 /// 단일 하네스(기본 배선·메인 트렁크·소묶음·개별 심선 공통)를 새 경유점과 곡선 종류로 완전 재생성합니다.
 /// - VG95234 커넥터, 전오 링/핀 단자, 분기 부트(`TransBoot`/`YBoot`), 단심 색상, 보호 슬리브, 트리 메타를 100% 보존합니다.
 #[allow(clippy::too_many_arguments)]
@@ -2183,6 +2625,35 @@ fn rebuild_single_harness_route(
     run_id: u64,
     doc_snap: Option<&Value>,
     in_preview: bool,
+) -> Result<RebuildResult, PluginError> {
+    let my_layer = get_cross_layer(old_rec);
+    let higher_excl = collect_higher_layer_body_exclusions(hid, my_layer, map);
+    rebuild_single_harness_route_ex(
+        hid,
+        old_rec,
+        raw_pts,
+        desired_route_kind,
+        map,
+        run_id,
+        doc_snap,
+        in_preview,
+        &higher_excl,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebuild_single_harness_route_ex(
+    hid: &str,
+    old_rec: &Value,
+    raw_pts: &[[f64; 3]],
+    desired_route_kind: &str,
+    map: &serde_json::Map<String, Value>,
+    run_id: u64,
+    doc_snap: Option<&Value>,
+    in_preview: bool,
+    extra_excl: &HashSet<String>,
+    force_lift_bodies: &[String],
 ) -> Result<RebuildResult, PluginError> {
     let mut est_calls = 4usize;
 
@@ -2456,6 +2927,7 @@ fn rebuild_single_harness_route(
         && pts.len() >= 2
         && doc_snap.is_some();
 
+    let cross_layer = get_cross_layer(old_rec);
     let mut rerouted_by_obs = false;
     if should_run_obs {
         let mut excl: HashSet<&str> = HashSet::new();
@@ -2466,6 +2938,9 @@ fn rebuild_single_harness_route(
             for b in arr.iter().filter_map(|v| v.as_str()) {
                 excl.insert(b);
             }
+        }
+        for b in extra_excl {
+            excl.insert(b.as_str());
         }
         if saved_obs_mode == "gravity_flush" {
             if let Some((draped_pts, _, _, _)) = crate::harness_mod::drape_cable_with_gravity(
@@ -2546,6 +3021,53 @@ fn rebuild_single_harness_route(
         );
         if changed {
             pts = safe_pts;
+            is_control_spline = pts.len() >= 3;
+        }
+    }
+    // v1.25.0: swap_order로 위로 올라온 선은 방금 낮춘 아래 선의 새 바디 위로 확실하게 코사인 벨 아치 적용
+    if !is_polyline_route && !force_lift_bodies.is_empty() && pts.len() >= 2 {
+        if pts.len() < 9 {
+            let mut dense: Vec<[f64; 3]> = Vec::with_capacity(13);
+            let total_len: f64 = (1..pts.len()).map(|i| dist3(pts[i - 1], pts[i])).sum();
+            let steps = ((total_len / 12.0).round() as usize).clamp(8, 18);
+            for s in 0..=steps {
+                let target_d = total_len * (s as f64) / (steps as f64);
+                let mut acc = 0.0_f64;
+                let mut pushed = false;
+                for i in 1..pts.len() {
+                    let seg = dist3(pts[i - 1], pts[i]);
+                    if acc + seg >= target_d || i + 1 == pts.len() {
+                        let t = if seg > 1e-6 { ((target_d - acc) / seg).clamp(0.0, 1.0) } else { 0.0 };
+                        dense.push([
+                            pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * t,
+                            pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * t,
+                            pts[i - 1][2] + (pts[i][2] - pts[i - 1][2]) * t,
+                        ]);
+                        pushed = true;
+                        break;
+                    }
+                    acc += seg;
+                }
+                if !pushed {
+                    dense.push(*pts.last().unwrap());
+                }
+            }
+            pts = dense;
+        }
+        let up_hat = vec_scale(crate::harness_mod::gravity_dir_vector(&saved_grav_dir), -1.0);
+        let eff_clear = if saved_obs_clear <= 0.01 { 0.5 } else { saved_obs_clear };
+        let prot_s = if s_stem > 0.5 && pts.len() >= 4 { 2 } else { 1 };
+        let prot_e = if e_stem > 0.5 && pts.len() >= 4 { 2 } else { 1 };
+        let lifted = crate::harness_mod::lift_over_existing_harnesses(
+            &mut pts,
+            force_lift_bodies,
+            up_hat,
+            bundle_od * 0.5,
+            eff_clear,
+            prot_s,
+            prot_e,
+        );
+        if lifted > 0 {
             is_control_spline = pts.len() >= 3;
         }
     }
@@ -3032,6 +3554,7 @@ fn rebuild_single_harness_route(
         "gravity_dir": saved_grav_dir,
         "obstacle_bodies": saved_obs_bodies,
         "obstacle_clearance_mm": saved_obs_clear,
+        "cross_layer": cross_layer,
         "cable_points": built.cable_curve_pts.as_ref().unwrap_or(&pts),
         "cable_route_kind": built.cable_curve_kind.as_deref().unwrap_or(final_route_kind),
         "sketch": path_sketch,
@@ -3798,6 +4321,9 @@ pub(crate) fn execute_route_edit(params: &str) -> Result<String, PluginError> {
     }
     if p.action == "dress_shared_run" {
         return handle_dress_shared_run(&p, &mut map, in_preview);
+    }
+    if p.action == "swap_order" {
+        return handle_swap_order(&p, &mut map, in_preview);
     }
 
     let (hid, old_rec) = resolve_harness_selection(&p.target_harness, &p.harness_id, &map)
