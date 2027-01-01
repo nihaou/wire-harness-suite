@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.21.0, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.22.0, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.21.0");
+        assert_eq!(manifest["version"], "1.22.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -15458,5 +15458,51 @@ mod tests {
         assert!(!is_jk_tw && (od_tw - 3.0).abs() < 1e-6, "bare twin XT wires must use core OD: {od_tw}");
         let (od_mil, is_jk_mil) = crate::harness_mod::resolve_bend_reference_od(4.6, 3.0, 1, false, true, false, 0.8);
         assert!(is_jk_mil && (od_mil - 4.6).abs() < 1e-6, "military 1-core already includes jacket wall: {od_mil}");
+    }
+
+    #[test]
+    fn test_v1220_military_vertical_exit_bend_radius() {
+        // Simulate screenshot: vertical MIL-DTL-38999 boot exit (+Z) at (0,0,40), Ø10mm jacket,
+        // R_req = 50mm (5×OD), going to hole at (75,0,5) over flat Z=0 flange.
+        let (res, _) = host::with_mock_host(
+            |cmd, args| match cmd {
+                "document.inspect" => Ok(json!({ "bodies": ["Flange"] }).to_string()),
+                "inspect.distance_to_body" => {
+                    let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                    let pts = v["points"].as_array().cloned().unwrap_or_default();
+                    let results: Vec<Value> = pts
+                        .iter()
+                        .map(|p| {
+                            let x = p[0].as_f64().unwrap_or(0.0);
+                            let y = p[1].as_f64().unwrap_or(0.0);
+                            let z = p[2].as_f64().unwrap_or(0.0);
+                            json!({ "distance_mm": z, "closest": [x, y, 0.0], "exact": true })
+                        })
+                        .collect();
+                    Ok(json!({ "results": results }).to_string())
+                }
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || {
+                crate::harness_mod::drape_cable_with_gravity(
+                    &[[0.0, 0.0, 40.0], [75.0, 0.0, 5.0]],
+                    Some([0.0, 0.0, 1.0]),
+                    22.0,
+                    Some([0.0, 0.0, 1.0]),
+                    4.0,
+                    10.0,
+                    50.0,
+                    &[],
+                    &std::collections::HashSet::new(),
+                    0.0,
+                    "nz",
+                )
+            },
+        );
+        let (ctrl, _, _, _) = res.expect("drape_cable_with_gravity must return control points");
+        assert!(ctrl.len() >= 7, "must retain multi-point vertical exit arc, got len={}", ctrl.len());
+        // Apex Z must sweep substantially above p_s_exit (40+22=62) — old 18mm cap crushed it near ~72mm!
+        let max_z = ctrl.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
+        assert!(max_z >= 90.0, "military vertical exit arch must sweep smoothly (no 18mm hairpin cap), max_z={max_z:.1}");
     }
 }

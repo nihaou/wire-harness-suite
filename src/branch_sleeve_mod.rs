@@ -3845,8 +3845,10 @@ pub(crate) fn execute_branch_harness(params: &str) -> Result<String, PluginError
     let is_start_cont = p.attach_mode == "start_continue";
     let is_continue = is_end_cont || is_start_cont;
 
-    // 단심(1심) 인출은 외피 없이 깔끔한 단심 절연선으로, 2심 이상 소묶음 연장은 외피(Jacket) 포함 케이블로 치수 계산
-    let use_jacket_sizing = !is_single_core && (p.strip_end || is_continue);
+    // 단심(1심) 인출은 외피 없이 깔끔한 단심 절연선으로, 방산용 연결기 또는 2심 이상 소묶음 연장은 외피(Jacket) 포함 케이블로 치수 계산
+    let br_has_mil_od = crate::specs::is_military_connector_finish(&p.terminal_finish)
+        || crate::specs::is_military_connector_finish(&p.terminal_end_finish);
+    let use_jacket_sizing = br_has_mil_od || (!is_single_core && (p.strip_end || is_continue));
     let (tag, branch_od, single_core_od) = resolve_strip_specs(
         "wire",
         &p.wire_spec,
@@ -5290,20 +5292,23 @@ pub(crate) fn route_between_ports_core(
     }
     spline_pts.push(p_end);
 
+    let rp_has_mil_od = crate::specs::is_military_connector_finish(terminal_finish)
+        || crate::specs::is_military_connector_finish(crate::specs::resolve_effective_end_finish(terminal_finish, terminal_end_finish));
     let (tag, bundle_od, single_core_od) = resolve_strip_specs(
         "wire",
         wire_spec,
         wire_count,
         8.0,
-        strip_jacket,
+        strip_jacket || rp_has_mil_od,
         jacket_wall_mm,
     )?;
 
     let run_id = next_harness_run_id();
     let hid = format!("H_R{run_id}");
-    let req_r = find_wire_resolved(wire_spec)
+    let base_req_r = find_wire_resolved(wire_spec)
         .map(|w| w.req_radius_mm(bundle_od, "fixed", 0.0))
         .unwrap_or(bundle_od * 4.0);
+    let req_r = if rp_has_mil_od { base_req_r.max(bundle_od * 5.0) } else { base_req_r };
 
     let area_sq = estimate_area_sq(wire_spec, single_core_od);
     let (eff_strip_s, eff_strip_e) = resolve_eff_strip_lens(

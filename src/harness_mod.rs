@@ -7422,28 +7422,53 @@ pub(crate) fn drape_cable_with_gravity(
         end_tip
     };
 
-    let eff_req_r = req_r_mm.max(bundle_od * 2.2).clamp(4.5, 80.0);
+    let eff_req_r = req_r_mm.max(bundle_od * 2.5).clamp(4.5, 95.0);
     // 5-점 십자 풋프린트 반경: Ø10~Ø15mm 볼트 관통홀을 임의 오프셋에서도 3개 이상 팔이 고체 바닥을 감지해
     // 100% 교량 지지하면서, 플랜지 보스 측면(r=25~35mm 간격 10mm)을 침범하지 않도록 7.8~13.0mm로 최적화
     let bridge_w = (bundle_od * 2.6).clamp(7.8, 13.0);
 
-    let mut init_poly: Vec<[f64; 3]> = Vec::with_capacity(guide_waypoints.len() + 6);
+    let mut init_poly: Vec<[f64; 3]> = Vec::with_capacity(guide_waypoints.len() + 12);
     init_poly.push(p_s_exit);
-    // v1.11.1: 수직 커넥터(XT60/XT90/M12/Molex/VG95234 등)에서 상부 아치 여유 반경을 넉넉히 확보해 급꺾임 방지
+    let mut s_arch_protect_pts: Vec<[f64; 3]> = Vec::new();
+    let mut e_arch_protect_pts: Vec<[f64; 3]> = Vec::new();
+    // v1.22.0: 기존 18mm 하드캡을 제거하고, 실제 외피 곡률반경(eff_req_r)을 따르는
+    // 다점 원호(90°~112°)를 생성해 수직 커넥터(MIL-DTL-38999/VG95234/XT90 등) 직후 급꺾임(U턴)을 원천 제거!
+    let build_vertical_exit_arc = |p_exit: [f64; 3],
+                                   exit_u: [f64; 3],
+                                   target_pt: [f64; 3]|
+     -> Vec<[f64; 3]> {
+        let v_to = vec_sub(target_pt, p_exit);
+        let h_proj = vec_sub(v_to, vec_scale(up_hat, vec_dot(v_to, up_hat)));
+        let h_dist = vec_len(h_proj);
+        let Some(h_dir) = vec_norm(h_proj) else {
+            return Vec::new();
+        };
+        if h_dist < 8.0 {
+            return Vec::new();
+        }
+        let r_max_span = (h_dist * 0.60).max(bundle_od * 2.0);
+        let r_arch = eff_req_r.min(r_max_span).max(bundle_od * 2.2).clamp(8.5, 65.0);
+        let drop_h = vec_dot(vec_sub(p_exit, target_pt), up_hat);
+        let max_deg: f64 = if drop_h > 15.0 { 112.0 } else { 90.0 };
+        let center = vec_add(p_exit, vec_scale(h_dir, r_arch));
+        let mut pts = Vec::with_capacity(4);
+        for k in 1..=4 {
+            let th = (max_deg * (k as f64) / 4.0).to_radians();
+            pts.push(vec_add(
+                center,
+                vec_add(
+                    vec_scale(h_dir, -r_arch * th.cos()),
+                    vec_scale(exit_u, r_arch * th.sin()),
+                ),
+            ));
+        }
+        pts
+    };
     if has_s_stem && vec_dot(s_dir.unwrap(), g_hat) < -0.5 {
         let next_ref = if guide_waypoints.len() >= 3 { guide_waypoints[1] } else { p_e_exit };
-        let v_to = vec_sub(next_ref, p_s_exit);
-        let h_proj = vec_sub(v_to, vec_scale(up_hat, vec_dot(v_to, up_hat)));
-        if let Some(h_dir) = vec_norm(h_proj) {
-            let r_arch = eff_req_r.max(bundle_od * 3.0).clamp(8.5, 18.0);
-            if vec_len(h_proj) > r_arch * 0.9 {
-                let p_a1 = vec_add(
-                    p_s_exit,
-                    vec_add(vec_scale(s_dir.unwrap(), r_arch * 0.55), vec_scale(h_dir, r_arch * 0.78)),
-                );
-                init_poly.push(p_a1);
-            }
-        }
+        let arc_pts = build_vertical_exit_arc(p_s_exit, s_dir.unwrap(), next_ref);
+        s_arch_protect_pts = arc_pts.clone();
+        init_poly.extend(arc_pts);
     }
     for &wp in &guide_waypoints[1..guide_waypoints.len().saturating_sub(1)] {
         if dist3(wp, start_tip) > (start_stem_mm * 0.65).max(2.0)
@@ -7455,18 +7480,11 @@ pub(crate) fn drape_cable_with_gravity(
     }
     if has_e_stem && vec_dot(e_dir.unwrap(), g_hat) < -0.5 {
         let prev_ref = *init_poly.last().unwrap();
-        let v_to = vec_sub(prev_ref, p_e_exit);
-        let h_proj = vec_sub(v_to, vec_scale(up_hat, vec_dot(v_to, up_hat)));
-        if let Some(h_dir) = vec_norm(h_proj) {
-            let r_arch = eff_req_r.max(bundle_od * 3.0).clamp(8.5, 18.0);
-            if vec_len(h_proj) > r_arch * 0.9 {
-                let p_b1 = vec_add(
-                    p_e_exit,
-                    vec_add(vec_scale(e_dir.unwrap(), r_arch * 0.55), vec_scale(h_dir, r_arch * 0.78)),
-                );
-                if dist3(*init_poly.last().unwrap(), p_b1) > 2.0 {
-                    init_poly.push(p_b1);
-                }
+        let arc_pts = build_vertical_exit_arc(p_e_exit, e_dir.unwrap(), prev_ref);
+        e_arch_protect_pts = arc_pts.clone();
+        for q in arc_pts.into_iter().rev() {
+            if dist3(*init_poly.last().unwrap(), q) > 2.0 {
+                init_poly.push(q);
             }
         }
     }
@@ -7483,6 +7501,47 @@ pub(crate) fn drape_cable_with_gravity(
     if nodes.len() < 4 {
         return None;
     }
+    let arc_chain_len = |p0: [f64; 3], rest: &[[f64; 3]]| -> f64 {
+        let mut tot = 0.0;
+        let mut prev = p0;
+        for &q in rest {
+            tot += dist3(prev, q);
+            prev = q;
+        }
+        tot
+    };
+    let init_total_len: f64 = init_poly.windows(2).map(|w| dist3(w[0], w[1])).sum();
+    let s_arch_len = arc_chain_len(p_s_exit, &s_arch_protect_pts);
+    let e_arch_len = arc_chain_len(p_e_exit, &e_arch_protect_pts);
+    let mut s_arch_guard = if has_s_stem && s_arch_len > 1.0 && init_total_len > 1.0 {
+        ((s_arch_len / init_total_len) * ((n_nodes - 1) as f64))
+            .floor()
+            .clamp(2.0, (n_nodes / 2) as f64) as usize
+    } else {
+        1usize
+    };
+    let mut e_arch_guard = if has_e_stem && e_arch_len > 1.0 && init_total_len > 1.0 {
+        ((e_arch_len / init_total_len) * ((n_nodes - 1) as f64))
+            .floor()
+            .clamp(2.0, (n_nodes / 2) as f64) as usize
+    } else {
+        1usize
+    };
+    if s_arch_guard + e_arch_guard >= n_nodes - 3 {
+        let cap = (n_nodes - 4) / 2;
+        s_arch_guard = s_arch_guard.min(cap.max(1));
+        e_arch_guard = e_arch_guard.min(cap.max(1));
+    }
+    let s_rigid_arch = (has_s_stem && !s_arch_protect_pts.is_empty()) && eff_req_r >= 20.0;
+    let e_rigid_arch = (has_e_stem && !e_arch_protect_pts.is_empty()) && eff_req_r >= 20.0;
+    if !s_rigid_arch {
+        s_arch_guard = 1;
+    }
+    if !e_rigid_arch {
+        e_arch_guard = 1;
+    }
+    let s_arch_active = s_rigid_arch;
+    let e_arch_active = e_rigid_arch;
 
     let mut dist_unsupported: HashSet<String> = HashSet::new();
     let mut mesh_skip: HashSet<String> = HashSet::new();
@@ -7586,15 +7645,24 @@ pub(crate) fn drape_cable_with_gravity(
         let frac = (iter as f64) / (n_iters as f64);
         let step_g = 2.6 * (1.0 - 0.50 * frac);
 
-        // (A) 중력 인가 (단자 직후 첫 노드 nodes[1]/nodes[n-2]는 중력으로 급꺾임되지 않도록 보호, 2번 노드부터 빠르게 바닥 안착)
+        // (A) 중력 인가 (v1.22.0: 실제 원호 호장 비율로 산출한 수직 출구 원호 구간은 중력으로 찌그러지지 않게 보호!)
         for i in 1..(n_nodes - 1) {
             let ws = if has_s_stem {
-                if i == 1 { 0.0 } else { ((i as f64) / 3.0).min(1.0) }
+                if i <= s_arch_guard {
+                    0.0
+                } else {
+                    (((i - s_arch_guard) as f64) / 3.0).min(1.0)
+                }
             } else {
                 1.0
             };
             let we = if has_e_stem {
-                if i == n_nodes - 2 { 0.0 } else { (((n_nodes - 1 - i) as f64) / 3.0).min(1.0) }
+                let d_end = n_nodes - 1 - i;
+                if d_end <= e_arch_guard {
+                    0.0
+                } else {
+                    (((d_end - e_arch_guard) as f64) / 3.0).min(1.0)
+                }
             } else {
                 1.0
             };
@@ -7634,8 +7702,14 @@ pub(crate) fn drape_cable_with_gravity(
         }
 
         // (C) 탄성 굽힘 강성 & 바닥 착지부 부드러운 엘보 + 양단 접선(C1) 유지
+        //     (v1.22.0: 수직 출구 원호 노드는 라플라시안 수축을 건너뛰어 실제 외피 R_req 원호 높이를 보존!)
         let mut next_nodes = nodes.clone();
         for i in 1..(n_nodes - 1) {
+            let in_s_arch = s_arch_active && i <= s_arch_guard;
+            let in_e_arch = e_arch_active && (n_nodes - 1 - i) <= e_arch_guard;
+            if in_s_arch || in_e_arch {
+                continue;
+            }
             let prev = nodes[i - 1];
             let cur = nodes[i];
             let next = nodes[i + 1];
@@ -7693,9 +7767,15 @@ pub(crate) fn drape_cable_with_gravity(
                     continue;
                 }
                 let corr = vec_scale(diff, (d - tgt) / d);
-                if i == 0 {
-                    nodes[i + 1] = vec_sub(nodes[i + 1], corr);
-                } else if i + 1 == n_nodes - 1 {
+                let pin_i = (s_arch_active && i <= s_arch_guard)
+                    || (e_arch_active && (n_nodes - 1 - i) <= e_arch_guard);
+                let pin_j = (s_arch_active && (i + 1) <= s_arch_guard)
+                    || (e_arch_active && (n_nodes - 1 - (i + 1)) <= e_arch_guard);
+                if i == 0 || pin_i {
+                    if !pin_j && i + 1 < n_nodes - 1 {
+                        nodes[i + 1] = vec_sub(nodes[i + 1], corr);
+                    }
+                } else if i + 1 == n_nodes - 1 || pin_j {
                     nodes[i] = vec_add(nodes[i], corr);
                 } else {
                     nodes[i] = vec_add(nodes[i], vec_scale(corr, 0.5));
@@ -7865,8 +7945,12 @@ pub(crate) fn drape_cable_with_gravity(
     }
 
     // 4) 4점 공선 단자 스템 + 균일 간격 내부 제어점 조립
-    //    (CableSk 트리밍 시 내부 밀착 제어점이 100% 그대로 보존되도록 정확한 4점 스템을 배치)
-    let min_ctrl_gap = (bundle_od * 1.8).max(5.5);
+    //    (v1.22.0: 강성 외피 원호 시에만 정점을 보존하도록 간격 하한 조정, 얇은 선은 기존 1.8×OD 유지로 SMLib 안전 확보)
+    let min_ctrl_gap = if s_arch_active || e_arch_active {
+        (bundle_od * 1.15).max(5.0)
+    } else {
+        (bundle_od * 1.8).max(5.5)
+    };
     let mut ctrl: Vec<[f64; 3]> = Vec::with_capacity(24);
     if has_s_stem && dist3(start_tip, p_s_exit) > 1.5 {
         let sd = s_dir.unwrap();
@@ -8881,8 +8965,18 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         &p.routing_duty,
         p.bend_mult_override,
         p.bend_radius_mm,
-        4.0,
+        if has_military_auto { 5.0 } else { 4.0 },
     );
+    // v1.22.0: 군용/방산 연결기(외피 강제 적용)는 기본 fixed 모드에서도 최소 5.0×외피OD 굽힘반경 확보!
+    let (req_r_mm, eff_bend_mult) = if has_military_auto
+        && p.routing_duty == "fixed"
+        && eff_bend_mult < 5.0
+    {
+        let r5 = (bend_ref_od * 5.0).max(req_r_mm);
+        (r5, 5.0)
+    } else {
+        (req_r_mm, eff_bend_mult)
+    };
     if bend_uses_jacket && (bend_ref_od - bundle_od).abs() > 0.05 {
         log_msg(
             Level::Info,
@@ -12832,7 +12926,14 @@ pub(crate) fn update_harness_dialog_fields(
         let bmo_hk = vals.get("bend_mult_override").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let brm_hk = vals.get("bend_radius_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let smode_hk = vals.get("sizing_mode").and_then(|v| v.as_str()).unwrap_or("wire");
-        let (req_r_hk, _) = resolve_effective_bend_radius_ex(smode_hk, &eff_spec_hk, bend_ref_od_hk, duty_hk, bmo_hk, brm_hk, 4.0);
+        let (mut req_r_hk, eff_m_hk) = resolve_effective_bend_radius_ex(smode_hk, &eff_spec_hk, bend_ref_od_hk, duty_hk, bmo_hk, brm_hk, 4.0);
+        if (crate::specs::is_military_connector_finish(s_fin_hk)
+            || crate::specs::is_military_connector_finish(eff_e_fin_hk))
+            && duty_hk == "fixed"
+            && eff_m_hk < 5.0
+        {
+            req_r_hk = (bend_ref_od_hk * 5.0).max(req_r_hk);
+        }
         let bend_tag_hk = if bend_is_jacket_hk {
             format!("R={req_r_hk:.1}(외피Ø{bend_ref_od_hk:.1})")
         } else {
@@ -14506,8 +14607,17 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         &p.routing_duty,
         p.bend_mult_override,
         p.bend_radius_mm,
-        bend_factor,
+        if has_military_edit { 5.0 } else { bend_factor },
     );
+    let (req_r_mm, eff_bend_mult) = if has_military_edit
+        && p.routing_duty == "fixed"
+        && eff_bend_mult < 5.0
+    {
+        let r5 = (bend_ref_od_edit * 5.0).max(req_r_mm);
+        (r5, 5.0)
+    } else {
+        (req_r_mm, eff_bend_mult)
+    };
 
     let is_polyline_route = p.mid_bulge_mode == "keep" && old_route_kind == "polyline_fillet";
     let old_req_r_mm = old_rec.get("req_r_mm").and_then(|v| v.as_f64());
