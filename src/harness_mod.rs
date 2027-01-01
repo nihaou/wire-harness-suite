@@ -536,8 +536,6 @@ struct EditHarnessParams {
     #[serde(default)]
     start_term_angle_deg: f64,
     #[serde(default)]
-    start_drag_rotate: bool,
-    #[serde(default)]
     start_flip_face: bool,
     #[serde(default)]
     end_mount_face: Vec<Value>,
@@ -551,8 +549,6 @@ struct EditHarnessParams {
     twin_polarized_no_jacket: bool,
     #[serde(default)]
     end_term_angle_deg: f64,
-    #[serde(default)]
-    end_drag_rotate: bool,
     #[serde(default)]
     end_flip_face: bool,
     #[serde(default = "default_true")]
@@ -14399,12 +14395,19 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     let mut saved_end_exit_pre = old_rec.get("end_exit_dir").and_then(parse_vec3).and_then(vec_norm);
     if (p.start_term_angle_deg - old_s_angle_deg).abs() > 1e-4 {
         if let (Some(ex), Some(nf)) = (saved_start_exit_pre, old_rec.get("start_face_normal").and_then(parse_vec3).and_then(vec_norm)) {
-            saved_start_exit_pre = vec_norm(rotate_vec_around_unit_axis(ex, nf, p.start_term_angle_deg - old_s_angle_deg));
+            let axis = if nf[2].abs() >= 0.85 && nf[2] < 0.0 { vec_scale(nf, -1.0) } else { nf };
+            saved_start_exit_pre = vec_norm(rotate_vec_around_unit_axis(ex, axis, p.start_term_angle_deg - old_s_angle_deg));
         }
     }
     if (p.end_term_angle_deg - old_e_angle_deg).abs() > 1e-4 {
         if let (Some(ex), Some(nf)) = (saved_end_exit_pre, old_rec.get("end_face_normal").and_then(parse_vec3).and_then(vec_norm)) {
-            saved_end_exit_pre = vec_norm(rotate_vec_around_unit_axis(ex, nf, p.end_term_angle_deg - old_e_angle_deg));
+            let s_nf_ref = old_rec.get("start_face_normal").and_then(parse_vec3).and_then(vec_norm).unwrap_or([0.0, 0.0, 1.0]);
+            let axis = if (nf[2].abs() >= 0.85 && nf[2] < 0.0) || vec_dot(nf, s_nf_ref) < -0.1 {
+                vec_scale(nf, -1.0)
+            } else {
+                nf
+            };
+            saved_end_exit_pre = vec_norm(rotate_vec_around_unit_axis(ex, axis, p.end_term_angle_deg - old_e_angle_deg));
         }
     }
 
@@ -15860,26 +15863,6 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     });
     save_harness_record_inner(&hid, new_rec, in_preview);
 
-    // v1.27.2: 'M 회전링으로 드래그' 체크 시 확인 직후 부트 장착점에 3D 회전 화살표 가이드 자동 생성·선택!
-    let mut rot_guide_info: Option<Value> = None;
-    if !in_preview && (p.start_drag_rotate || p.end_drag_rotate) {
-        let rot_end = if p.end_drag_rotate && !p.start_drag_rotate {
-            "end"
-        } else {
-            "start"
-        };
-        if let Ok(rg_raw) = crate::route_edit_mod::execute_route_edit(
-            &json!({
-                "harness_id": hid,
-                "action": "rotate_boot_start",
-                "boot_rotate_end": rot_end
-            })
-            .to_string(),
-        ) {
-            rot_guide_info = serde_json::from_str(&rg_raw).ok();
-        }
-    }
-
     let final_est_min_r = built
         .cable_curve_pts
         .as_deref()
@@ -15943,7 +15926,6 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "obstacle_bodies": edit_obstacle_bodies_used,
         "obstacle_clearance_mm": p.obstacle_clearance_mm,
         "obstacles_checked": edit_obstacles_checked,
-        "rot_guide": rot_guide_info,
         "obstacles_avoided": edit_obstacles_avoided,
         "hollowed": hollowed
     })

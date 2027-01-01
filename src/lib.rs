@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.28.0");
+        assert_eq!(manifest["version"], "1.29.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -16150,30 +16150,13 @@ mod tests {
                 let dn: Value = serde_json::from_str(&execute_entry("panel-quick-edit", &json!({ "rows": ["H_1"], "path": "/quick/layer_step", "value": "↓ 아래로 (-1)" }).to_string())?).unwrap();
                 assert_eq!(dn["result"]["new_layer"], 0);
 
-                // 2) Panel 부트 회전 ↺ -15° (wraps 0 -> 345) and ↻ +15° (wraps 345 -> 0)
-                let ccw: Value = serde_json::from_str(&execute_entry("panel-quick-edit", &json!({ "rows": ["H_1"], "path": "/quick/boot_step", "value": "↺ -15°" }).to_string())?).unwrap();
-                assert_eq!(ccw["result"]["start_term_angle_deg"], json!(345.0));
-                let cw: Value = serde_json::from_str(&execute_entry("panel-quick-edit", &json!({ "rows": ["H_1"], "path": "/quick/boot_step", "value": "↻ +15°" }).to_string())?).unwrap();
-                assert_eq!(cw["result"]["start_term_angle_deg"], json!(0.0));
+                // 2) Panel 시계 5° (-5°: wraps 0 -> 355) and 반시계 5° (+5°: wraps 355 -> 0)
+                let cw5: Value = serde_json::from_str(&execute_entry("panel-quick-edit", &json!({ "rows": ["H_1"], "path": "/quick/boot_step", "value": "↻ 시계 5°" }).to_string())?).unwrap();
+                assert_eq!(cw5["result"]["start_term_angle_deg"], json!(355.0));
+                let ccw5: Value = serde_json::from_str(&execute_entry("panel-quick-edit", &json!({ "rows": ["H_1"], "path": "/quick/boot_step", "value": "↺ 반시계 5°" }).to_string())?).unwrap();
+                assert_eq!(ccw5["result"]["start_term_angle_deg"], json!(0.0));
 
-                // 3) M rotation ring guide create -> simulate 90° CCW drag -> apply
-                let gs: Value = serde_json::from_str(&execute_entry("edit-route-points", &json!({
-                    "harness_id": "H_1",
-                    "action": "rotate_boot_start",
-                    "boot_rotate_end": "start"
-                }).to_string())?).unwrap();
-                assert_eq!(gs["mode"], "rotate_boot_start");
-                // Rotate guide arrow +90° around +Z (from +X to +Y)
-                *rot_pts_ref.borrow_mut() = vec![[0.0, 0.0, 10.0], [0.0, 40.0, 10.0], [-8.0, 30.0, 10.0]];
-                let ap: Value = serde_json::from_str(&execute_entry("edit-route-points", &json!({
-                    "harness_id": "H_1",
-                    "action": "apply_boot_rotation"
-                }).to_string())?).unwrap();
-                assert_eq!(ap["mode"], "apply_boot_rotation");
-                let new_deg = ap["new_angle_deg"].as_f64().unwrap();
-                assert!((new_deg - 90.0).abs() < 0.5, "expected 90° after +90° drag, got {new_deg}");
-
-                // 4) v1.28.0: 1-click aim_terminal_to_click aims start Y-fork toward [0, -50, 10] (-Y)
+                // 3) v1.29.0: Rotation ring actions removed; 1-click aim_terminal_to_click aims start toward [0, -50, 10] (-Y = 270°)
                 let aim: Value = serde_json::from_str(&execute_entry("edit-route-points", &json!({
                     "harness_id": "H_1",
                     "action": "aim_terminal_to_click",
@@ -16184,6 +16167,14 @@ mod tests {
                 let aim_deg = aim["new_angle_deg"].as_f64().unwrap();
                 assert!((aim_deg - 270.0).abs() < 0.5, "expected 270° (-Y) when aiming at [0,-50,10], got {aim_deg}");
                 assert!((aim["detail"]["start_term_angle_deg"].as_f64().unwrap() - 270.0).abs() < 0.5);
+                // 4) end_face_normal reversed (-Z) still rotates consistently with top-view CW/CCW
+                let end_rot: Value = serde_json::from_str(&execute_entry("edit-route-points", &json!({
+                    "harness_id": "H_1",
+                    "action": "boot_angle_step",
+                    "boot_rotate_end": "end",
+                    "boot_rotate_step": "-5"
+                }).to_string())?).unwrap();
+                assert_eq!(end_rot["end_term_angle_deg"], json!(355.0));
                 Ok::<(), PluginError>(())
             },
         );

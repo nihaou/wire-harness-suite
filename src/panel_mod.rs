@@ -370,17 +370,26 @@ pub fn panel_declaration() -> PanelDeclarations {
                                     on_change: quick_edit.clone(),
                                 },
                                 PanelField {
+                                    key: "boot_end".to_string(),
+                                    label: "회전 대상".to_string(),
+                                    kind: PanelFieldKind::Choice,
+                                    choices: vec!["시작단".to_string(), "끝단".to_string(), "양단".to_string()],
+                                    on_change: quick_edit.clone(),
+                                },
+                                PanelField {
                                     key: "boot_step".to_string(),
-                                    label: "부트 회전 ↺/↻".to_string(),
+                                    label: "시계/반시계 회전".to_string(),
                                     kind: PanelFieldKind::Choice,
                                     choices: vec![
                                         "유지".to_string(),
-                                        "↺ -15°".to_string(),
-                                        "↻ +15°".to_string(),
-                                        "↺ -45°".to_string(),
-                                        "↻ +45°".to_string(),
-                                        "↺ -90°".to_string(),
-                                        "↻ +90°".to_string(),
+                                        "↻ 시계 5°".to_string(),
+                                        "↺ 반시계 5°".to_string(),
+                                        "↻ 시계 15°".to_string(),
+                                        "↺ 반시계 15°".to_string(),
+                                        "↻ 시계 45°".to_string(),
+                                        "↺ 반시계 45°".to_string(),
+                                        "↻ 시계 90°".to_string(),
+                                        "↺ 반시계 90°".to_string(),
                                     ],
                                     on_change: quick_edit,
                                 },
@@ -997,6 +1006,16 @@ fn push_panel_data(rows: &[PanelRow], selected_hids: &[String]) -> Result<(), Pl
                 path: "/quick/layer_step".to_string(),
                 value: UiValue::Text("유지".to_string()),
             });
+            let saved_boot_end = host::user_storage_get("panel_boot_end")
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<String>(&raw).ok())
+                .filter(|s| matches!(s.as_str(), "시작단" | "끝단" | "양단"))
+                .unwrap_or_else(|| "시작단".to_string());
+            updates.push(UiDatum {
+                path: "/quick/boot_end".to_string(),
+                value: UiValue::Text(saved_boot_end),
+            });
             updates.push(UiDatum {
                 path: "/quick/boot_step".to_string(),
                 value: UiValue::Text("유지".to_string()),
@@ -1044,6 +1063,16 @@ fn push_panel_data(rows: &[PanelRow], selected_hids: &[String]) -> Result<(), Pl
             updates.push(UiDatum {
                 path: "/quick/layer_step".to_string(),
                 value: UiValue::Text("유지".to_string()),
+            });
+            let saved_boot_end = host::user_storage_get("panel_boot_end")
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<String>(&raw).ok())
+                .filter(|s| matches!(s.as_str(), "시작단" | "끝단" | "양단"))
+                .unwrap_or_else(|| "시작단".to_string());
+            updates.push(UiDatum {
+                path: "/quick/boot_end".to_string(),
+                value: UiValue::Text(saved_boot_end),
             });
             updates.push(UiDatum {
                 path: "/quick/boot_step".to_string(),
@@ -1437,25 +1466,52 @@ pub fn execute_panel_entry(entry: &str, params: &str) -> Result<String, PluginEr
                 let _ = push_panel_data(&refreshed_rows, &selected);
                 return Ok(json!({ "ok": true, "mode": "panel_layer_step", "harness_id": hid, "delta": delta, "result": res }).to_string());
             }
+            if path_tail == "boot_end" {
+                let txt = match new_val { UiValue::Text(s) => s.as_str(), _ => "시작단" };
+                let clean = match txt { "끝단" | "양단" => txt, _ => "시작단" };
+                if let Ok(enc) = serde_json::to_string(clean) {
+                    let _ = host::user_storage_set("panel_boot_end", &enc);
+                }
+                let _ = push_panel_data(&rows, &selected);
+                return Ok(json!({ "ok": true, "mode": "panel_boot_end", "boot_end": clean }).to_string());
+            }
             if path_tail == "boot_step" {
                 let txt = match new_val { UiValue::Text(s) => s.as_str(), _ => "" };
-                let delta_deg: f64 = if txt.contains("-90") { -90.0 }
-                    else if txt.contains("+90") { 90.0 }
-                    else if txt.contains("-45") { -45.0 }
-                    else if txt.contains("+45") { 45.0 }
-                    else if txt.contains("-15") { -15.0 }
-                    else if txt.contains("+15") { 15.0 }
+                // 오른손 좌표계(+Z 위에서 봄): 시계(↻) = 음수(-), 반시계(↺) = 양수(+)!
+                let mag: f64 = if txt.contains("90") { 90.0 }
+                    else if txt.contains("45") { 45.0 }
+                    else if txt.contains("15") { 15.0 }
+                    else if txt.contains('5') { 5.0 }
                     else { 0.0 };
+                let delta_deg: f64 = if txt.contains("시계") && !txt.contains("반시계") {
+                    -mag
+                } else if txt.contains("반시계") {
+                    mag
+                } else if txt.contains('-') {
+                    -mag
+                } else {
+                    mag
+                };
                 if delta_deg.abs() < 0.5 {
                     return Ok(json!({ "ok": true, "mode": "boot_step_noop" }).to_string());
                 }
+                let end_mode = host::user_storage_get("panel_boot_end")
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str::<String>(&raw).ok())
+                    .map(|s| match s.as_str() {
+                        "끝단" => "end",
+                        "양단" => "both",
+                        _ => "start",
+                    })
+                    .unwrap_or("start");
                 save_selected_hids(&selected);
                 let mut map = crate::harness_mod::load_harness_records();
-                let res = crate::route_edit_mod::rotate_harness_boot_angle(&hid, "auto", delta_deg, &mut map, false)?;
+                let res = crate::route_edit_mod::rotate_harness_boot_angle(&hid, end_mode, delta_deg, &mut map, false)?;
                 let refreshed_doc = load_storage_doc();
                 let refreshed_rows = collect_panel_rows(&refreshed_doc);
                 let _ = push_panel_data(&refreshed_rows, &selected);
-                return Ok(json!({ "ok": true, "mode": "panel_boot_step", "harness_id": hid, "delta_deg": delta_deg, "result": res }).to_string());
+                return Ok(json!({ "ok": true, "mode": "panel_boot_step", "harness_id": hid, "end_mode": end_mode, "delta_deg": delta_deg, "result": res }).to_string());
             }
             let edit_payload = build_inline_edit_payload(&hid, &row.raw_rec, &ev_path, new_val)?;
             let edit_reply = crate::harness_mod::execute_harness_entry("edit-harness", &edit_payload.to_string())?;
