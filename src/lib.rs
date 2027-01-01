@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.29.0");
+        assert_eq!(manifest["version"], "1.29.1");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -16179,5 +16179,98 @@ mod tests {
             },
         );
         res.expect("v1270 panel layer/boot rotate/M-ring guide test must pass");
+    }
+
+    #[test]
+    fn test_v1291_edit_harness_joy_orient_preset_270_applies_immediately() {
+        let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({
+            "document": {
+                "harnesses": {
+                    "H_Y": {
+                        "harness_id": "H_Y",
+                        "route_kind": "control_spline_3d",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "bundle_od_mm": 3.0,
+                        "single_core_od_mm": 3.0,
+                        "terminal_finish": "fork_terminal",
+                        "terminal_end_finish": "fork_terminal",
+                        "start_term_orient": "auto",
+                        "end_term_orient": "auto",
+                        "start_term_angle_deg": 0.0,
+                        "end_term_angle_deg": 0.0,
+                        "start_face_normal": [0.0, 0.0, 1.0],
+                        "end_face_normal": [0.0, 0.0, 1.0],
+                        "start_exit_dir": [1.0, 0.0, 0.0],
+                        "end_exit_dir": [-1.0, 0.0, 0.0],
+                        "obstacle_mode": "ignore_gravity",
+                        "avoid_obstacles": false,
+                        "raw_guide_waypoints": [[0.0, 0.0, 5.0], [80.0, 0.0, 5.0]],
+                        "spline_points": [[0.0, 0.0, 5.0], [40.0, 0.0, 5.0], [80.0, 0.0, 5.0]]
+                    }
+                }
+            }
+        })));
+        let sd_c = saved_doc.clone();
+        let nid = Rc::new(std::cell::Cell::new(5000u64));
+        let nid_c = nid.clone();
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(sd_c.borrow().to_string()),
+                    "storage.patch" => {
+                        if let Some(hmap) = v.get("patch").and_then(|p| p.get("harnesses")).and_then(|o| o.as_object()) {
+                            let mut doc = sd_c.borrow_mut();
+                            for (k, val) in hmap {
+                                doc["document"]["harnesses"][k] = val.clone();
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    "sketch.create" | "sketch.create3d" => {
+                        let id = nid_c.get(); nid_c.set(id + 1);
+                        Ok(json!({ "sketch": id, "id": id }).to_string())
+                    }
+                    "sketch.line" | "sketch.line3d" | "sketch.spline3d" | "sketch.spline3d.control_point" => Ok(json!({ "curves": ["w1"] }).to_string()),
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" => {
+                        let id = nid_c.get(); nid_c.set(id + 1);
+                        Ok(json!({ "feature": id, "created_bodies": [v["body_name"]] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "edit-harness",
+                    &json!({
+                        "harness_id": "H_Y",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "terminal_finish": "fork_terminal",
+                        "terminal_end_finish": "fork_terminal",
+                        "start_term_orient": "custom",
+                        "start_term_angle_deg": 15.0,
+                        "end_term_orient": "270",
+                        "end_term_angle_deg": 0.0,
+                        "obstacle_mode": "ignore_gravity",
+                        "avoid_obstacles": false
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        assert!(res.is_ok(), "edit-harness JOY preset 270 failed: {res:?}");
+        let doc = saved_doc.borrow();
+        let rec = &doc["document"]["harnesses"]["H_Y"];
+        assert_eq!(rec["end_term_orient"], json!("270"));
+        let eex = rec["end_exit_dir"].as_array().expect("end_exit_dir");
+        assert!(eex[1].as_f64().unwrap() < -0.98, "JOY end_term_orient='270' must point straight -Y, got {eex:?}");
+        let sex = rec["start_exit_dir"].as_array().expect("start_exit_dir");
+        let s_ang = sex[1].as_f64().unwrap().atan2(sex[0].as_f64().unwrap()).to_degrees().rem_euclid(360.0);
+        assert!((s_ang - 15.0).abs() < 1.0, "JOY start_term_orient='custom' 15° must point 15°, got {s_ang:.2}°");
     }
 }

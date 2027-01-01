@@ -14393,21 +14393,61 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     };
     let mut saved_start_exit_pre = old_rec.get("start_exit_dir").and_then(parse_vec3).and_then(vec_norm);
     let mut saved_end_exit_pre = old_rec.get("end_exit_dir").and_then(parse_vec3).and_then(vec_norm);
-    if (p.start_term_angle_deg - old_s_angle_deg).abs() > 1e-4 {
-        if let (Some(ex), Some(nf)) = (saved_start_exit_pre, old_rec.get("start_face_normal").and_then(parse_vec3).and_then(vec_norm)) {
-            let axis = if nf[2].abs() >= 0.85 && nf[2] < 0.0 { vec_scale(nf, -1.0) } else { nf };
-            saved_start_exit_pre = vec_norm(rotate_vec_around_unit_axis(ex, axis, p.start_term_angle_deg - old_s_angle_deg));
+    // v1.29.1: JOR/JOY 단자에서도 배치·부트방향 프리셋("0"/"45"/"90"/.../"270"/"315") 및 "custom" 회전각을 모두 즉시 반영!
+    let resolve_orient_target_deg = |orient: &str, custom_deg: f64| -> Option<f64> {
+        let t = orient.trim();
+        if t.eq_ignore_ascii_case("custom") {
+            Some(custom_deg.rem_euclid(360.0))
+        } else if t.eq_ignore_ascii_case("auto") || t.is_empty() {
+            None
+        } else {
+            t.parse::<f64>().ok().map(|d| d.rem_euclid(360.0))
+        }
+    };
+    let abs_dir_from_deg = |nf_raw: [f64; 3], deg: f64| -> Option<[f64; 3]> {
+        let nf = vec_norm(nf_raw)?;
+        let axis = if nf[2].abs() >= 0.85 && nf[2] < 0.0 {
+            vec_scale(nf, -1.0)
+        } else {
+            nf
+        };
+        let u0 = if axis[2].abs() >= 0.85 {
+            vec_norm(vec_sub([1.0, 0.0, 0.0], vec_scale(axis, axis[0]))).unwrap_or([1.0, 0.0, 0.0])
+        } else {
+            vec_norm(vec_cross(axis, [0.0, 0.0, 1.0])).unwrap_or([1.0, 0.0, 0.0])
+        };
+        let v0 = vec_norm(vec_cross(axis, u0)).unwrap_or([0.0, 1.0, 0.0]);
+        let rad = deg.to_radians();
+        vec_norm(vec_add(vec_scale(u0, rad.cos()), vec_scale(v0, rad.sin())))
+    };
+    let old_s_tgt = resolve_orient_target_deg(old_s_orient, old_s_angle_deg);
+    let new_s_tgt = resolve_orient_target_deg(eff_s_orient_vg, p.start_term_angle_deg);
+    if let Some(nd) = new_s_tgt {
+        let changed = old_s_tgt.map(|od| (od - nd).abs() > 0.05).unwrap_or(true)
+            || eff_s_orient_vg != old_s_orient;
+        if changed {
+            let nf = old_rec
+                .get("start_face_normal")
+                .and_then(parse_vec3)
+                .unwrap_or([0.0, 0.0, 1.0]);
+            if let Some(d) = abs_dir_from_deg(nf, nd) {
+                saved_start_exit_pre = Some(d);
+            }
         }
     }
-    if (p.end_term_angle_deg - old_e_angle_deg).abs() > 1e-4 {
-        if let (Some(ex), Some(nf)) = (saved_end_exit_pre, old_rec.get("end_face_normal").and_then(parse_vec3).and_then(vec_norm)) {
-            let s_nf_ref = old_rec.get("start_face_normal").and_then(parse_vec3).and_then(vec_norm).unwrap_or([0.0, 0.0, 1.0]);
-            let axis = if (nf[2].abs() >= 0.85 && nf[2] < 0.0) || vec_dot(nf, s_nf_ref) < -0.1 {
-                vec_scale(nf, -1.0)
-            } else {
-                nf
-            };
-            saved_end_exit_pre = vec_norm(rotate_vec_around_unit_axis(ex, axis, p.end_term_angle_deg - old_e_angle_deg));
+    let old_e_tgt = resolve_orient_target_deg(old_e_orient, old_e_angle_deg);
+    let new_e_tgt = resolve_orient_target_deg(eff_e_orient_vg, p.end_term_angle_deg);
+    if let Some(nd) = new_e_tgt {
+        let changed = old_e_tgt.map(|od| (od - nd).abs() > 0.05).unwrap_or(true)
+            || eff_e_orient_vg != old_e_orient;
+        if changed {
+            let nf = old_rec
+                .get("end_face_normal")
+                .and_then(parse_vec3)
+                .unwrap_or([0.0, 0.0, 1.0]);
+            if let Some(d) = abs_dir_from_deg(nf, nd) {
+                saved_end_exit_pre = Some(d);
+            }
         }
     }
 
