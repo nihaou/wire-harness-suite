@@ -4436,8 +4436,31 @@ fn handle_show_edit_sketch(
             }
             s
         } else {
-            let sk_name = format!("Harness3D_{hid}_EditCtrl");
-            let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_name }))?;
+            let base_sk_name = format!("Harness3D_{hid}_EditCtrl");
+            let mut sk_name = base_sk_name.clone();
+            let mut sk_res = run_cmd("sketch.create3d", json!({ "name": sk_name }));
+            if let Err(ref e) = sk_res {
+                let msg = format!("{e:?}");
+                if msg.contains("another feature is called") || msg.contains("already exists") {
+                    for n in 2..=20u32 {
+                        let cand = format!("{base_sk_name}_{n}");
+                        let attempt = run_cmd("sketch.create3d", json!({ "name": cand }));
+                        let dup = matches!(
+                            &attempt,
+                            Err(err) if {
+                                let em = format!("{err:?}");
+                                em.contains("another feature is called") || em.contains("already exists")
+                            }
+                        );
+                        sk_name = cand;
+                        sk_res = attempt;
+                        if !dup {
+                            break;
+                        }
+                    }
+                }
+            }
+            let sk_res = sk_res?;
             let mut sref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
             let pts_json: Vec<Value> = ctrl_pts
                 .iter()

@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.32.0");
+        assert_eq!(manifest["version"], "1.32.1");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -16451,7 +16451,8 @@ mod tests {
                 panel_mod::clear_drag_watch();
 
                 // 4) Large uncached storage.get (> 8KB) must defer safely instead of burning 1M fuel
-                let _ = host::user_storage_set("panel_rows_cache_v1", "");
+                let _ = host::user_storage_set("panel_rows_ver_v1", "null");
+                let _ = host::user_storage_set("panel_rows_cache_v1", "null");
                 let big_pad = "x".repeat(9000);
                 saved_doc.borrow_mut()["document"]["harnesses"]["H_R1"]["pad"] = json!(big_pad);
                 let s_big: Value = serde_json::from_str(&execute_entry("sync-harness-panel", "{}")?).unwrap();

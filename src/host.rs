@@ -443,6 +443,12 @@ mod imp {
     }
 
     pub fn user_storage_set(key: &str, value: &str) -> Result<(), PluginError> {
+        serde_json::from_str::<serde_json::Value>(value).map_err(|e| {
+            PluginError::InvalidInput(FieldFailure {
+                field: format!("user_storage:{key}"),
+                reason: format!("user_storage value must be valid JSON: {e}"),
+            })
+        })?;
         MOCK_USER_STORE.with(|us| {
             us.borrow_mut().insert(key.to_string(), value.to_string());
         });

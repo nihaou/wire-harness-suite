@@ -21,6 +21,7 @@ pub const PANEL_ID: &str = "harness-manager";
 const SELECTED_HIDS_KEY: &str = "panel_selected_hids";
 const LEGACY_SELECTED_HID_KEY: &str = "panel_selected_hid";
 const PANEL_CACHE_KEY: &str = "panel_rows_cache_v1";
+const PANEL_CACHE_VER_KEY: &str = "panel_rows_ver_v1";
 const PANEL_DRAG_WATCH_KEY: &str = "panel_drag_watch_v1";
 const SYNC_MAX_RAW_STORAGE_BYTES: usize = 8192;
 
@@ -41,7 +42,7 @@ pub(crate) fn set_drag_watch(hid: &str, sk: &Value, baseline_pts: &[[f64; 3]]) {
 }
 
 pub(crate) fn clear_drag_watch() {
-    let _ = host::user_storage_set(PANEL_DRAG_WATCH_KEY, "");
+    let _ = host::user_storage_set(PANEL_DRAG_WATCH_KEY, "null");
 }
 
 fn cache_fnv1a(bytes: &[u8]) -> u64 {
@@ -67,8 +68,9 @@ fn save_panel_cache(updates: &[UiDatum]) {
         .collect();
     if let Ok(body) = serde_json::to_string(&compact) {
         let ver = cache_fnv1a(body.as_bytes());
-        let packed = format!("{ver}|{body}");
-        let _ = host::user_storage_set(PANEL_CACHE_KEY, &packed);
+        let ver_json = json!(ver.to_string()).to_string();
+        let _ = host::user_storage_set(PANEL_CACHE_KEY, &body);
+        let _ = host::user_storage_set(PANEL_CACHE_VER_KEY, &ver_json);
     }
 }
 
@@ -1381,7 +1383,10 @@ pub fn execute_panel_entry(entry: &str, params: &str) -> Result<String, PluginEr
         if let Some(watch_raw) = host::user_storage_get(PANEL_DRAG_WATCH_KEY)
             .ok()
             .flatten()
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| {
+                let t = s.trim();
+                !t.is_empty() && t != "null"
+            })
         {
             if let Ok(wv) = serde_json::from_str::<Value>(&watch_raw) {
                 let wid = wv.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1458,24 +1463,38 @@ pub fn execute_panel_entry(entry: &str, params: &str) -> Result<String, PluginEr
             });
         }
 
-        // 2) 초경량 user_storage 캐시 우선 확인 (대용량 storage.get JSON 파싱 완전 회피)
-        if let Some(packed) = host::user_storage_get(PANEL_CACHE_KEY)
+        // 2) 초경량 user_storage 버전 키 우선 확인 (22바이트 JSON 문자열 — 배열 파싱 및 storage.get 회피)
+        if let Some(ver_raw) = host::user_storage_get(PANEL_CACHE_VER_KEY)
             .ok()
             .flatten()
-            .filter(|s| !s.is_empty())
+            .filter(|s| {
+                let t = s.trim();
+                !t.is_empty() && t != "null"
+            })
         {
-            if let Some((ver_s, body)) = packed.split_once('|') {
-                if let Ok(ver) = ver_s.parse::<u64>() {
-                    if ver != 0 && LAST_CACHE_VER.with(|c| c.get()) == ver {
-                        return Ok(json!({
-                            "ok": true,
-                            "panel": PANEL_ID,
-                            "cached": true,
-                            "auto_opened_apply": auto_opened,
-                        })
-                        .to_string());
-                    }
-                    if let Some(cnt) = apply_panel_cache_body(body) {
+            let ver_opt = serde_json::from_str::<String>(&ver_raw)
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| ver_raw.trim().parse::<u64>().ok());
+            if let Some(ver) = ver_opt {
+                if ver != 0 && LAST_CACHE_VER.with(|c| c.get()) == ver {
+                    return Ok(json!({
+                        "ok": true,
+                        "panel": PANEL_ID,
+                        "cached": true,
+                        "auto_opened_apply": auto_opened,
+                    })
+                    .to_string());
+                }
+                if let Some(body) = host::user_storage_get(PANEL_CACHE_KEY)
+                    .ok()
+                    .flatten()
+                    .filter(|s| {
+                        let t = s.trim();
+                        !t.is_empty() && t != "null"
+                    })
+                {
+                    if let Some(cnt) = apply_panel_cache_body(&body) {
                         LAST_CACHE_VER.with(|c| c.set(ver));
                         return Ok(json!({
                             "ok": true,
