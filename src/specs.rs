@@ -1815,6 +1815,12 @@ pub(crate) fn execute_manage_specs(params: &str) -> Result<String, PluginError> 
             if sid.is_empty() || sid.len() > 48 || sid.chars().any(|c| c.is_control() || c.is_whitespace()) {
                 return Err(invalid_input("spec_id", "공백 없는 영문/숫자/_/- 규격 ID를 입력해 주세요 (예: robot_6c_0.5sq)."));
             }
+            if WIRE_TABLE.iter().any(|w| w.id.eq_ignore_ascii_case(&sid)) {
+                return Err(invalid_input(
+                    "spec_id",
+                    format!("`{sid}`는 기본 내장 규격 ID와 충돌합니다. 다른 커스텀 ID를 사용해 주세요 (예: custom_{sid})."),
+                ));
+            }
             if !p.od_mm.is_finite() || p.od_mm < 0.3 || p.od_mm > 100.0 {
                 return Err(invalid_input("od_mm", "단선 외경은 0.3~100 mm 범위여야 합니다."));
             }

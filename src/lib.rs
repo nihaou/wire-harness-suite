@@ -164,7 +164,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.34.2");
+        assert_eq!(manifest["version"], "1.35.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -292,7 +292,7 @@ mod tests {
             "runtime.module must be a lowercase .wasm filename without underscores: {module}"
         );
         let entries = manifest["runtime"]["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 32);
+        assert_eq!(entries.len(), 31);
         let open_panel = entries.iter().find(|e| e["name"] == "open-harness-panel").expect("open-harness-panel must exist");
         assert_eq!(open_panel["input_schema"]["x-solidcraft-dialog"], json!(false), "open-harness-panel must skip empty dialog");
         let erp = entries.iter().find(|e| e["name"] == "edit-route-points").expect("edit-route-points must exist");
@@ -382,8 +382,7 @@ mod tests {
         assert_eq!(groups.len(), 4);
         assert_eq!(groups[0]["entries"][0], json!("auto-spline-harness"), "auto-spline-harness must be #1 in Group 1");
         assert_eq!(groups[2]["entries"][0], json!("create-formboard"), "create-formboard must be #1 in Group 3");
-        let mpp = entries.iter().find(|e| e["name"] == "move-path-point").unwrap();
-        assert_eq!(mpp["model_group"], json!(false), "legacy move-path-point must stay hidden from Model ribbon");
+        assert!(!entries.iter().any(|e| e["name"] == "move-path-point"), "legacy move-path-point removed to free 1/32 entry slot");
         for ro_nm in ["inspect-harness", "list-ports"] {
             let e = entries.iter().find(|e| e["name"] == ro_nm).unwrap();
             assert_eq!(e["input_schema"]["x-solidcraft-preview"], json!(false), "{ro_nm} must disable live preview");
@@ -16924,6 +16923,113 @@ mod tests {
             );
             assert!(rr.is_ok(), "read entry {ename} failed: {rr:?}");
         }
+    }
+
+    #[test]
+    fn test_v1350_entry_slot_csv_guard_symmetric_mate_and_builtin_spec_collision() {
+        // 1) Free entry slot verified (31/32)
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        assert_eq!(manifest["runtime"]["entries"].as_array().unwrap().len(), 31);
+
+        // 2) csv_escape guards formula injection while keeping pure numeric strings intact
+        assert_eq!(bom_mod::csv_escape("=SUM(A1:A2)"), "'=SUM(A1:A2)");
+        assert_eq!(bom_mod::csv_escape("+cmd|' /C calc'!A0"), "'+cmd|' /C calc'!A0");
+        assert_eq!(bom_mod::csv_escape("@evil"), "'@evil");
+        assert_eq!(bom_mod::csv_escape("-12.5"), "-12.5");
+        assert_eq!(bom_mod::csv_escape("normal"), "normal");
+
+        // 3) manage-wire-specs rejects built-in WIRE_TABLE ID collision
+        let (r_col, _) = host::with_mock_host(
+            |_, _| Ok(json!({ "ok": true }).to_string()),
+            || {
+                execute_entry(
+                    "manage-wire-specs",
+                    &json!({ "action": "add_or_update", "spec_id": "kiv_1.5sq", "od_mm": 3.2 }).to_string(),
+                )
+            },
+        );
+        assert!(r_col.is_err(), "built-in ID collision must return error");
+
+        // 4) mate-connectors rejects self-mating and writes symmetric mated_to on both plug & receptacle
+        let ports = Rc::new(RefCell::new(json!({
+            "document": {
+                "connectors": {
+                    "P1": {
+                        "connector_id": "P1",
+                        "gender": "plug",
+                        "all_bodies": ["P1_Body"],
+                        "mate_anchor": { "xyz_mm": [0.0, 0.0, 10.0], "dir_xyz": [0.0, 0.0, -1.0] },
+                        "cable_port": { "xyz_mm": [0.0, 0.0, 30.0], "dir_xyz": [0.0, 0.0, 1.0] },
+                        "mated_to": null
+                    },
+                    "J1": {
+                        "connector_id": "J1",
+                        "gender": "receptacle",
+                        "all_bodies": ["J1_Body"],
+                        "mate_anchor": { "xyz_mm": [0.0, 0.0, 0.0], "dir_xyz": [0.0, 0.0, 1.0] },
+                        "cable_port": { "xyz_mm": [0.0, 0.0, -20.0], "dir_xyz": [0.0, 0.0, -1.0] },
+                        "mated_to": null
+                    }
+                }
+            }
+        })));
+        let pr = ports.clone();
+        let (r_self, _) = host::with_mock_host(
+            move |cmd, _| match cmd {
+                "storage.get" => Ok(pr.borrow().to_string()),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || execute_entry("mate-connectors", &json!({ "plug_id": "P1", "receptacle_id": "P1" }).to_string()),
+        );
+        assert!(r_self.is_err(), "self-mating must be rejected");
+
+        let pr2 = ports.clone();
+        let (r_mate, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "storage.get" => Ok(pr2.borrow().to_string()),
+                    "storage.patch" => {
+                        if let Some(cm) = v.pointer("/patch/connectors").and_then(|x| x.as_object()) {
+                            let mut d = pr2.borrow_mut();
+                            for (k, val) in cm {
+                                d["document"]["connectors"][k] = val.clone();
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || execute_entry("mate-connectors", &json!({ "plug_id": "P1", "receptacle_id": "J1" }).to_string()),
+        );
+        assert!(r_mate.is_ok(), "mate failed: {r_mate:?}");
+        assert_eq!(ports.borrow()["document"]["connectors"]["P1"]["mated_to"], json!("J1"));
+        assert_eq!(ports.borrow()["document"]["connectors"]["J1"]["mated_to"], json!("P1"));
+
+        let pr3 = ports.clone();
+        let (r_unmate, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "storage.get" => Ok(pr3.borrow().to_string()),
+                    "storage.patch" => {
+                        if let Some(cm) = v.pointer("/patch/connectors").and_then(|x| x.as_object()) {
+                            let mut d = pr3.borrow_mut();
+                            for (k, val) in cm {
+                                d["document"]["connectors"][k] = val.clone();
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || execute_entry("unmate-connectors", &json!({ "plug_id": "P1", "separate_mm": 15.0 }).to_string()),
+        );
+        assert!(r_unmate.is_ok(), "unmate failed: {r_unmate:?}");
+        assert_eq!(ports.borrow()["document"]["connectors"]["P1"]["mated_to"], Value::Null);
+        assert_eq!(ports.borrow()["document"]["connectors"]["J1"]["mated_to"], Value::Null);
     }
 }
 #[cfg(test)]

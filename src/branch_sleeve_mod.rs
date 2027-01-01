@@ -4603,6 +4603,8 @@ pub(crate) fn rebuild_branch_boot_on_parent(
     let bcurves = extract_created_curves_3d(&crv);
     let bname = if is_continue {
         format!("Harness_R{run_id}_TransBoot")
+    } else if attach_mode == "splice_1_to_n" {
+        format!("Harness_R{run_id}_SpliceBoot")
     } else {
         format!("Harness_R{run_id}_YBoot")
     };
@@ -5040,7 +5042,12 @@ pub(crate) fn rebuild_sleeves_on_path(
             "corrugated_spec": saved_corr_spec,
             "corrugated_od_mm": saved_corr_od,
             "corrugated_pitch_mm": saved_corr_pitch,
-            "valley_od_mm": pipe_od
+            "valley_od_mm": pipe_od,
+            "sleeve_od_mm": sleeve_od,
+            "auto_adjust_floor_height": sl.get("auto_adjust_floor_height").and_then(|v| v.as_bool()).unwrap_or(true),
+            "apply_sleeve_bend_radius": sl.get("apply_sleeve_bend_radius").and_then(|v| v.as_bool()).unwrap_or(false),
+            "sleeve_req_r_mm": sl.get("sleeve_req_r_mm").cloned().unwrap_or(Value::Null),
+            "floor_lift_mm": sl.get("floor_lift_mm").cloned().unwrap_or(Value::Null)
         });
         if let Some(sp) = extra_spiral_pitch {
             rec_obj["pitch_mm"] = json!(sp);

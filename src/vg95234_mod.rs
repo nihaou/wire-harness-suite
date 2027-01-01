@@ -133,8 +133,11 @@ fn is_preview_mode() -> bool {
 }
 
 fn vec_norm(v: [f64; 3]) -> [f64; 3] {
+    if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
+        return [0.0, 0.0, 1.0];
+    }
     let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if len < 1e-9 { [0.0, 0.0, 1.0] } else { [v[0] / len, v[1] / len, v[2] / len] }
+    if !len.is_finite() || len < 1e-9 { [0.0, 0.0, 1.0] } else { [v[0] / len, v[1] / len, v[2] / len] }
 }
 
 fn round3(v: f64) -> f64 {
@@ -904,6 +907,9 @@ fn mate_connectors(p: &MateParams) -> Result<String, PluginError> {
         .ok_or_else(|| invalid_input("plug_id", "등록된 플러그를 뷰포트에서 클릭하거나 ID를 입력해 주세요."))?;
     let recp_id = resolve_port_id_from_pick(&p.receptacle_target, &p.receptacle_id, &ports)
         .ok_or_else(|| invalid_input("receptacle_id", "등록된 리셉터클을 뷰포트에서 클릭하거나 ID를 입력해 주세요."))?;
+    if plug_id == recp_id {
+        return Err(invalid_input("receptacle_id", "같은 커넥터를 자기 자신과 결합할 수 없습니다."));
+    }
 
     let plug = &ports[&plug_id];
     let recp = &ports[&recp_id];
@@ -929,6 +935,10 @@ fn mate_connectors(p: &MateParams) -> Result<String, PluginError> {
         updated["cable_port"]["xyz_mm"] = json!([plug_port[0] + delta[0], plug_port[1] + delta[1], plug_port[2] + delta[2]]);
         updated["mated_to"] = json!(recp_id);
         save_port(&plug_id, updated);
+
+        let mut updated_recp = recp.clone();
+        updated_recp["mated_to"] = json!(plug_id);
+        save_port(&recp_id, updated_recp);
     }
 
     log_msg(Level::Info, &format!("[VG95234] 결합 완료: {plug_id} -> {recp_id} (Δ={delta:?})"));
@@ -948,12 +958,23 @@ fn unmate_connectors(p: &UnmateParams) -> Result<String, PluginError> {
     run_cmd("solid.move", json!({ "bodies": plug_bodies, "translate": delta }))?;
 
     if !is_preview_mode() {
+        let prev_mate = plug.get("mated_to").and_then(|v| v.as_str()).map(String::from);
         let mut updated = plug.clone();
         let plug_port = parse_vec3(plug.get("cable_port").and_then(|a| a.get("xyz_mm"))).unwrap_or([0.0, 0.0, 0.0]);
         updated["mate_anchor"]["xyz_mm"] = json!([plug_mate[0] + delta[0], plug_mate[1] + delta[1], plug_mate[2] + delta[2]]);
         updated["cable_port"]["xyz_mm"] = json!([plug_port[0] + delta[0], plug_port[1] + delta[1], plug_port[2] + delta[2]]);
         updated["mated_to"] = Value::Null;
         save_port(&plug_id, updated);
+
+        if let Some(rid) = prev_mate {
+            if let Some(rrec) = ports.get(&rid) {
+                if rrec.get("mated_to").and_then(|v| v.as_str()) == Some(plug_id.as_str()) {
+                    let mut ur = rrec.clone();
+                    ur["mated_to"] = Value::Null;
+                    save_port(&rid, ur);
+                }
+            }
+        }
     }
 
     log_msg(Level::Info, &format!("[VG95234] 분리 완료: {plug_id} (거리={}mm)", p.separate_mm));

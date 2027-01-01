@@ -474,11 +474,23 @@ fn aggregate_rollups(rows: &[BomRow]) -> BTreeMap<String, SpecRollup> {
 }
 
 pub(crate) fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    let needs_formula_guard = s.len() > 1
+        && s.starts_with(['=', '+', '-', '@', '\t', '\r'])
+        && s.trim().parse::<f64>().is_err();
+    let safe = if needs_formula_guard {
+        format!("'{s}")
     } else {
         s.to_string()
+    };
+    if safe.contains(',') || safe.contains('"') || safe.contains('\n') || safe.contains('\r') {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
     }
+}
+
+fn md_cell(s: &str) -> String {
+    s.replace('|', "\\|").replace('\n', " ").replace('\r', "")
 }
 
 fn render_csv(rows: &[BomRow], rollups: &BTreeMap<String, SpecRollup>, netlist: &[Value]) -> String {
@@ -560,16 +572,16 @@ fn render_markdown(rows: &[BomRow], rollups: &BTreeMap<String, SpecRollup>, netl
     for r in rows {
         out.push_str(&format!(
             "| {} | {} | {} → {} | {} | {} | {:.1} | {:.0}/{:.0} | {}×{} | {:.1} | {:.1} | {:.1} | {}/{} | {} | {} |\n",
-            r.harness_id,
-            r.category,
-            r.from_port,
-            r.to_port,
-            r.wire_spec_label,
+            md_cell(&r.harness_id),
+            md_cell(&r.category),
+            md_cell(&r.from_port),
+            md_cell(&r.to_port),
+            md_cell(&r.wire_spec_label),
             r.wire_count,
             r.jacket_od_mm,
             r.strip_start_mm,
             r.strip_end_mm,
-            r.terminal_finish,
+            md_cell(&r.terminal_finish),
             r.terminal_qty,
             r.measured_length_mm,
             r.cut_length_mm,
@@ -577,7 +589,7 @@ fn render_markdown(rows: &[BomRow], rollups: &BTreeMap<String, SpecRollup>, netl
             r.branch_count,
             r.sleeve_count,
             r.clamp_count,
-            r.status,
+            md_cell(&r.status),
         ));
     }
     if !rollups.is_empty() {
@@ -587,7 +599,7 @@ fn render_markdown(rows: &[BomRow], rollups: &BTreeMap<String, SpecRollup>, netl
         for (spec, st) in rollups {
             out.push_str(&format!(
                 "| {} | {} | {} | {:.3} | {:.3} | {:.1} | {} |\n",
-                spec,
+                md_cell(spec),
                 st.harness_count,
                 st.total_cores,
                 st.total_cut_mm / 1000.0,
@@ -604,14 +616,14 @@ fn render_markdown(rows: &[BomRow], rollups: &BTreeMap<String, SpecRollup>, netl
         for w in netlist {
             out.push_str(&format!(
                 "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
-                w.get("wire_id").and_then(|v| v.as_str()).unwrap_or(""),
-                w.get("from_port").and_then(|v| v.as_str()).unwrap_or(""),
-                w.get("from_pin").and_then(|v| v.as_str()).unwrap_or(""),
-                w.get("to_port").and_then(|v| v.as_str()).unwrap_or(""),
-                w.get("to_pin").and_then(|v| v.as_str()).unwrap_or(""),
-                w.get("signal").and_then(|v| v.as_str()).unwrap_or(""),
-                w.get("wire_spec").and_then(|v| v.as_str()).unwrap_or(""),
-                w.get("color").and_then(|v| v.as_str()).unwrap_or(""),
+                md_cell(w.get("wire_id").and_then(|v| v.as_str()).unwrap_or("")),
+                md_cell(w.get("from_port").and_then(|v| v.as_str()).unwrap_or("")),
+                md_cell(w.get("from_pin").and_then(|v| v.as_str()).unwrap_or("")),
+                md_cell(w.get("to_port").and_then(|v| v.as_str()).unwrap_or("")),
+                md_cell(w.get("to_pin").and_then(|v| v.as_str()).unwrap_or("")),
+                md_cell(w.get("signal").and_then(|v| v.as_str()).unwrap_or("")),
+                md_cell(w.get("wire_spec").and_then(|v| v.as_str()).unwrap_or("")),
+                md_cell(w.get("color").and_then(|v| v.as_str()).unwrap_or("")),
             ));
         }
     }
