@@ -84,7 +84,16 @@ struct RouteEditParams {
     /// 겹침 순서 변경(`swap_order`) 시 직접 지정할 적층 레이어 (-10..=10, 0=자동 맞바꾸기)
     #[serde(default)]
     cross_layer: i32,
+    /// 부트/단자 회전 대상 끝단: start / end / both
+    #[serde(default = "default_start_str")]
+    boot_rotate_end: String,
+    /// 부트/단자 1회 증감 회전각(°): "-90" / "-45" / "-15" / "15" / "45" / "90"
+    #[serde(default = "default_rot_step")]
+    boot_rotate_step: String,
 }
+
+fn default_start_str() -> String { "start".to_string() }
+fn default_rot_step() -> String { "15".to_string() }
 
 fn default_action() -> String { "add_and_move".to_string() }
 fn default_zero() -> u32 { 0 }
@@ -1762,6 +1771,14 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
     patch.insert("dress_style".to_string(), json!({ "visible": action == "dress_shared_run" }));
     patch.insert("dress_color".to_string(), json!({ "visible": action == "dress_shared_run" }));
     patch.insert("cross_layer".to_string(), json!({ "visible": action == "swap_order" }));
+    patch.insert(
+        "boot_rotate_end".to_string(),
+        json!({ "visible": matches!(action, "boot_angle_step" | "rotate_boot_start") }),
+    );
+    patch.insert(
+        "boot_rotate_step".to_string(),
+        json!({ "visible": action == "boot_angle_step" }),
+    );
     patch.insert("hide_while_editing".to_string(), json!({ "visible": action == "show_edit_sketch" }));
     patch.insert("split_pct".to_string(), json!({ "visible": matches!(action, "add_and_move" | "split_segment") }));
     patch.insert("segment_index".to_string(), json!({ "visible": matches!(action, "add_and_move" | "split_segment") }));
@@ -1774,20 +1791,28 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
         .map(|a| a.len())
         .unwrap_or(0);
 
-    // 편집 대기 중(드래그 스케치 활성화 또는 연쇄 동기화 대기)인 하네스 집계
+    // 편집 대기 중(드래그 스케치/회전 가이드 활성화 또는 연쇄 동기화 대기)인 하네스 집계
     let mut pending_drag: Vec<String> = Vec::new();
+    let mut pending_rot: Vec<String> = Vec::new();
     for (k, v) in &map {
         let has_edit_sk = v.get("edit_sketch").is_some_and(|s| !s.is_null());
+        let has_rot_sk = v.get("rot_guide_sketch").is_some_and(|s| !s.is_null());
         let needs_cas = v.get("needs_cascade_sync").and_then(|b| b.as_bool()).unwrap_or(false);
         if has_edit_sk || needs_cas {
             pending_drag.push(k.clone());
         }
+        if has_rot_sk {
+            pending_rot.push(k.clone());
+        }
     }
     pending_drag.sort();
+    pending_rot.sort();
 
-    // 1단계 3D 드래그 스케치가 열려 있으면 기본 작업을 자동으로 2단계('드래그 반영')로 전환!
+    // 1단계 3D 드래그 스케치 또는 회전 가이드가 열려 있으면 자동으로 반영 액션으로 전환!
     if !pending_drag.is_empty() {
         patch.insert("action".to_string(), json!({ "default": "sync_all_sketches" }));
+    } else if !pending_rot.is_empty() && action == "show_edit_sketch" {
+        patch.insert("action".to_string(), json!({ "default": "apply_boot_rotation" }));
     }
 
     let finalize = |mut p: serde_json::Map<String, Value>| -> Result<String, PluginError> {
@@ -2389,6 +2414,347 @@ fn find_closest_crossing_partner(
         }
     }
     best
+}
+
+/// v1.27.0: 하네스 관리 패널 ↑/↓ 버튼용 — `cross_layer`를 delta(+1/-1)만큼 이동하고 겹치는 상대 선과 보스 회피 재정렬
+pub(crate) fn shift_harness_layer_and_reorder(
+    hid: &str,
+    delta: i32,
+    map: &mut serde_json::Map<String, Value>,
+    in_preview: bool,
+) -> Result<Value, PluginError> {
+    let Some(old_rec) = map.get(hid).cloned() else {
+        return Err(invalid_input("harness_id", format!("하네스({hid})를 찾을 수 없습니다.")));
+    };
+    let old_l = get_cross_layer(&old_rec);
+    let new_l = (old_l + delta).clamp(-10, 10);
+    if new_l == old_l {
+        return Ok(json!({
+            "status": "ok",
+            "mode": "layer_shift",
+            "harness_id": hid,
+            "old_layer": old_l,
+            "new_layer": new_l,
+            "summary": format!("{hid}: 이미 레이어 한계(L{old_l})입니다.")
+        }));
+    }
+    let partner = find_closest_crossing_partner(hid, &old_rec, map).map(|(b, _, _, _)| b);
+    if let Some(rec) = map.get_mut(hid) {
+        rec["cross_layer"] = json!(new_l);
+    }
+    // 겹치는 상대 선과 함께 낮은 레이어→높은 레이어 순서로 재생성(보스 파고듦 0건!)
+    let mut targets: Vec<(String, i32)> = vec![(hid.to_string(), new_l)];
+    if let Some(ref pid) = partner {
+        if let Some(prec) = map.get(pid) {
+            let pl = get_cross_layer(prec);
+            targets.push((pid.clone(), pl));
+        }
+    }
+    targets.sort_by_key(|(_, l)| *l);
+
+    let doc_snap = run_cmd("document.inspect", json!({ "timeline": "summary", "bodies": "names" })).ok();
+    let mut next_run_id = next_safe_run_id(map);
+    let mut lowered_bodies_acc: Vec<String> = Vec::new();
+    let mut rebuilt_ids: Vec<String> = Vec::new();
+    for (idx, (wid, wl)) in targets.iter().enumerate() {
+        let Some(wrec) = map.get(wid).cloned() else { continue };
+        let cur_pts = record_route_pts_for_cross(&wrec);
+        if cur_pts.len() < 2 {
+            continue;
+        }
+        let orig_sparse = extract_sparse_guide_waypoints(&wrec);
+        let pts = if cur_pts.len() > 14 {
+            decimate_waypoints_uniform(&cur_pts, 12)
+        } else {
+            cur_pts
+        };
+        let kind = wrec
+            .get("route_kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("auto_spline_3d")
+            .to_string();
+        let extra_excl = collect_higher_layer_body_exclusions(wid, *wl, map);
+        let lift_targets: Vec<String> = if idx > 0 { lowered_bodies_acc.clone() } else { Vec::new() };
+        let rid = next_run_id;
+        next_run_id += 1;
+        let mut res = rebuild_single_harness_route_ex(
+            wid,
+            &wrec,
+            &pts,
+            &kind,
+            map,
+            rid,
+            doc_snap.as_ref(),
+            in_preview,
+            &extra_excl,
+            &lift_targets,
+        )?;
+        if orig_sparse.len() >= 2 && orig_sparse.len() <= 10 {
+            let orig_json = json!(orig_sparse);
+            res.new_rec["raw_guide_waypoints"] = orig_json.clone();
+            res.new_rec["base_waypoints"] = orig_json;
+            save_harness_record_inner(wid, res.new_rec.clone(), in_preview);
+        }
+        if !res.body.is_empty() {
+            lowered_bodies_acc.push(res.body.clone());
+        }
+        map.insert(wid.clone(), res.new_rec.clone());
+        sync_parent_branch_summary(wid, &res.new_rec, map, in_preview);
+        rebuilt_ids.push(wid.clone());
+    }
+    Ok(json!({
+        "status": "ok",
+        "mode": "layer_shift",
+        "harness_id": hid,
+        "old_layer": old_l,
+        "new_layer": new_l,
+        "rebuilt": rebuilt_ids,
+        "summary": format!("{hid}: L{old_l} → L{new_l} ({})", if delta > 0 { "위로" } else { "아래로" })
+    }))
+}
+
+/// v1.27.0: 부트/단자 회전 각도 증감(↺ 반시계 / ↻ 시계, 0..360° 순환) 및 즉시 재생성
+pub(crate) fn rotate_harness_boot_angle(
+    hid: &str,
+    end_mode: &str,
+    delta_deg: f64,
+    map: &mut serde_json::Map<String, Value>,
+    in_preview: bool,
+) -> Result<Value, PluginError> {
+    let Some(mut old_rec) = map.get(hid).cloned() else {
+        return Err(invalid_input("harness_id", format!("하네스({hid})를 찾을 수 없습니다.")));
+    };
+    let s_fin = old_rec.get("terminal_finish").and_then(|v| v.as_str()).unwrap_or("none").to_string();
+    let e_fin_raw = old_rec.get("terminal_end_finish").and_then(|v| v.as_str()).unwrap_or("same").to_string();
+    let e_fin = crate::specs::resolve_effective_end_finish(&s_fin, &e_fin_raw).to_string();
+
+    let eff_mode = if end_mode == "auto" {
+        if s_fin == "vg95234_angle90" || s_fin != "none" {
+            "start"
+        } else if e_fin != "none" {
+            "end"
+        } else {
+            "start"
+        }
+    } else {
+        end_mode
+    };
+
+    let mut applied_desc: Vec<String> = Vec::new();
+    if matches!(eff_mode, "start" | "both") {
+        let cur = old_rec.get("start_term_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let next = (cur + delta_deg).rem_euclid(360.0);
+        let next_r = (next * 10.0).round() / 10.0;
+        old_rec["start_term_orient"] = json!("custom");
+        old_rec["start_term_angle_deg"] = json!(next_r);
+        applied_desc.push(format!("시작 {cur:.0}°→{next_r:.0}°"));
+    }
+    if matches!(eff_mode, "end" | "both") {
+        let cur = old_rec.get("end_term_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let next = (cur + delta_deg).rem_euclid(360.0);
+        let next_r = (next * 10.0).round() / 10.0;
+        old_rec["end_term_orient"] = json!("custom");
+        old_rec["end_term_angle_deg"] = json!(next_r);
+        applied_desc.push(format!("끝 {cur:.0}°→{next_r:.0}°"));
+    }
+
+    let pts = extract_sparse_guide_waypoints(&old_rec);
+    let pts = if pts.len() >= 2 { pts } else { extract_record_waypoints(&old_rec) };
+    if pts.len() < 2 {
+        return Err(invalid_input("harness_id", "유효한 경로 점이 2개 미만이라 회전 재생성을 할 수 없습니다."));
+    }
+    let kind = old_rec.get("route_kind").and_then(|v| v.as_str()).unwrap_or("auto_spline_3d").to_string();
+    let doc_snap = run_cmd("document.inspect", json!({ "timeline": "summary", "bodies": "names" })).ok();
+    let rid = next_safe_run_id(map);
+    let res = rebuild_single_harness_route(hid, &old_rec, &pts, &kind, map, rid, doc_snap.as_ref(), in_preview)?;
+    map.insert(hid.to_string(), res.new_rec.clone());
+    sync_parent_branch_summary(hid, &res.new_rec, map, in_preview);
+
+    Ok(json!({
+        "status": "ok",
+        "mode": "boot_angle_step",
+        "harness_id": hid,
+        "end_mode": eff_mode,
+        "delta_deg": delta_deg,
+        "start_term_angle_deg": res.new_rec.get("start_term_angle_deg"),
+        "end_term_angle_deg": res.new_rec.get("end_term_angle_deg"),
+        "summary": format!("{hid} 부트/단자 회전: {}", applied_desc.join(", "))
+    }))
+}
+
+fn basis_perp_vec(axis: [f64; 3]) -> [f64; 3] {
+    if axis[2].abs() >= 0.85 {
+        return vec_norm_re(vec_sub([1.0, 0.0, 0.0], vec_scale(axis, axis[0]))).unwrap_or([1.0, 0.0, 0.0]);
+    }
+    let c = vec_cross_re(axis, [0.0, 0.0, 1.0]);
+    vec_norm_re(c).unwrap_or([1.0, 0.0, 0.0])
+}
+
+/// v1.27.0: M 회전 링(원형 핸들) 드래그용 3D 회전 가이드 화살표 스케치 생성
+fn handle_rotate_boot_start(
+    p: &RouteEditParams,
+    map: &mut serde_json::Map<String, Value>,
+    in_preview: bool,
+) -> Result<String, PluginError> {
+    let (hid, mut rec) = resolve_harness_selection(&p.target_harness, &p.harness_id, map)
+        .ok_or_else(|| invalid_input("target_harness", "회전할 부트/단자가 있는 하네스를 선택해 주세요."))?;
+    let is_end = p.boot_rotate_end == "end";
+    let pts = record_route_pts_for_cross(&rec);
+    if pts.len() < 2 {
+        return Err(invalid_input("target_harness", "경유점이 2개 미만입니다."));
+    }
+    let origin = if is_end {
+        rec.get("end_mount_point").and_then(parse_vec3).unwrap_or(*pts.last().unwrap())
+    } else {
+        rec.get("start_mount_point").and_then(parse_vec3).unwrap_or(pts[0])
+    };
+    let axis = if is_end {
+        rec.get("end_face_normal").and_then(parse_vec3).and_then(vec_norm_re).unwrap_or([0.0, 0.0, 1.0])
+    } else {
+        rec.get("start_face_normal").and_then(parse_vec3).and_then(vec_norm_re).unwrap_or([0.0, 0.0, 1.0])
+    };
+    let base_deg = if is_end {
+        rec.get("end_term_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0)
+    } else {
+        rec.get("start_term_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0)
+    };
+    let u0 = basis_perp_vec(axis);
+    let v0 = vec_norm_re(vec_cross_re(axis, u0)).unwrap_or([0.0, 1.0, 0.0]);
+    let rad = base_deg.to_radians();
+    let cur_dir = vec_norm_re(vec_add(vec_scale(u0, rad.cos()), vec_scale(v0, rad.sin()))).unwrap_or(u0);
+    let tip = vec_add(origin, vec_scale(cur_dir, 40.0));
+    let side = vec_norm_re(vec_cross_re(axis, cur_dir)).unwrap_or(v0);
+    let tick = vec_add(vec_add(origin, vec_scale(cur_dir, 30.0)), vec_scale(side, 8.0));
+
+    if in_preview {
+        return Ok(json!({
+            "status": "ok",
+            "mode": "rotate_boot_start_preview",
+            "preview": true,
+            "harness_id": hid,
+            "summary": format!("{hid} {} 회전 가이드(현재 {base_deg:.0}°) — 실행 후 M키 회전 링으로 드래그하세요", if is_end { "끝단" } else { "시작단" })
+        }).to_string());
+    }
+
+    // 이전 가이드 스케치가 있으면 정리
+    if let Some(old_sk) = rec.get("rot_guide_sketch").filter(|v| !v.is_null()) {
+        if let Some(sid) = old_sk.as_u64() {
+            let _ = run_cmd("timeline.delete", json!({ "features": [sid] }));
+        }
+    }
+    let rid = next_safe_run_id(map);
+    let sk_name = format!("Harness3D_R{rid}_{hid}_RotGuide_{}", if is_end { "E" } else { "S" });
+    let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_name }))?;
+    let sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
+    let _ = run_cmd(
+        "sketch.line3d",
+        json!({
+            "points": [
+                [origin[0], origin[1], origin[2]],
+                [tip[0], tip[1], tip[2]],
+                [tick[0], tick[1], tick[2]]
+            ]
+        }),
+    )?;
+    let _ = run_cmd("sketch.finish", json!({}));
+    let _ = run_cmd("select.set", json!({ "sketches": [sk_ref] }));
+
+    rec["rot_guide_sketch"] = sk_ref.clone();
+    rec["rot_guide_end"] = json!(if is_end { "end" } else { "start" });
+    rec["rot_guide_origin"] = json!(origin);
+    rec["rot_guide_axis"] = json!(axis);
+    rec["rot_guide_base_dir"] = json!(cur_dir);
+    rec["rot_guide_base_deg"] = json!(base_deg);
+    save_harness_record_inner(&hid, rec.clone(), in_preview);
+    map.insert(hid.clone(), rec);
+
+    Ok(json!({
+        "status": "ok",
+        "mode": "rotate_boot_start",
+        "harness_id": hid,
+        "end": if is_end { "end" } else { "start" },
+        "rot_guide_sketch": sk_ref,
+        "base_deg": base_deg,
+        "summary": format!("{hid} 회전 가이드 생성 완료! 뷰포트에서 M키 원형 회전 링으로 돌린 뒤 '⑬ 회전 각도 반영'을 실행하세요.")
+    }).to_string())
+}
+
+/// v1.27.0: M 회전 링으로 돌린 가이드 화살표 각도를 읽어 부트/단자와 전선을 함께 회전 재생성
+fn handle_apply_boot_rotation(
+    p: &RouteEditParams,
+    map: &mut serde_json::Map<String, Value>,
+    in_preview: bool,
+) -> Result<String, PluginError> {
+    let target = resolve_harness_selection(&p.target_harness, &p.harness_id, map)
+        .or_else(|| {
+            map.iter()
+                .find(|(_, v)| v.get("rot_guide_sketch").is_some_and(|s| !s.is_null()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+        });
+    let Some((hid, mut rec)) = target else {
+        return Err(invalid_input("target_harness", "먼저 '⑫ 부트·단자 회전 (M 회전링)'으로 회전 가이드를 생성해 주세요."));
+    };
+    let Some(sk_ref) = rec.get("rot_guide_sketch").filter(|v| !v.is_null()).cloned() else {
+        return Err(invalid_input("target_harness", format!("{hid}에 활성화된 회전 가이드가 없습니다.")));
+    };
+    let origin = rec.get("rot_guide_origin").and_then(parse_vec3).unwrap_or([0.0, 0.0, 0.0]);
+    let axis = rec.get("rot_guide_axis").and_then(parse_vec3).and_then(vec_norm_re).unwrap_or([0.0, 0.0, 1.0]);
+    let base_dir = rec.get("rot_guide_base_dir").and_then(parse_vec3).and_then(vec_norm_re).unwrap_or([1.0, 0.0, 0.0]);
+    let base_deg = rec.get("rot_guide_base_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let end_str = rec.get("rot_guide_end").and_then(|v| v.as_str()).unwrap_or("start").to_string();
+
+    let (pts, _) = extract_sketch_3d_points_and_kind(&sk_ref)?;
+    if pts.len() < 2 {
+        return Err(invalid_input("target_harness", "회전 가이드 화살표 좌표를 읽지 못했습니다."));
+    }
+    // 원점에서 가장 먼 끝점(tip) 방향 또는 첫 구간 벡터를 사용해 회전 후 방향 계산
+    let raw_v = vec_sub(pts[1], pts[0]);
+    let proj_v = vec_sub(raw_v, vec_scale(axis, vec_dot(raw_v, axis)));
+    let new_dir = vec_norm_re(proj_v).unwrap_or_else(|| {
+        let fallback = vec_sub(pts[1], origin);
+        vec_norm_re(vec_sub(fallback, vec_scale(axis, vec_dot(fallback, axis)))).unwrap_or(base_dir)
+    });
+    let sin_a = vec_dot(vec_cross_re(base_dir, new_dir), axis);
+    let cos_a = vec_dot(base_dir, new_dir);
+    let delta_deg = sin_a.atan2(cos_a).to_degrees();
+    let new_deg = ((base_deg + delta_deg).rem_euclid(360.0) * 10.0).round() / 10.0;
+
+    if in_preview {
+        return Ok(json!({
+            "status": "ok",
+            "mode": "apply_boot_rotation_preview",
+            "preview": true,
+            "harness_id": hid,
+            "delta_deg": (delta_deg * 10.0).round() / 10.0,
+            "new_angle_deg": new_deg,
+            "summary": format!("{hid} 회전 미리보기: {base_deg:.1}° → {new_deg:.1}° (Δ{delta_deg:+.1}°)")
+        }).to_string());
+    }
+
+    if let Some(sid) = sk_ref.as_u64() {
+        let _ = run_cmd("timeline.delete", json!({ "features": [sid] }));
+    }
+    rec["rot_guide_sketch"] = Value::Null;
+    if end_str == "end" {
+        rec["end_term_orient"] = json!("custom");
+        rec["end_term_angle_deg"] = json!(new_deg);
+    } else {
+        rec["start_term_orient"] = json!("custom");
+        rec["start_term_angle_deg"] = json!(new_deg);
+    }
+    map.insert(hid.clone(), rec.clone());
+    let out = rotate_harness_boot_angle(&hid, &end_str, 0.0, map, in_preview)?;
+    Ok(json!({
+        "status": "ok",
+        "mode": "apply_boot_rotation",
+        "harness_id": hid,
+        "end": end_str,
+        "old_angle_deg": base_deg,
+        "delta_deg": (delta_deg * 10.0).round() / 10.0,
+        "new_angle_deg": new_deg,
+        "detail": out,
+        "summary": format!("{hid} M 회전 링 각도 반영 완료: {base_deg:.1}° → {new_deg:.1}° (Δ{delta_deg:+.1}°)")
+    }).to_string())
 }
 
 /// v1.25.0: 전선 겹침 순서 맞바꾸기(`swap_order`) 및 레이어 직접 지정
@@ -4346,6 +4712,20 @@ pub(crate) fn execute_route_edit(params: &str) -> Result<String, PluginError> {
     }
     if p.action == "swap_order" {
         return handle_swap_order(&p, &mut map, in_preview);
+    }
+    if p.action == "boot_angle_step" {
+        let (hid, _) = resolve_harness_selection(&p.target_harness, &p.harness_id, &map)
+            .ok_or_else(|| invalid_input("target_harness", "회전할 부트/단자가 있는 하네스를 선택해 주세요."))?;
+        let parsed_step = p.boot_rotate_step.trim().parse::<f64>().unwrap_or(15.0);
+        let step = if parsed_step.abs() < 0.5 { 15.0 } else { parsed_step.clamp(-180.0, 180.0) };
+        let res = rotate_harness_boot_angle(&hid, &p.boot_rotate_end, step, &mut map, in_preview)?;
+        return Ok(res.to_string());
+    }
+    if p.action == "rotate_boot_start" {
+        return handle_rotate_boot_start(&p, &mut map, in_preview);
+    }
+    if p.action == "apply_boot_rotation" {
+        return handle_apply_boot_rotation(&p, &mut map, in_preview);
     }
 
     let (hid, old_rec) = resolve_harness_selection(&p.target_harness, &p.harness_id, &map)

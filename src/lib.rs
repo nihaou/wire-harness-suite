@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.26.0");
+        assert_eq!(manifest["version"], "1.27.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -16074,5 +16074,107 @@ mod tests {
         let h1_sp = doc["document"]["harnesses"]["H_1"]["spline_points"].as_array().unwrap();
         let min_y_h1 = h1_sp.iter().filter_map(|p| p[1].as_f64()).fold(f64::INFINITY, f64::min);
         assert!(min_y_h1 < -20.0, "H_1 curved boss detour must be preserved, got min_y={min_y_h1:.2}");
+    }
+
+    #[test]
+    fn test_v1270_panel_layer_buttons_boot_rotate_and_m_ring_guide() {
+        let saved_doc: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({
+            "document": {
+                "harnesses": {
+                    "H_1": {
+                        "harness_id": "H_1",
+                        "route_kind": "control_spline_3d",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "bundle_od_mm": 3.0,
+                        "single_core_od_mm": 3.0,
+                        "terminal_finish": "vg95234_angle90",
+                        "terminal_end_finish": "none",
+                        "start_term_orient": "auto",
+                        "start_term_angle_deg": 0.0,
+                        "start_mount_point": [0.0, 0.0, 10.0],
+                        "start_face_normal": [0.0, 0.0, 1.0],
+                        "obstacle_mode": "ignore_gravity",
+                        "avoid_obstacles": false,
+                        "cross_layer": 0,
+                        "body": "Harness_R1_1",
+                        "all_bodies": ["Harness_R1_1"],
+                        "raw_guide_waypoints": [[0.0, 0.0, 10.0], [80.0, 0.0, 10.0]],
+                        "spline_points": [[0.0, 0.0, 10.0], [40.0, 0.0, 10.0], [80.0, 0.0, 10.0]]
+                    }
+                }
+            }
+        })));
+        let sd_c = saved_doc.clone();
+        let nid = Rc::new(std::cell::Cell::new(4000u64));
+        let nid_c = nid.clone();
+        let rot_pts_ref = Rc::new(RefCell::new(vec![[0.0, 0.0, 10.0], [40.0, 0.0, 10.0], [30.0, 8.0, 10.0]]));
+        let rp_c = rot_pts_ref.clone();
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(sd_c.borrow().to_string()),
+                    "storage.patch" => {
+                        if let Some(hmap) = v.get("patch").and_then(|p| p.get("harnesses")).and_then(|o| o.as_object()) {
+                            let mut doc = sd_c.borrow_mut();
+                            for (k, val) in hmap {
+                                doc["document"]["harnesses"][k] = val.clone();
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "document.inspect" => Ok(json!({ "bodies": ["Harness_R1_1"], "timeline": [], "sketches": [] }).to_string()),
+                    "sketch.create3d" | "sketch.create" => {
+                        let id = nid_c.get(); nid_c.set(id + 1);
+                        Ok(json!({ "sketch": id, "id": id }).to_string())
+                    }
+                    "sketch.inspect" => {
+                        let pts = rp_c.borrow().clone();
+                        Ok(json!({ "wires": [{ "id": "w1", "points": pts.len(), "control": { "degree": 1, "points": pts } }] }).to_string())
+                    }
+                    "sketch.spline3d.control_point" | "sketch.spline3d" | "sketch.line3d" | "sketch.line" => Ok(json!({ "curves": ["w1"] }).to_string()),
+                    "solid.pipe" | "solid.extrude" => {
+                        let id = nid_c.get(); nid_c.set(id + 1);
+                        Ok(json!({ "feature": id, "created_bodies": [v["body_name"]] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                // 1) Panel 레이어 ↑/↓ (via panel-quick-edit, staying within 32-entry limit!)
+                let up: Value = serde_json::from_str(&execute_entry("panel-quick-edit", &json!({ "rows": ["H_1"], "path": "/quick/layer_step", "value": "↑ 위로 (+1)" }).to_string())?).unwrap();
+                assert_eq!(up["result"]["new_layer"], 1);
+                let dn: Value = serde_json::from_str(&execute_entry("panel-quick-edit", &json!({ "rows": ["H_1"], "path": "/quick/layer_step", "value": "↓ 아래로 (-1)" }).to_string())?).unwrap();
+                assert_eq!(dn["result"]["new_layer"], 0);
+
+                // 2) Panel 부트 회전 ↺ -15° (wraps 0 -> 345) and ↻ +15° (wraps 345 -> 0)
+                let ccw: Value = serde_json::from_str(&execute_entry("panel-quick-edit", &json!({ "rows": ["H_1"], "path": "/quick/boot_step", "value": "↺ -15°" }).to_string())?).unwrap();
+                assert_eq!(ccw["result"]["start_term_angle_deg"], json!(345.0));
+                let cw: Value = serde_json::from_str(&execute_entry("panel-quick-edit", &json!({ "rows": ["H_1"], "path": "/quick/boot_step", "value": "↻ +15°" }).to_string())?).unwrap();
+                assert_eq!(cw["result"]["start_term_angle_deg"], json!(0.0));
+
+                // 3) M rotation ring guide create -> simulate 90° CCW drag -> apply
+                let gs: Value = serde_json::from_str(&execute_entry("edit-route-points", &json!({
+                    "harness_id": "H_1",
+                    "action": "rotate_boot_start",
+                    "boot_rotate_end": "start"
+                }).to_string())?).unwrap();
+                assert_eq!(gs["mode"], "rotate_boot_start");
+                // Rotate guide arrow +90° around +Z (from +X to +Y)
+                *rot_pts_ref.borrow_mut() = vec![[0.0, 0.0, 10.0], [0.0, 40.0, 10.0], [-8.0, 30.0, 10.0]];
+                let ap: Value = serde_json::from_str(&execute_entry("edit-route-points", &json!({
+                    "harness_id": "H_1",
+                    "action": "apply_boot_rotation"
+                }).to_string())?).unwrap();
+                assert_eq!(ap["mode"], "apply_boot_rotation");
+                let new_deg = ap["new_angle_deg"].as_f64().unwrap();
+                assert!((new_deg - 90.0).abs() < 0.5, "expected 90° after +90° drag, got {new_deg}");
+                Ok::<(), PluginError>(())
+            },
+        );
+        res.expect("v1270 panel layer/boot rotate/M-ring guide test must pass");
     }
 }

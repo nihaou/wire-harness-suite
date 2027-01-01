@@ -360,6 +360,28 @@ pub fn panel_declaration() -> PanelDeclarations {
                                     label: "양단 탈피".to_string(),
                                     kind: PanelFieldKind::Toggle,
                                     choices: Vec::new(),
+                                    on_change: quick_edit.clone(),
+                                },
+                                PanelField {
+                                    key: "layer_step".to_string(),
+                                    label: "레이어 ↑/↓".to_string(),
+                                    kind: PanelFieldKind::Choice,
+                                    choices: vec!["유지".to_string(), "↑ 위로 (+1)".to_string(), "↓ 아래로 (-1)".to_string()],
+                                    on_change: quick_edit.clone(),
+                                },
+                                PanelField {
+                                    key: "boot_step".to_string(),
+                                    label: "부트 회전 ↺/↻".to_string(),
+                                    kind: PanelFieldKind::Choice,
+                                    choices: vec![
+                                        "유지".to_string(),
+                                        "↺ -15°".to_string(),
+                                        "↻ +15°".to_string(),
+                                        "↺ -45°".to_string(),
+                                        "↻ +45°".to_string(),
+                                        "↺ -90°".to_string(),
+                                        "↻ +90°".to_string(),
+                                    ],
                                     on_change: quick_edit,
                                 },
                             ],
@@ -393,6 +415,11 @@ pub fn panel_declaration() -> PanelDeclarations {
                                 PanelColumn {
                                     key: "sleeves".to_string(),
                                     label: "피복".to_string(),
+                                    unit: None,
+                                },
+                                PanelColumn {
+                                    key: "layer".to_string(),
+                                    label: "레이어".to_string(),
                                     unit: None,
                                 },
                                 PanelColumn {
@@ -600,6 +627,7 @@ struct PanelRow {
     length_mm: f64,
     cut_length_mm: f64,
     sleeve_count: usize,
+    cross_layer: i32,
     status: String,
     start_finish: String,
     raw_end_finish: String,
@@ -779,6 +807,11 @@ fn collect_panel_rows(doc: &Value) -> Vec<PanelRow> {
                 .unwrap_or(0);
             let sleeve_count = embedded_sleeves.max(legacy_sleeve_counts.get(hid).copied().unwrap_or(0));
 
+            let cross_layer = rec
+                .get("cross_layer")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                .clamp(-10, 10) as i32;
             raw_rows.push(PanelRow {
                 id: hid.clone(),
                 parent_id,
@@ -791,6 +824,7 @@ fn collect_panel_rows(doc: &Value) -> Vec<PanelRow> {
                 length_mm,
                 cut_length_mm,
                 sleeve_count,
+                cross_layer,
                 status,
                 start_finish,
                 raw_end_finish,
@@ -959,6 +993,14 @@ fn push_panel_data(rows: &[PanelRow], selected_hids: &[String]) -> Result<(), Pl
                 path: "/quick/strip_jacket".to_string(),
                 value: UiValue::Flag(sel.strip_jacket),
             });
+            updates.push(UiDatum {
+                path: "/quick/layer_step".to_string(),
+                value: UiValue::Text("유지".to_string()),
+            });
+            updates.push(UiDatum {
+                path: "/quick/boot_step".to_string(),
+                value: UiValue::Text("유지".to_string()),
+            });
         }
         None => {
             updates.push(UiDatum {
@@ -999,6 +1041,14 @@ fn push_panel_data(rows: &[PanelRow], selected_hids: &[String]) -> Result<(), Pl
                 path: "/quick/strip_jacket".to_string(),
                 value: UiValue::Flag(false),
             });
+            updates.push(UiDatum {
+                path: "/quick/layer_step".to_string(),
+                value: UiValue::Text("유지".to_string()),
+            });
+            updates.push(UiDatum {
+                path: "/quick/boot_step".to_string(),
+                value: UiValue::Text("유지".to_string()),
+            });
         }
     }
 
@@ -1034,6 +1084,10 @@ fn push_panel_data(rows: &[PanelRow], selected_hids: &[String]) -> Result<(), Pl
             } else {
                 "-".to_string()
             }),
+        });
+        updates.push(UiDatum {
+            path: format!("{base}/layer"),
+            value: UiValue::Text(format!("L{}", row.cross_layer)),
         });
         updates.push(UiDatum {
             path: format!("{base}/status"),
@@ -1367,6 +1421,42 @@ pub fn execute_panel_entry(entry: &str, params: &str) -> Result<String, PluginEr
             let Some(ref new_val) = ev_val else {
                 return Ok(json!({ "ok": false, "reason": "missing_value" }).to_string());
             };
+            // v1.27.0: 런타임 32개 엔트리 한도 준수를 위해 패널 ↑/↓ 및 ↺/↻ 동작을 panel-quick-edit으로 통합!
+            let path_tail = ev_path.rsplit('/').next().unwrap_or("");
+            if path_tail == "layer_step" {
+                let txt = match new_val { UiValue::Text(s) => s.as_str(), _ => "" };
+                let delta = if txt.contains("↑") || txt == "up" { 1 } else if txt.contains("↓") || txt == "down" { -1 } else { 0 };
+                if delta == 0 {
+                    return Ok(json!({ "ok": true, "mode": "layer_step_noop" }).to_string());
+                }
+                save_selected_hids(&selected);
+                let mut map = crate::harness_mod::load_harness_records();
+                let res = crate::route_edit_mod::shift_harness_layer_and_reorder(&hid, delta, &mut map, false)?;
+                let refreshed_doc = load_storage_doc();
+                let refreshed_rows = collect_panel_rows(&refreshed_doc);
+                let _ = push_panel_data(&refreshed_rows, &selected);
+                return Ok(json!({ "ok": true, "mode": "panel_layer_step", "harness_id": hid, "delta": delta, "result": res }).to_string());
+            }
+            if path_tail == "boot_step" {
+                let txt = match new_val { UiValue::Text(s) => s.as_str(), _ => "" };
+                let delta_deg: f64 = if txt.contains("-90") { -90.0 }
+                    else if txt.contains("+90") { 90.0 }
+                    else if txt.contains("-45") { -45.0 }
+                    else if txt.contains("+45") { 45.0 }
+                    else if txt.contains("-15") { -15.0 }
+                    else if txt.contains("+15") { 15.0 }
+                    else { 0.0 };
+                if delta_deg.abs() < 0.5 {
+                    return Ok(json!({ "ok": true, "mode": "boot_step_noop" }).to_string());
+                }
+                save_selected_hids(&selected);
+                let mut map = crate::harness_mod::load_harness_records();
+                let res = crate::route_edit_mod::rotate_harness_boot_angle(&hid, "auto", delta_deg, &mut map, false)?;
+                let refreshed_doc = load_storage_doc();
+                let refreshed_rows = collect_panel_rows(&refreshed_doc);
+                let _ = push_panel_data(&refreshed_rows, &selected);
+                return Ok(json!({ "ok": true, "mode": "panel_boot_step", "harness_id": hid, "delta_deg": delta_deg, "result": res }).to_string());
+            }
             let edit_payload = build_inline_edit_payload(&hid, &row.raw_rec, &ev_path, new_val)?;
             let edit_reply = crate::harness_mod::execute_harness_entry("edit-harness", &edit_payload.to_string())?;
             save_selected_hids(&selected);
