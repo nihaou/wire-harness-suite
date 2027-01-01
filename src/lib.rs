@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.29.1");
+        assert_eq!(manifest["version"], "1.30.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -16272,5 +16272,70 @@ mod tests {
         let sex = rec["start_exit_dir"].as_array().expect("start_exit_dir");
         let s_ang = sex[1].as_f64().unwrap().atan2(sex[0].as_f64().unwrap()).to_degrees().rem_euclid(360.0);
         assert!((s_ang - 15.0).abs() < 1.0, "JOY start_term_orient='custom' 15° must point 15°, got {s_ang:.2}°");
+        drop(doc);
+
+        // v1.30.0: relative CW/CCW dropdown (-5° start: 15->10, +30° end: 0->30)
+        let (res_rel, _) = host::with_mock_host(
+            {
+                let sd_c2 = saved_doc.clone();
+                let nid2 = Rc::new(std::cell::Cell::new(5200u64));
+                move |cmd, args| {
+                    let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                    match cmd {
+                        "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                        "storage.get" => Ok(sd_c2.borrow().to_string()),
+                        "storage.patch" => {
+                            if let Some(hmap) = v.get("patch").and_then(|p| p.get("harnesses")).and_then(|o| o.as_object()) {
+                                let mut doc = sd_c2.borrow_mut();
+                                for (k, val) in hmap {
+                                    doc["document"]["harnesses"][k] = val.clone();
+                                }
+                            }
+                            Ok(json!({ "ok": true }).to_string())
+                        }
+                        "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                        "sketch.create" | "sketch.create3d" => {
+                            let id = nid2.get(); nid2.set(id + 1);
+                            Ok(json!({ "sketch": id, "id": id }).to_string())
+                        }
+                        "sketch.line" | "sketch.line3d" | "sketch.spline3d" | "sketch.spline3d.control_point" => Ok(json!({ "curves": ["w1"] }).to_string()),
+                        "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                        "solid.pipe" | "solid.extrude" => {
+                            let id = nid2.get(); nid2.set(id + 1);
+                            Ok(json!({ "feature": id, "created_bodies": [v["body_name"]] }).to_string())
+                        }
+                        _ => Ok(json!({ "ok": true }).to_string()),
+                    }
+                }
+            },
+            || {
+                execute_entry(
+                    "edit-harness",
+                    &json!({
+                        "harness_id": "H_Y",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "terminal_finish": "fork_terminal",
+                        "terminal_end_finish": "fork_terminal",
+                        "start_term_orient": "custom",
+                        "start_term_angle_deg": 15.0,
+                        "start_term_rel_step": "-5",
+                        "end_term_orient": "270",
+                        "end_term_angle_deg": 0.0,
+                        "end_term_rel_step": "30",
+                        "obstacle_mode": "ignore_gravity",
+                        "avoid_obstacles": false
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        assert!(res_rel.is_ok(), "edit-harness relative CW/CCW failed: {res_rel:?}");
+        let doc2 = saved_doc.borrow();
+        let rec2 = &doc2["document"]["harnesses"]["H_Y"];
+        assert_eq!(rec2["start_term_angle_deg"], json!(10.0));
+        assert_eq!(rec2["end_term_angle_deg"], json!(30.0));
+        assert_eq!(rec2["start_term_orient"], json!("custom"));
+        assert_eq!(rec2["end_term_orient"], json!("custom"));
     }
 }

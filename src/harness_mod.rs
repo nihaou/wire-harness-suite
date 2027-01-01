@@ -536,6 +536,8 @@ struct EditHarnessParams {
     #[serde(default)]
     start_term_angle_deg: f64,
     #[serde(default)]
+    start_term_rel_step: String,
+    #[serde(default)]
     start_flip_face: bool,
     #[serde(default)]
     end_mount_face: Vec<Value>,
@@ -549,6 +551,8 @@ struct EditHarnessParams {
     twin_polarized_no_jacket: bool,
     #[serde(default)]
     end_term_angle_deg: f64,
+    #[serde(default)]
+    end_term_rel_step: String,
     #[serde(default)]
     end_flip_face: bool,
     #[serde(default = "default_true")]
@@ -14376,16 +14380,29 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     let old_e_flip = old_rec.get("end_flip_face").and_then(|v| v.as_bool()).unwrap_or(false);
     let old_s_orient = old_rec.get("start_term_orient").and_then(|v| v.as_str()).unwrap_or("auto");
     let old_e_orient = old_rec.get("end_term_orient").and_then(|v| v.as_str()).unwrap_or("auto");
+    // v1.30.0: 현재 각도 기준 시계(음수)/반시계(양수) 상대 회전 드롭다운(±5/15/30/45/90°) 지원!
+    let rel_s_deg: f64 = p.start_term_rel_step.trim().parse::<f64>().unwrap_or(0.0);
+    let rel_e_deg: f64 = p.end_term_rel_step.trim().parse::<f64>().unwrap_or(0.0);
+    let eff_s_angle_deg: f64 = if rel_s_deg.abs() > 0.1 {
+        ((p.start_term_angle_deg + rel_s_deg).rem_euclid(360.0) * 10.0).round() / 10.0
+    } else {
+        p.start_term_angle_deg
+    };
+    let eff_e_angle_deg: f64 = if rel_e_deg.abs() > 0.1 {
+        ((p.end_term_angle_deg + rel_e_deg).rem_euclid(360.0) * 10.0).round() / 10.0
+    } else {
+        p.end_term_angle_deg
+    };
     // v1.27.3: auto_adjust_terminal_angle_away_from_obstacles보다 먼저 custom 승격 판정!
-    let eff_s_orient_vg: &str = if (p.start_term_angle_deg - old_s_angle_deg).abs() > 0.1
-        && p.start_term_orient == old_s_orient
+    let eff_s_orient_vg: &str = if rel_s_deg.abs() > 0.1
+        || ((eff_s_angle_deg - old_s_angle_deg).abs() > 0.1 && p.start_term_orient == old_s_orient)
     {
         "custom"
     } else {
         p.start_term_orient.as_str()
     };
-    let eff_e_orient_vg: &str = if (p.end_term_angle_deg - old_e_angle_deg).abs() > 0.1
-        && p.end_term_orient == old_e_orient
+    let eff_e_orient_vg: &str = if rel_e_deg.abs() > 0.1
+        || ((eff_e_angle_deg - old_e_angle_deg).abs() > 0.1 && p.end_term_orient == old_e_orient)
     {
         "custom"
     } else {
@@ -14421,8 +14438,14 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         vec_norm(vec_add(vec_scale(u0, rad.cos()), vec_scale(v0, rad.sin())))
     };
     let old_s_tgt = resolve_orient_target_deg(old_s_orient, old_s_angle_deg);
-    let new_s_tgt = resolve_orient_target_deg(eff_s_orient_vg, p.start_term_angle_deg);
-    if let Some(nd) = new_s_tgt {
+    let new_s_tgt = resolve_orient_target_deg(eff_s_orient_vg, eff_s_angle_deg);
+    if rel_s_deg.abs() > 0.1 {
+        let nf = old_rec.get("start_face_normal").and_then(parse_vec3).and_then(vec_norm).unwrap_or([0.0, 0.0, 1.0]);
+        let spin_ax = if nf[2].abs() >= 0.85 && nf[2] < 0.0 { vec_scale(nf, -1.0) } else { nf };
+        if let Some(ex) = saved_start_exit_pre.or_else(|| abs_dir_from_deg(nf, p.start_term_angle_deg)) {
+            saved_start_exit_pre = vec_norm(rotate_vec_around_unit_axis(ex, spin_ax, rel_s_deg));
+        }
+    } else if let Some(nd) = new_s_tgt {
         let changed = old_s_tgt.map(|od| (od - nd).abs() > 0.05).unwrap_or(true)
             || eff_s_orient_vg != old_s_orient;
         if changed {
@@ -14436,8 +14459,19 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         }
     }
     let old_e_tgt = resolve_orient_target_deg(old_e_orient, old_e_angle_deg);
-    let new_e_tgt = resolve_orient_target_deg(eff_e_orient_vg, p.end_term_angle_deg);
-    if let Some(nd) = new_e_tgt {
+    let new_e_tgt = resolve_orient_target_deg(eff_e_orient_vg, eff_e_angle_deg);
+    if rel_e_deg.abs() > 0.1 {
+        let nf = old_rec.get("end_face_normal").and_then(parse_vec3).and_then(vec_norm).unwrap_or([0.0, 0.0, 1.0]);
+        let s_nf_ref = old_rec.get("start_face_normal").and_then(parse_vec3).and_then(vec_norm).unwrap_or([0.0, 0.0, 1.0]);
+        let spin_ax = if (nf[2].abs() >= 0.85 && nf[2] < 0.0) || vec_dot(nf, s_nf_ref) < -0.1 {
+            vec_scale(nf, -1.0)
+        } else {
+            nf
+        };
+        if let Some(ex) = saved_end_exit_pre.or_else(|| abs_dir_from_deg(nf, p.end_term_angle_deg)) {
+            saved_end_exit_pre = vec_norm(rotate_vec_around_unit_axis(ex, spin_ax, rel_e_deg));
+        }
+    } else if let Some(nd) = new_e_tgt {
         let changed = old_e_tgt.map(|od| (od - nd).abs() > 0.05).unwrap_or(true)
             || eff_e_orient_vg != old_e_orient;
         if changed {
@@ -14665,14 +14699,16 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
             || old_s_orient != p.start_term_orient
             || old_s_gender != p.start_conn_gender
             || (p.vg_shell_size != "auto" && p.vg_shell_size != old_s_shell)
-            || (p.start_term_angle_deg - old_s_angle_deg).abs() > 0.1
+            || (eff_s_angle_deg - old_s_angle_deg).abs() > 0.1
+            || rel_s_deg.abs() > 0.1
             || p.start_flip_face != old_s_flip);
     let need_vg_rebuild_e = is_vg95234_finish(new_e_fin_eff)
         && (old_e_fin_eff != new_e_fin_eff
             || old_e_orient != p.end_term_orient
             || old_e_gender != p.end_conn_gender
             || (p.vg_shell_size != "auto" && p.vg_shell_size != old_e_shell)
-            || (p.end_term_angle_deg - old_e_angle_deg).abs() > 0.1
+            || (eff_e_angle_deg - old_e_angle_deg).abs() > 0.1
+            || rel_e_deg.abs() > 0.1
             || p.end_flip_face != old_e_flip);
     let mut rebuilt_vg_s: Option<HarnessEndVgOutput> = None;
     let mut rebuilt_vg_e: Option<HarnessEndVgOutput> = None;
@@ -14701,7 +14737,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                 bundle_od,
                 p.wire_count,
                 eff_s_orient_vg,
-                p.start_term_angle_deg,
+                eff_s_angle_deg,
                 90.0,
                 p.hide_helper_sketches,
                 in_preview,
@@ -14713,7 +14749,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                 Level::Info,
                 &format!(
                     "[Harness-Edit] 시작단 VG95234 부트 방향·각도 재생성: orient={}, angle={:+.0}°",
-                    eff_s_orient_vg, p.start_term_angle_deg
+                    eff_s_orient_vg, eff_s_angle_deg
                 ),
             );
         }
@@ -14738,7 +14774,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                 bundle_od,
                 p.wire_count,
                 eff_e_orient_vg,
-                p.end_term_angle_deg,
+                eff_e_angle_deg,
                 90.0,
                 p.hide_helper_sketches,
                 in_preview,
@@ -14750,7 +14786,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                 Level::Info,
                 &format!(
                     "[Harness-Edit] 끝단 VG95234 부트 방향·각도 재생성: orient={}, angle={:+.0}°",
-                    eff_e_orient_vg, p.end_term_angle_deg
+                    eff_e_orient_vg, eff_e_angle_deg
                 ),
             );
         }
@@ -15148,6 +15184,20 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
             if !edit_selected_obstacles.is_empty() {
                 edit_obstacle_bodies_used = bodies_used;
             }
+            // v1.30.0: 중력 안착/보스 우회 후에도 최소 곡률 반경(req_r_mm)을 재라운딩해 급꺾임 제거!
+            if p.auto_bend_radius && req_r_mm > 0.5 && pts.len() >= 5 {
+                let mut prot: HashSet<usize> = HashSet::new();
+                prot.insert(0);
+                prot.insert(1);
+                let pn = pts.len();
+                prot.insert(pn - 1);
+                prot.insert(pn - 2);
+                let (rpts, rcnt, _) = round_interior_corners_for_bend_radius(&pts, req_r_mm, &prot);
+                if rcnt > 0 {
+                    pts = dedup_preserve_endpoints(&rpts, 0.5);
+                    is_control_spline = pts.len() >= 3;
+                }
+            }
         } else {
             // v1.3.0: 단순 우회(avoid_only) 모드에서 기존 중력 밀착 잔재가 남지 않도록 원본 핵심 경유점에서 재계산!
             if old_obs_mode == "gravity_flush" && p.obstacle_mode == "avoid_only" && !rerounded_for_bend {
@@ -15185,7 +15235,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
             }
             if hits > 0 && pts.len() >= 3 {
                 is_control_spline = true;
-                if saved_auto_bend && req_r_mm > 0.5 {
+                if p.auto_bend_radius && req_r_mm > 0.5 {
                     let empty_prot: HashSet<usize> = HashSet::new();
                     let (rpts, rcnt, _) = round_interior_corners_for_bend_radius(&pts, req_r_mm, &empty_prot);
                     if rcnt > 0 {
@@ -15337,8 +15387,8 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     let _edit_state_guard = ActiveBuildStateGuard::enter(
         &p.start_conn_gender,
         &p.end_conn_gender,
-        p.start_term_angle_deg,
-        p.end_term_angle_deg,
+        eff_s_angle_deg,
+        eff_e_angle_deg,
         p.twin_polarized_no_jacket && !has_military_edit,
     );
 
@@ -15860,8 +15910,8 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "mil_start_part": crate::specs::format_military_part_code(&p.terminal_finish, &p.start_conn_gender, bundle_od, p.wire_count),
         "mil_end_part": crate::specs::format_military_part_code(new_e_fin_eff, &p.end_conn_gender, bundle_od, p.wire_count),
         "twin_polarized_built": is_twin_final_edit,
-        "start_term_angle_deg": p.start_term_angle_deg,
-        "end_term_angle_deg": p.end_term_angle_deg,
+        "start_term_angle_deg": eff_s_angle_deg,
+        "end_term_angle_deg": eff_e_angle_deg,
         "start_flip_face": p.start_flip_face,
         "end_flip_face": p.end_flip_face,
         "auto_bend_radius": p.auto_bend_radius,
