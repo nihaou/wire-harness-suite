@@ -158,7 +158,11 @@ pub(crate) fn build_per_core_finishes(
     spec_str: &str,
 ) -> Vec<String> {
     let n = count.max(1);
-    let base = if crate::specs::is_vg95234_finish(default_finish) {
+    let base = if default_finish.starts_with("conn_")
+        || crate::specs::is_vg95234_finish(default_finish)
+        || crate::specs::is_military_connector_finish(default_finish)
+        || crate::specs::is_builtin_connector_finish(default_finish)
+    {
         "none"
     } else {
         default_finish

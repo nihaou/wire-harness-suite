@@ -1110,6 +1110,64 @@ fn collect_panel_rows(doc: &Value) -> Vec<PanelRow> {
         }
     }
 
+    // v1.34.0: polarity_harnesses(극성 분리 배선·추가 분기 가닥)도 관리 패널에 표시
+    if let Some(pols) = doc.get("polarity_harnesses").and_then(|v| v.as_object()) {
+        for (hid, rec) in pols {
+            if raw_rows.iter().any(|r| r.id == *hid) {
+                continue;
+            }
+            let is_split = rec.get("plus").is_some() || rec.get("minus").is_some();
+            let j_od = rec.get("jacket_od_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let c_od = rec.get("core_od_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let od = if j_od > 0.05 { j_od } else { c_od };
+            let spec_label = if is_split {
+                format!("극성분리(+/-) (Ø{od:.1})")
+            } else {
+                format!("분기심선 (Ø{c_od:.1})")
+            };
+            let p_len = rec.pointer("/plus/length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let m_len = rec.pointer("/minus/length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let direct_len = rec.get("measured_length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let length_mm = if p_len + m_len > 0.0 { p_len.max(m_len) } else { direct_len };
+            let cut_length_mm = if p_len + m_len > 0.0 { p_len + m_len } else { length_mm };
+            let mut bodies: Vec<String> = Vec::new();
+            if let Some(arr) = rec.get("all_bodies").and_then(|v| v.as_array()) {
+                for b in arr.iter().filter_map(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    if !bodies.iter().any(|x| x == b) {
+                        bodies.push(b.to_string());
+                    }
+                }
+            }
+            let parent_id = rec
+                .get("parent_harness_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != hid.as_str())
+                .map(String::from);
+            raw_rows.push(PanelRow {
+                id: hid.clone(),
+                parent_id,
+                indent: 0,
+                wire_spec: "polarity_split".to_string(),
+                wire_count: if is_split { 2 } else { 1 },
+                jacket_color: "auto".to_string(),
+                strip_jacket: is_split,
+                spec_label,
+                length_mm,
+                cut_length_mm,
+                sleeve_count: 0,
+                cross_layer: 0,
+                status: if is_split { "극성".to_string() } else { "추가심".to_string() },
+                start_finish: "none".to_string(),
+                raw_end_finish: "none".to_string(),
+                end_finish: "none".to_string(),
+                has_pending_drag: false,
+                bodies,
+                raw_rec: rec.clone(),
+            });
+        }
+    }
+
     // Order into a clean hierarchical parent -> children tree with SolidCraft 0.76.0 `indent` (0..=8)
     raw_rows.sort_by(|a, b| natural_sort_key(&a.id).cmp(&natural_sort_key(&b.id)));
     let id_set: HashSet<String> = raw_rows.iter().map(|r| r.id.clone()).collect();

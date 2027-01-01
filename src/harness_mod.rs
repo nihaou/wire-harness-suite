@@ -6717,7 +6717,7 @@ pub(crate) fn extract_obstacle_body_names(picks: &[Value], exclude: &HashSet<&st
         if let Some(bn) = bname {
             if !exclude.contains(bn) && !out.iter().any(|x| x == bn) {
                 out.push(bn.to_string());
-                if out.len() >= 16 {
+                if out.len() >= 8 {
                     break;
                 }
             }
@@ -7037,7 +7037,7 @@ pub(crate) fn avoid_scene_obstacles(
                 }) {
                     if !obstacle_bodies.iter().any(|x| x == bn) {
                         obstacle_bodies.push(bn.to_string());
-                        if obstacle_bodies.len() >= 12 {
+                        if obstacle_bodies.len() >= 8 {
                             break;
                         }
                     }
@@ -10002,7 +10002,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         Vec::new()
     };
 
-    let do_strip = effective_strip_flag && (eff_strip_s > 0.2 || eff_strip_e > 0.2);
+    let do_strip = !twin_bare_auto && effective_strip_flag && (eff_strip_s > 0.2 || eff_strip_e > 0.2);
     let term_opts = TerminalOptions {
         start_finish: eff_start_fin_for_strip,
         end_finish: eff_end_fin_for_strip,
@@ -10126,12 +10126,14 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             None
         }
     });
-    if let Some(jhex) = jhex_opt {
-        let tgt_b = built
-            .jacket_body
-            .as_deref()
-            .unwrap_or(built.primary_body.as_str());
-        let _ = run_cmd("appearance.assign", json!({ "bodies": [tgt_b], "color": jhex }));
+    if !is_twin_built {
+        if let Some(jhex) = jhex_opt {
+            let tgt_b = built
+                .jacket_body
+                .as_deref()
+                .unwrap_or(built.primary_body.as_str());
+            let _ = run_cmd("appearance.assign", json!({ "bodies": [tgt_b], "color": jhex }));
+        }
     }
 
     let created_component_id = comp_scope.component_id.clone();
@@ -10184,6 +10186,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         "start_core_bodies": built.start_core_bodies,
         "end_core_bodies": built.end_core_bodies,
         "terminal_bodies": built.terminal_bodies,
+        "clamps": built.clamps,
         "all_bodies": built.all_bodies,
         "bundle_od_mm": bundle_od,
         "single_core_od_mm": single_core_od,
@@ -10878,7 +10881,11 @@ fn route_harness(p: &HarnessParams) -> Result<String, PluginError> {
         &p.terminal_end_finish,
         &p.ring_bolt_size,
     );
-    let do_strip = p.strip_jacket && (eff_strip_s > 0.2 || eff_strip_e > 0.2);
+    let twin_bare_route = p.twin_polarized_no_jacket
+        && !has_military_route
+        && (crate::specs::is_twin_power_connector_finish(&p.terminal_finish)
+            || crate::specs::is_twin_power_connector_finish(resolve_effective_end_finish(&p.terminal_finish, &p.terminal_end_finish)));
+    let do_strip = !twin_bare_route && p.strip_jacket && (eff_strip_s > 0.2 || eff_strip_e > 0.2);
 
     match route_input {
         RoutePathInput::BodyEdges { body, edge_items } => {
@@ -11073,6 +11080,7 @@ fn route_harness(p: &HarnessParams) -> Result<String, PluginError> {
                         "start_conn_gender": p.start_conn_gender,
                         "end_conn_gender": p.end_conn_gender,
                         "twin_polarized_no_jacket": p.twin_polarized_no_jacket,
+                        "twin_polarized_built": built.jacket_body.is_none() && built.all_bodies.iter().any(|b| b.ends_with("_Pos_Red")),
                         "jacket_color": p.jacket_color,
                         "start_term_angle_deg": p.start_term_angle_deg,
                         "end_term_angle_deg": p.end_term_angle_deg,
@@ -11382,6 +11390,7 @@ fn route_harness(p: &HarnessParams) -> Result<String, PluginError> {
                         "start_conn_gender": p.start_conn_gender,
                         "end_conn_gender": p.end_conn_gender,
                         "twin_polarized_no_jacket": p.twin_polarized_no_jacket,
+                        "twin_polarized_built": built.jacket_body.is_none() && built.all_bodies.iter().any(|b| b.ends_with("_Pos_Red")),
                         "jacket_color": p.jacket_color,
                         "start_term_angle_deg": p.start_term_angle_deg,
                         "end_term_angle_deg": p.end_term_angle_deg,
@@ -13609,14 +13618,56 @@ fn build_inspect_card(hid: &str, rec: &Value, is_pol: bool) -> Value {
     } else {
         format_harness_summary(hid, rec)
     };
-    let spec = rec.get("wire_spec").and_then(|v| v.as_str()).unwrap_or("custom");
-    let spec_lbl = find_wire_resolved(spec)
-        .map(|w| w.label)
-        .unwrap_or_else(|| spec.to_string());
-    let cnt = rec.get("wire_count").and_then(|v| v.as_u64()).unwrap_or(1);
-    let od = rec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let len = rec.get("measured_length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let cut = rec.get("estimated_cut_length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let spec = if is_pol {
+        rec.get("wire_spec")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("polarity_split")
+    } else {
+        rec.get("wire_spec").and_then(|v| v.as_str()).unwrap_or("custom")
+    };
+    let spec_lbl = if is_pol {
+        let j_od = rec.get("jacket_od_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let c_od = rec.get("core_od_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if rec.get("plus").is_some() || rec.get("minus").is_some() {
+            format!("극성분리(+/-) Ø{j_od:.1}/Ø{c_od:.1}")
+        } else {
+            format!("분기심선 Ø{c_od:.1}")
+        }
+    } else {
+        find_wire_resolved(spec)
+            .map(|w| w.label)
+            .unwrap_or_else(|| spec.to_string())
+    };
+    let cnt = if is_pol {
+        if rec.get("plus").is_some() && rec.get("minus").is_some() { 2 } else { 1 }
+    } else {
+        rec.get("wire_count").and_then(|v| v.as_u64()).unwrap_or(1)
+    };
+    let od = if is_pol {
+        rec.get("jacket_od_mm")
+            .or_else(|| rec.get("core_od_mm"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+    } else {
+        rec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(0.0)
+    };
+    let len = if is_pol {
+        let p_len = rec.pointer("/plus/length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let m_len = rec.pointer("/minus/length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let direct = rec.get("measured_length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if p_len + m_len > 0.0 { p_len.max(m_len) } else { direct }
+    } else {
+        rec.get("measured_length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0)
+    };
+    let cut = if is_pol {
+        let p_len = rec.pointer("/plus/length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let m_len = rec.pointer("/minus/length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let direct = rec.get("estimated_cut_length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if p_len + m_len > 0.0 { p_len + m_len } else if direct > 0.0 { direct } else { len }
+    } else {
+        rec.get("estimated_cut_length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0)
+    };
     let strip_on = rec.get("strip_jacket").and_then(|v| v.as_bool()).unwrap_or(false);
     let strip_txt = if strip_on {
         let ss = rec.get("strip_start_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -13823,6 +13874,26 @@ fn cleanup_orphan_marker_spheres(
     sweep_temp_markers: bool,
     doc_snap: Option<&Value>,
 ) -> (usize, Vec<String>) {
+    cleanup_orphan_marker_spheres_ex(
+        deleted_ids,
+        remaining_ids,
+        saved_marker_bodies,
+        saved_marker_features,
+        sweep_temp_markers,
+        sweep_temp_markers,
+        doc_snap,
+    )
+}
+
+fn cleanup_orphan_marker_spheres_ex(
+    deleted_ids: &[String],
+    remaining_ids: &HashSet<String>,
+    saved_marker_bodies: &[String],
+    saved_marker_features: &[u64],
+    sweep_temp_markers: bool,
+    sweep_harness_prefixes: bool,
+    doc_snap: Option<&Value>,
+) -> (usize, Vec<String>) {
     let mut del_feats: Vec<u64> = Vec::new();
     let mut del_bodies: Vec<String> = Vec::new();
     for &f in saved_marker_features {
@@ -13869,8 +13940,9 @@ fn cleanup_orphan_marker_spheres(
                 || nm.starts_with("WH_EditPt")
                 || nm == "WH_DelPt"
                 || nm.starts_with("WH_DelPt_")
-                || is_numbered_plugin_prefix(nm, "Harness3D_R")
-                || is_numbered_plugin_prefix(nm, "Harness_R")
+                || (sweep_harness_prefixes
+                    && (is_numbered_plugin_prefix(nm, "Harness3D_R")
+                        || is_numbered_plugin_prefix(nm, "Harness_R")))
                 || nm.contains("_TermMk")
                 || nm.contains("_GuideMk")
                 || nm.contains("_MateMk")
@@ -14138,12 +14210,28 @@ fn delete_harness_entry(p: &DeleteHarnessParams) -> Result<String, PluginError> 
                 if let Some(arr) = drec.get("drc_marker_features").and_then(|v| v.as_array()) {
                     for f in arr.iter().filter_map(|x| x.as_u64()) { saved_mf.push(f); }
                 }
+                let del_sketch_safe = if p.delete_source_sketch {
+                    let sk_id = drec.get("sketch").and_then(|v| v.as_u64());
+                    let shared = sk_id.is_some_and(|sid| {
+                        hmap_before.iter().any(|(oid, orec)| {
+                            !ids_to_delete.contains(oid)
+                                && (orec.get("sketch").and_then(|v| v.as_u64()) == Some(sid)
+                                    || orec
+                                        .get("owned_sketches")
+                                        .and_then(|a| a.as_array())
+                                        .is_some_and(|a| a.iter().any(|x| x.as_u64() == Some(sid))))
+                        })
+                    });
+                    !shared
+                } else {
+                    false
+                };
                 let (da, fc, rb) = cleanup_old_harness_ex(
                     drec,
                     u64::MAX,
                     &empty_bodies,
                     &empty_feats,
-                    p.delete_source_sketch,
+                    del_sketch_safe,
                     doc_snap.as_ref(),
                 );
                 deleted_any |= da;
@@ -14181,12 +14269,13 @@ fn delete_harness_entry(p: &DeleteHarnessParams) -> Result<String, PluginError> 
         .filter(|id| !del_set_mk.contains(id.as_str()))
         .cloned()
         .collect();
-    let (mk_feats, mk_bodies) = cleanup_orphan_marker_spheres(
+    let (mk_feats, mk_bodies) = cleanup_orphan_marker_spheres_ex(
         &ids_to_delete,
         &remaining_ids,
         &saved_mb,
         &saved_mf,
         remaining_ids.is_empty(),
+        remaining_ids.is_empty() && p.delete_source_sketch,
         None,
     );
     feat_cnt += mk_feats;
@@ -14202,6 +14291,28 @@ fn delete_harness_entry(p: &DeleteHarnessParams) -> Result<String, PluginError> 
             let patch = json!({ "polarity_harnesses": { (hid.as_str()): null } });
             let _ = run_cmd("storage.patch", json!({ "patch": patch }));
         } else {
+            // 삭제 대상에 속한 독립 컴포넌트(own_component)가 더 이상 다른 하네스에서 쓰이지 않으면 함께 정리
+            let del_set_cmp: HashSet<&str> = ids_to_delete.iter().map(String::as_str).collect();
+            let mut comps_to_del: Vec<String> = Vec::new();
+            for did in &ids_to_delete {
+                if let Some(cid) = hmap_before
+                    .get(did)
+                    .and_then(|r| r.get("component_id"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    let still_used = hmap_before.iter().any(|(oid, orec)| {
+                        !del_set_cmp.contains(oid.as_str())
+                            && orec.get("component_id").and_then(|v| v.as_str()) == Some(cid)
+                    });
+                    if !still_used && !comps_to_del.iter().any(|x| x == cid) {
+                        comps_to_del.push(cid.to_string());
+                    }
+                }
+            }
+            for cid in comps_to_del {
+                let _ = run_cmd("component.delete", json!({ "component": cid }));
+            }
             let del_set: HashSet<&str> = ids_to_delete.iter().map(String::as_str).collect();
             let mut h_patch = serde_json::Map::new();
             for did in &ids_to_delete {
@@ -15497,7 +15608,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         &p.terminal_end_finish,
         &p.ring_bolt_size,
     );
-    let do_strip = p.strip_jacket && (eff_strip_s > 0.2 || eff_strip_e > 0.2);
+    let do_strip = !twin_bare_edit && p.strip_jacket && (eff_strip_s > 0.2 || eff_strip_e > 0.2);
     let mut path_sketch: Value = json!(null);
     let saved_start_nf = resolved_s_nf;
     let saved_end_nf = resolved_e_nf;
@@ -15824,12 +15935,16 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
             None
         }
     });
-    if let Some(jhex) = eff_jhex_opt {
-        let tgt_b = built
-            .jacket_body
-            .as_deref()
-            .unwrap_or(built.primary_body.as_str());
-        let _ = run_cmd("appearance.assign", json!({ "bodies": [tgt_b], "color": jhex }));
+    let is_twin_edit_color = built.jacket_body.is_none()
+        && built.all_bodies.iter().any(|bn| bn.ends_with("_Pos_Red"));
+    if !is_twin_edit_color {
+        if let Some(jhex) = eff_jhex_opt {
+            let tgt_b = built
+                .jacket_body
+                .as_deref()
+                .unwrap_or(built.primary_body.as_str());
+            let _ = run_cmd("appearance.assign", json!({ "bodies": [tgt_b], "color": jhex }));
+        }
     }
 
     // 기존 보호 피복/슬리브가 있었다면 새 규격(외경)·경로에 맞춰 자동 재생성 (기존 삭제 시 피복 유실 방지)
@@ -16006,6 +16121,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "start_core_bodies": built.start_core_bodies,
         "end_core_bodies": built.end_core_bodies,
         "terminal_bodies": built.terminal_bodies,
+        "clamps": built.clamps,
         "all_bodies": built.all_bodies,
         "sizing_mode": p.sizing_mode,
         "wire_spec": p.wire_spec,
@@ -16079,7 +16195,6 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "end_term_angle_deg": eff_e_angle_deg,
         "start_flip_face": p.start_flip_face,
         "end_flip_face": p.end_flip_face,
-        "auto_bend_radius": p.auto_bend_radius,
         "vg95234_start_shell": final_vg_s_shell,
         "vg95234_end_shell": final_vg_e_shell,
         "vg_shell_size": p.vg_shell_size,
@@ -16114,6 +16229,19 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "signal_name": old_rec.get("signal_name").cloned().unwrap_or(Value::Null),
         "branches": old_rec.get("branches").cloned().unwrap_or_else(|| json!([])),
         "sleeves": new_sleeves,
+        "is_splice": old_rec.get("is_splice").cloned().unwrap_or(Value::Null),
+        "splice_label": old_rec.get("splice_label").cloned().unwrap_or(Value::Null),
+        "y_boot_body": old_rec.get("y_boot_body").cloned().unwrap_or(Value::Null),
+        "merged_from": old_rec.get("merged_from").cloned().unwrap_or(Value::Null),
+        "start_core_targets": old_rec.get("start_core_targets").cloned().unwrap_or(Value::Null),
+        "end_core_targets": old_rec.get("end_core_targets").cloned().unwrap_or(Value::Null),
+        "drc_marker_bodies": old_rec.get("drc_marker_bodies").cloned().unwrap_or(Value::Null),
+        "drc_marker_features": old_rec.get("drc_marker_features").cloned().unwrap_or(Value::Null),
+        "drc_tinted_body": if eff_jacket_color != old_rec.get("jacket_color").and_then(|v| v.as_str()).unwrap_or("auto") {
+            json!("")
+        } else {
+            old_rec.get("drc_tinted_body").cloned().unwrap_or(Value::Null)
+        },
         "measured_length_mm": measured_len,
         "estimated_cut_length_mm": cut_len,
         "overall_status": overall_status
@@ -16160,6 +16288,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "start_core_bodies": built.start_core_bodies,
         "end_core_bodies": built.end_core_bodies,
         "terminal_bodies": built.terminal_bodies,
+        "clamps": built.clamps,
         "all_bodies": built.all_bodies,
         "clamps": built.clamps,
         "old_body": old_body,

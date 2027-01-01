@@ -4031,8 +4031,9 @@ pub(crate) fn execute_branch_harness(params: &str) -> Result<String, PluginError
     branch_pts.push(last_dest_pt);
     branch_pts = dedup_preserve_endpoints(&branch_pts, 0.5);
 
-    let end_is_vg = is_vg95234_finish(&p.terminal_finish);
-    let eff_end_fin_for_strip = if end_is_vg { "none" } else { p.terminal_finish.as_str() };
+    let eff_br_end_fin = crate::specs::resolve_effective_end_finish(&p.terminal_finish, &p.terminal_end_finish);
+    let end_is_vg = is_vg95234_finish(eff_br_end_fin);
+    let eff_end_fin_for_strip = if end_is_vg { "none" } else { eff_br_end_fin };
     let (_, mut eff_strip_end) = resolve_eff_strip_lens(
         p.strip_end && !is_single_core,
         p.auto_strip_length,
@@ -4048,13 +4049,18 @@ pub(crate) fn execute_branch_harness(params: &str) -> Result<String, PluginError
         eff_strip_end = 0.0;
     }
 
+    let eff_br_orient = if p.end_term_orient.trim().is_empty() {
+        p.terminal_orient.as_str()
+    } else {
+        p.end_term_orient.as_str()
+    };
     let branch_term_opts = TerminalOptions {
         start_finish: "none",
         end_finish: eff_end_fin_for_strip,
         length_mm: p.terminal_length_mm,
         area_sq,
         bolt_size: &p.ring_bolt_size,
-        orient: &p.terminal_orient,
+        orient: eff_br_orient,
         anchor: &p.terminal_anchor,
         start_face_normal: None,
         end_face_normal: end_mount.face_normal,
@@ -4069,6 +4075,15 @@ pub(crate) fn execute_branch_harness(params: &str) -> Result<String, PluginError
     };
 
     let (core_color_tag, core_color_hex) = resolve_branch_core_color(&p.core_color, used_cores as usize);
+    let br_has_mil = crate::specs::is_military_connector_finish(&p.terminal_finish)
+        || crate::specs::is_military_connector_finish(eff_br_end_fin);
+    let _br_state_guard = crate::harness_mod::ActiveBuildStateGuard::enter(
+        &p.start_conn_gender,
+        &p.end_conn_gender,
+        p.start_term_angle_deg,
+        p.end_term_angle_deg,
+        p.twin_polarized_no_jacket && !br_has_mil,
+    );
     let do_strip_branch = !is_single_core && p.strip_end && eff_strip_end > 0.2;
     let mut built = if do_strip_branch {
         build_stripped_from_points(
@@ -4101,15 +4116,6 @@ pub(crate) fn execute_branch_harness(params: &str) -> Result<String, PluginError
         } else {
             format!("Harness_R{run_id}_{tag}_Sub")
         };
-        let br_has_mil = crate::specs::is_military_connector_finish(&p.terminal_finish)
-            || crate::specs::is_military_connector_finish(&p.terminal_end_finish);
-        let _br_state_guard = crate::harness_mod::ActiveBuildStateGuard::enter(
-            &p.start_conn_gender,
-            &p.end_conn_gender,
-            p.start_term_angle_deg,
-            p.end_term_angle_deg,
-            p.twin_polarized_no_jacket && !br_has_mil,
-        );
         let b = build_nonstripped_cable_with_terminals(
             None,
             &branch_pts,
@@ -4375,9 +4381,11 @@ pub(crate) fn execute_branch_harness(params: &str) -> Result<String, PluginError
         "twin_polarized_no_jacket": p.twin_polarized_no_jacket,
         "jacket_color": p.jacket_color,
         "start_term_angle_deg": p.start_term_angle_deg,
-        "mil_end_part": crate::specs::format_military_part_code(&p.terminal_finish, &p.end_conn_gender, branch_od, p.wire_count),
+        "end_term_angle_deg": p.end_term_angle_deg,
+        "end_term_orient": eff_br_orient,
+        "mil_end_part": crate::specs::format_military_part_code(eff_br_end_fin, &p.end_conn_gender, branch_od, p.wire_count),
         "terminal_finish": "none",
-        "terminal_end_finish": p.terminal_finish,
+        "terminal_end_finish": eff_br_end_fin,
         "ring_bolt_size": p.ring_bolt_size,
         "terminal_orient": p.terminal_orient,
         "terminal_anchor": p.terminal_anchor,

@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use crate::harness_mod::{
     extract_scalar_sketch_ref, group_harness_bodies, group_harness_timeline,
     hide_sketches_in_browser, log_msg, mm_expr, push_unique_u64, push_unique_val, run_cmd,
-    vec_add, vec_scale, vec_sub,
+    vec_add, vec_dot, vec_scale, vec_sub,
 };
 use crate::host::{Level, PluginError};
 use crate::vg95234_mod::{save_clip_guide_pub, save_port_pub};
@@ -327,7 +327,9 @@ pub(crate) fn build_deutsch_dt_hardware(
         let seal_len = 5.5;
         let main_len = total_len - seal_len;
 
-        // 1) 열가소성 하우징 본체 (+dir_w 방향)
+        let sign = if vec_dot(dir_w, w) < 0.0 { -1.0 } else { 1.0 };
+
+        // 1) 열가소성 하우징 본체 (dir_w 방향 — 리셉터클 페어 시 -w로 일치 돌출)
         let b_main = extrude_rect_block(
             &format!("DT_{cid}_BodySk"),
             &format!("DeutschDT_{cid}_Body"),
@@ -336,7 +338,7 @@ pub(crate) fn build_deutsch_dt_hardware(
             v,
             spec.width,
             spec.height,
-            main_len,
+            sign * main_len,
             body_col,
             &mut bodies,
             &mut sketches,
@@ -352,7 +354,7 @@ pub(crate) fn build_deutsch_dt_hardware(
             v,
             spec.width * 0.72,
             spec.height * 0.72,
-            3.5,
+            sign * 3.5,
             seal_col,
             &mut bodies,
             &mut sketches,
@@ -368,7 +370,7 @@ pub(crate) fn build_deutsch_dt_hardware(
             v,
             spec.width * 0.86,
             spec.height * 0.84,
-            seal_len,
+            sign * seal_len,
             "#ea580c",
             &mut bodies,
             &mut sketches,
@@ -387,7 +389,7 @@ pub(crate) fn build_deutsch_dt_hardware(
             v,
             (spec.width * 0.42).clamp(6.0, 14.0),
             2.8,
-            12.0,
+            sign * 12.0,
             body_col,
             &mut bodies,
             &mut sketches,

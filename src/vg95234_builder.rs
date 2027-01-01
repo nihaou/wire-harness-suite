@@ -1791,7 +1791,7 @@ pub(crate) fn build_vg95234_for_harness_end(
             for f in arr.iter().filter_map(|x| x.as_u64()) { push_unique_u64(&mut owned_features, f); }
         }
         (p_id, plug.port_pt, plug.port_dir)
-    } else if vg_conn_kind == "receptacle_wall" {
+    } else if vg_conn_kind == "receptacle_wall" || vg_conn_kind == "receptacle" {
         let recp = build_receptacle(
             &cid, spec, true, is_angle90, boot_clock_deg, bend_deg,
             origin, u, v, w, pin_cnt, 7, true, "olive_drab", 25.0,

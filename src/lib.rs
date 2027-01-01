@@ -164,7 +164,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.33.1");
+        assert_eq!(manifest["version"], "1.34.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -16629,6 +16629,147 @@ mod tests {
             },
         );
         res.expect("v1.32.0 drag sync obstacle & cross-layer lift test must pass");
+    }
+
+    #[test]
+    fn test_v1340_p0_fixes_dt_pair_vg_receptacle_per_core_conn_and_polarity_panel() {
+        // 1) build_per_core_finishes must suppress multi-core connector duplication per core
+        let xt_fins = strip_engine::build_per_core_finishes(true, 16, "conn_xt60", "same", "");
+        assert!(xt_fins.iter().all(|f| f == "none"), "conn_xt60 must not duplicate on 16 cores: {xt_fins:?}");
+        let dt_fins = strip_engine::build_per_core_finishes(false, 8, "conn_deutsch_dt", "same", "");
+        assert!(dt_fins.iter().all(|f| f == "none"), "conn_deutsch_dt must not duplicate on 8 cores: {dt_fins:?}");
+        let ring_fins = strip_engine::build_per_core_finishes(true, 4, "ring_terminal", "same", "");
+        assert!(ring_fins.iter().all(|f| f == "ring_terminal"), "ring_terminal must remain per-core");
+
+        // 2) Deutsch DT mated_pair receptacle must extrude negative along +w (matching dir_w = -w)
+        let ex_dirs: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let ed = ex_dirs.clone();
+        let (r_dt, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "solid.extrude" => {
+                        let bn = v["body_name"].as_str().unwrap_or("").to_string();
+                        let dir = v["direction"].as_str().unwrap_or("").to_string();
+                        ed.borrow_mut().push((bn, dir));
+                        Ok(json!({ "created_bodies": [v["body_name"]] }).to_string())
+                    }
+                    "sketch.create" => Ok(json!({ "sketch": 11 }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [] }).to_string()),
+                    "storage.get" => Ok(json!({ "document": { "connectors": {} } }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "create-vg95234",
+                    &json!({
+                        "hardware_family": "deutsch_dt",
+                        "connector_type": "mated_pair",
+                        "pin_count": 4,
+                        "connector_id": "DT_TEST",
+                        "origin_mm": "0,0,0",
+                        "axis_dir": "0,0,1"
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        assert!(r_dt.is_ok(), "deutsch_dt mated_pair failed: {r_dt:?}");
+        let dirs = ex_dirs.borrow();
+        assert!(
+            dirs.iter().any(|(b, d)| b.contains("DT_TEST_J_Body") && d == "negative"),
+            "receptacle body must extrude negative when dir_w=-w: {dirs:?}"
+        );
+        assert!(
+            dirs.iter().any(|(b, d)| b.contains("DT_TEST_P_Body") && d == "positive"),
+            "plug body must extrude positive when dir_w=+w: {dirs:?}"
+        );
+
+        // 3) VG95234 harness end female ("receptacle") must build a receptacle, not plug
+        let vg_bodies: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let vb = vg_bodies.clone();
+        let (r_vg, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                match cmd {
+                    "solid.revolve" | "solid.extrude" => {
+                        let bn = v["body_name"].as_str().unwrap_or("").to_string();
+                        vb.borrow_mut().push(bn.clone());
+                        Ok(json!({ "created_bodies": [bn] }).to_string())
+                    }
+                    "sketch.create" => Ok(json!({ "sketch": 22 }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [] }).to_string()),
+                    "storage.get" => Ok(json!({ "document": { "connectors": {} } }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                vg95234_builder::build_vg95234_for_harness_end(
+                    "S",
+                    99,
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [100.0, 0.0, 0.0],
+                    false,
+                    "receptacle",
+                    "16-10",
+                    6.5,
+                    4,
+                    "auto",
+                    0.0,
+                    90.0,
+                    true,
+                    false,
+                )
+            },
+        );
+        assert!(r_vg.is_ok(), "vg95234 receptacle failed: {:?}", r_vg.err());
+        let vbs = vg_bodies.borrow();
+        assert!(
+            vbs.iter().any(|b| b.contains("Flange") || b.contains("Recp") || b.contains("Body")),
+            "receptacle must build receptacle geometry: {vbs:?}"
+        );
+        assert!(
+            !vbs.iter().any(|b| b.contains("CouplingRing")),
+            "female receptacle must NOT build plug coupling ring: {vbs:?}"
+        );
+
+        // 4) polarity_harnesses must appear in panel rows & inspect-harness with real spec/length
+        let doc = json!({
+            "document": {
+                "harnesses": {},
+                "polarity_harnesses": {
+                    "P_R1": {
+                        "harness_id": "P_R1",
+                        "jacket_od_mm": 6.5,
+                        "core_od_mm": 2.4,
+                        "plus": { "color": "Red", "body": "P_R1_Plus", "length_mm": 120.0 },
+                        "minus": { "color": "Black", "body": "P_R1_Minus", "length_mm": 115.0 },
+                        "all_bodies": ["P_R1_Plus", "P_R1_Minus"]
+                    }
+                }
+            }
+        });
+        let (r_pol, _) = host::with_mock_host(
+            move |cmd, _| match cmd {
+                "storage.get" => Ok(doc.to_string()),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || {
+                let p_open: Value = serde_json::from_str(&execute_entry("open-harness-panel", "{}")?).unwrap();
+                assert_eq!(p_open["count"], json!(1), "polarity harness must appear in panel");
+                let insp: Value = serde_json::from_str(&execute_entry(
+                    "inspect-harness",
+                    &json!({ "harness_id": "P_R1" }).to_string(),
+                )?).unwrap();
+                assert_eq!(insp["규격"], json!("극성분리(+/-) Ø6.5/Ø2.4 × 2심"));
+                assert_eq!(insp["실측길이"], json!("120.0 mm"));
+                assert_eq!(insp["예상절단"], json!("235.0 mm"));
+                Ok::<(), PluginError>(())
+            },
+        );
+        assert!(r_pol.is_ok(), "polarity panel/inspect failed: {r_pol:?}");
     }
 }
 #[cfg(test)]
