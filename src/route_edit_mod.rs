@@ -1757,7 +1757,10 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
         .get("wall_clearance_mode")
         .and_then(|v| v.as_str())
         .unwrap_or("half_od");
-    let show_pick = matches!(action, "add_and_move" | "move_point" | "delete_point" | "insert_by_pick");
+    let show_pick = matches!(
+        action,
+        "add_and_move" | "move_point" | "delete_point" | "insert_by_pick" | "aim_terminal_to_click"
+    );
     let show_delta = matches!(action, "add_and_move" | "move_point" | "insert_by_pick" | "split_segment");
     let show_pt_idx = matches!(action, "move_point" | "delete_point");
     patch.insert("pick_target".to_string(), json!({ "visible": show_pick }));
@@ -1773,7 +1776,7 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
     patch.insert("cross_layer".to_string(), json!({ "visible": action == "swap_order" }));
     patch.insert(
         "boot_rotate_end".to_string(),
-        json!({ "visible": matches!(action, "boot_angle_step" | "rotate_boot_start") }),
+        json!({ "visible": matches!(action, "boot_angle_step" | "rotate_boot_start" | "aim_terminal_to_click") }),
     );
     patch.insert(
         "boot_rotate_step".to_string(),
@@ -2711,6 +2714,121 @@ fn handle_rotate_boot_start(
         "base_deg": base_deg,
         "summary": format!("{hid} 회전 가이드 생성 완료! 뷰포트에서 M키 원형 회전 링으로 돌린 뒤 '⑬ 회전 각도 반영'을 실행하세요.")
     }).to_string())
+}
+
+/// v1.28.0: 단자·부트 방향 1클릭 조준(`aim_terminal_to_click`)
+/// - 사용자가 뷰포트의 아무 위치(면/꼭짓점/점) 1곳을 클릭하면, 가까운 끝단(시작/끝 자동 감지)을
+///   볼트 홀/장착점 기준으로 그 클릭한 방향을 향하도록 즉시 회전합니다! (JOR/JOY/VG95234/커넥터 공통)
+fn handle_aim_terminal_to_click(
+    p: &RouteEditParams,
+    map: &mut serde_json::Map<String, Value>,
+    in_preview: bool,
+) -> Result<String, PluginError> {
+    let (hid, mut rec) = resolve_harness_selection(&p.target_harness, &p.harness_id, map)
+        .ok_or_else(|| invalid_input("target_harness", "방향을 조준할 하네스를 먼저 선택해 주세요."))?;
+    let Some(first_raw) = p.pick_target.first() else {
+        return Err(invalid_input(
+            "pick_target",
+            "단자·부트가 향할 방향(면·모서리·점)을 뷰포트에서 1번 클릭해 주세요.",
+        ));
+    };
+    let pts = record_route_pts_for_cross(&rec);
+    if pts.len() < 2 {
+        return Err(invalid_input("target_harness", "경유점이 2개 미만입니다."));
+    }
+    let od = rec.get("bundle_od_mm").and_then(|v| v.as_f64()).unwrap_or(4.0);
+    let mut ctx = ResolveContext::default();
+    let aim_pt = resolve_picked_point_with_clearance(
+        first_raw,
+        0,
+        od,
+        "none",
+        0.0,
+        [0.0, 0.0, 0.0],
+        &mut ctx,
+    )
+    .ok_or_else(|| invalid_input("pick_target", "클릭한 목표 방향 좌표를 읽지 못했습니다."))?;
+
+    let s_origin = rec.get("start_mount_point").and_then(parse_vec3).unwrap_or(pts[0]);
+    let e_origin = rec.get("end_mount_point").and_then(parse_vec3).unwrap_or(*pts.last().unwrap());
+    let is_end = match p.boot_rotate_end.as_str() {
+        "end" => true,
+        "start" => false,
+        _ => dist3(aim_pt, e_origin) < dist3(aim_pt, s_origin),
+    };
+    let origin = if is_end { e_origin } else { s_origin };
+    let axis = if is_end {
+        rec.get("end_face_normal").and_then(parse_vec3).and_then(vec_norm_re).unwrap_or([0.0, 0.0, 1.0])
+    } else {
+        rec.get("start_face_normal").and_then(parse_vec3).and_then(vec_norm_re).unwrap_or([0.0, 0.0, 1.0])
+    };
+    let v_raw = vec_sub(aim_pt, origin);
+    let v_proj = vec_sub(v_raw, vec_scale(axis, vec_dot(v_raw, axis)));
+    let new_dir = vec_norm_re(v_proj).ok_or_else(|| {
+        invalid_input("pick_target", "볼트 홀/장착점과 너무 가깝거나 수직인 위치입니다. 바깥쪽 방향을 클릭해 주세요.")
+    })?;
+
+    let u0 = basis_perp_vec(axis);
+    let v0 = vec_norm_re(vec_cross_re(axis, u0)).unwrap_or([0.0, 1.0, 0.0]);
+    let new_abs_deg = vec_dot(new_dir, v0)
+        .atan2(vec_dot(new_dir, u0))
+        .to_degrees()
+        .rem_euclid(360.0);
+    let new_deg_r = (new_abs_deg * 10.0).round() / 10.0;
+
+    let end_label = if is_end { "끝단" } else { "시작단" };
+    let old_dir = if is_end {
+        rec.get("end_exit_dir").and_then(parse_vec3)
+    } else {
+        rec.get("start_exit_dir").and_then(parse_vec3)
+    }
+    .map(|d| vec_sub(d, vec_scale(axis, vec_dot(d, axis))))
+    .and_then(vec_norm_re)
+    .unwrap_or(new_dir);
+    let delta_deg = vec_dot(vec_cross_re(old_dir, new_dir), axis)
+        .atan2(vec_dot(old_dir, new_dir))
+        .to_degrees();
+
+    if in_preview {
+        // 클릭한 조준 방향을 굵은 주황색 미리보기 가이드(origin -> tip)로 즉시 표시!
+        let tip = vec_add(origin, vec_scale(new_dir, 40.0));
+        let _ = emit_route_edit_live_preview(&[origin, tip], "auto_spline_3d", Some(1), None, od);
+        return Ok(json!({
+            "status": "ok",
+            "mode": "aim_terminal_to_click_preview",
+            "preview": true,
+            "harness_id": hid,
+            "end": if is_end { "end" } else { "start" },
+            "new_angle_deg": new_deg_r,
+            "delta_deg": (delta_deg * 10.0).round() / 10.0,
+            "summary": format!("{hid} {end_label} 조준 미리보기: Δ{delta_deg:+.1}° (절대 {new_deg_r:.1}°)")
+        })
+        .to_string());
+    }
+
+    if is_end {
+        rec["end_term_orient"] = json!("custom");
+        rec["end_term_angle_deg"] = json!(new_deg_r);
+        rec["end_exit_dir"] = json!(new_dir);
+    } else {
+        rec["start_term_orient"] = json!("custom");
+        rec["start_term_angle_deg"] = json!(new_deg_r);
+        rec["start_exit_dir"] = json!(new_dir);
+    }
+    map.insert(hid.clone(), rec.clone());
+    let end_mode = if is_end { "end" } else { "start" };
+    let res = rotate_harness_boot_angle(&hid, end_mode, 0.0, map, false)?;
+    Ok(json!({
+        "status": "ok",
+        "mode": "aim_terminal_to_click",
+        "harness_id": hid,
+        "end": end_mode,
+        "delta_deg": (delta_deg * 10.0).round() / 10.0,
+        "new_angle_deg": new_deg_r,
+        "detail": res,
+        "summary": format!("{hid} {end_label} 클릭 방향 조준 완료! (Δ{delta_deg:+.1}°, {new_deg_r:.1}°)")
+    })
+    .to_string())
 }
 
 /// v1.27.0: M 회전 링으로 돌린 가이드 화살표 각도를 읽어 부트/단자와 전선을 함께 회전 재생성
@@ -4776,6 +4894,9 @@ pub(crate) fn execute_route_edit(params: &str) -> Result<String, PluginError> {
     }
     if p.action == "apply_boot_rotation" {
         return handle_apply_boot_rotation(&p, &mut map, in_preview);
+    }
+    if p.action == "aim_terminal_to_click" {
+        return handle_aim_terminal_to_click(&p, &mut map, in_preview);
     }
 
     let (hid, old_rec) = resolve_harness_selection(&p.target_harness, &p.harness_id, &map)

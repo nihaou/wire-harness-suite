@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.27.3");
+        assert_eq!(manifest["version"], "1.28.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -16172,6 +16172,18 @@ mod tests {
                 assert_eq!(ap["mode"], "apply_boot_rotation");
                 let new_deg = ap["new_angle_deg"].as_f64().unwrap();
                 assert!((new_deg - 90.0).abs() < 0.5, "expected 90° after +90° drag, got {new_deg}");
+
+                // 4) v1.28.0: 1-click aim_terminal_to_click aims start Y-fork toward [0, -50, 10] (-Y)
+                let aim: Value = serde_json::from_str(&execute_entry("edit-route-points", &json!({
+                    "harness_id": "H_1",
+                    "action": "aim_terminal_to_click",
+                    "pick_target": [{ "type": "point", "point": [0.0, -50.0, 10.0] }]
+                }).to_string())?).unwrap();
+                assert_eq!(aim["mode"], "aim_terminal_to_click");
+                assert_eq!(aim["end"], "start");
+                let aim_deg = aim["new_angle_deg"].as_f64().unwrap();
+                assert!((aim_deg - 270.0).abs() < 0.5, "expected 270° (-Y) when aiming at [0,-50,10], got {aim_deg}");
+                assert!((aim["detail"]["start_term_angle_deg"].as_f64().unwrap() - 270.0).abs() < 0.5);
                 Ok::<(), PluginError>(())
             },
         );
