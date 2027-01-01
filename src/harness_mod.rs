@@ -14584,6 +14584,21 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     // 새 각도로 커넥터를 재생성하고, Create-Then-Delete로 기존 커넥터를 안전하게 교체!
     let old_s_orient = old_rec.get("start_term_orient").and_then(|v| v.as_str()).unwrap_or("auto");
     let old_e_orient = old_rec.get("end_term_orient").and_then(|v| v.as_str()).unwrap_or("auto");
+    // v1.27.1: 드롭다운을 'custom'으로 바꾸지 않고 각도 숫자만 바로 수정해도 즉시 반영!
+    let eff_s_orient_vg: &str = if (p.start_term_angle_deg - old_s_angle_deg).abs() > 0.1
+        && p.start_term_orient == old_s_orient
+    {
+        "custom"
+    } else {
+        p.start_term_orient.as_str()
+    };
+    let eff_e_orient_vg: &str = if (p.end_term_angle_deg - old_e_angle_deg).abs() > 0.1
+        && p.end_term_orient == old_e_orient
+    {
+        "custom"
+    } else {
+        p.end_term_orient.as_str()
+    };
     let old_s_gender = old_rec.get("start_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
     let old_e_gender = old_rec.get("end_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
     let old_s_shell = old_rec.get("vg95234_start_shell").and_then(|v| v.as_str()).unwrap_or("auto");
@@ -14638,7 +14653,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                 s_shell,
                 bundle_od,
                 p.wire_count,
-                &p.start_term_orient,
+                eff_s_orient_vg,
                 p.start_term_angle_deg,
                 90.0,
                 p.hide_helper_sketches,
@@ -14651,7 +14666,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                 Level::Info,
                 &format!(
                     "[Harness-Edit] 시작단 VG95234 부트 방향·각도 재생성: orient={}, angle={:+.0}°",
-                    p.start_term_orient, p.start_term_angle_deg
+                    eff_s_orient_vg, p.start_term_angle_deg
                 ),
             );
         }
@@ -14675,7 +14690,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                 e_shell,
                 bundle_od,
                 p.wire_count,
-                &p.end_term_orient,
+                eff_e_orient_vg,
                 p.end_term_angle_deg,
                 90.0,
                 p.hide_helper_sketches,
@@ -14688,7 +14703,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                 Level::Info,
                 &format!(
                     "[Harness-Edit] 끝단 VG95234 부트 방향·각도 재생성: orient={}, angle={:+.0}°",
-                    p.end_term_orient, p.end_term_angle_deg
+                    eff_e_orient_vg, p.end_term_angle_deg
                 ),
             );
         }
