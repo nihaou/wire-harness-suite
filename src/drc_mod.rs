@@ -431,6 +431,23 @@ pub(crate) fn execute_drc_entry(params: &str) -> Result<String, PluginError> {
                     }
                 }
             }
+            // v1.23.0: VG95234 쉘 사이즈 최대 허용 외피 외경 초과 검사
+            let vg_sh_drc = rec
+                .get("vg_shell_size")
+                .or_else(|| rec.get("vg95234_start_shell"))
+                .or_else(|| rec.get("vg95234_end_shell"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto");
+            if let Some((_, Some(max_sh_od))) =
+                crate::specs::effective_military_shell_od_bounds(s_fin_drc, e_fin_raw, vg_sh_drc)
+            {
+                if od > max_sh_od + 0.1 {
+                    if h_status == "PASS" { h_status = "WARN"; }
+                    issues.push(format!(
+                        "VG95234 쉘({vg_sh_drc}) 최대 허용 외경 초과: 외피 Ø{od:.1}mm > 최대 Ø{max_sh_od:.1}mm"
+                    ));
+                }
+            }
         }
 
         // 2) 3D 간섭 & 최소 이격 거리 검사 (`inspect.clearance`)

@@ -724,6 +724,82 @@ pub fn build_smart_sizing_summary(
     }
 }
 
+/// v1.23.0: 방산용 연결기 시리즈별 기본 최소 외피 외경(mm) — 자동 쉘 선택 시 이쑤시개처럼 얇은 선 방지
+pub fn military_family_min_cable_od(finish: &str) -> Option<f64> {
+    match finish {
+        "conn_microd" => Some(4.0),
+        "conn_mil26482" => Some(5.5),
+        "vg95234_straight" | "vg95234_angle90" => Some(5.5),
+        "conn_mil38999" => Some(6.0),
+        "conn_mil5015" => Some(8.0),
+        _ => None,
+    }
+}
+
+/// v1.23.0: VG95234 쉘 사이즈별 AS85049/부트 실링 기준 허용 외피 외경 범위 `(min_od, max_od)` (mm)
+/// (`backshell_od × 0.38` ~ `backshell_od × 0.72`)
+pub fn vg95234_shell_cable_od_bounds(shell_size: &str) -> Option<(f64, f64)> {
+    let bs: f64 = match shell_size.trim() {
+        "10SL" => 14.5,
+        "12S" => 17.0,
+        "14S" => 19.5,
+        "16S" | "16" => 22.0,
+        "18" => 25.0,
+        "20" => 28.5,
+        "22" => 31.5,
+        "24" => 35.0,
+        "28" => 40.5,
+        "32" => 46.5,
+        "36" => 52.5,
+        _ => return None,
+    };
+    let min_od = ((bs * 0.38) * 10.0).round() / 10.0;
+    let max_od = ((bs * 0.72) * 10.0).round() / 10.0;
+    Some((min_od, max_od))
+}
+
+/// v1.23.0: 양단 연결기와 지정 쉘 사이즈(`vg_shell_size`)를 종합한 최소/최대 외피 외경 기준 반환
+/// 반환: `Some((min_od_mm, max_od_opt))`
+pub fn effective_military_shell_od_bounds(
+    start_finish: &str,
+    end_finish: &str,
+    vg_shell_size: &str,
+) -> Option<(f64, Option<f64>)> {
+    let eff_end = resolve_effective_end_finish(start_finish, end_finish);
+    let has_vg = is_vg95234_finish(start_finish) || is_vg95234_finish(eff_end);
+    let mut min_od = 0.0_f64;
+    let mut max_od: Option<f64> = None;
+    for f in [start_finish, eff_end] {
+        if let Some(m) = military_family_min_cable_od(f) {
+            min_od = min_od.max(m);
+        }
+    }
+    if has_vg {
+        let sh = vg_shell_size.trim();
+        if !sh.is_empty() && sh != "auto" {
+            if let Some((smin, smax)) = vg95234_shell_cable_od_bounds(sh) {
+                min_od = min_od.max(smin);
+                max_od = Some(smax);
+            }
+        }
+    }
+    if min_od > 0.0 {
+        Some((min_od, max_od))
+    } else {
+        None
+    }
+}
+
+/// v1.23.0: 방산용 연결기 선택 시 기본 권장 전선 종류(`MIL22759`) 반환
+pub fn recommended_wire_family_for_connectors(start_finish: &str, end_finish: &str) -> Option<&'static str> {
+    let eff_end = resolve_effective_end_finish(start_finish, end_finish);
+    if is_military_connector_finish(start_finish) || is_military_connector_finish(eff_end) {
+        Some("MIL22759")
+    } else {
+        None
+    }
+}
+
 /// v1.18.0: `dialog@0.1` 훅 — `wire_family` + 양단 커넥터 허용 범위를 함께 반영해 `wire_spec` 동적 목록을 갱신합니다.
 pub fn apply_wire_family_dialog_patch_with_connectors(
     patch: &mut serde_json::Map<String, Value>,
@@ -731,9 +807,31 @@ pub fn apply_wire_family_dialog_patch_with_connectors(
     record_spec: Option<&str>,
     force_load_record: bool,
 ) -> (bool, bool) {
-    apply_wire_family_dialog_patch_ex(patch, vals, record_spec, force_load_record);
     let s_fin = vals.get("terminal_finish").and_then(|v| v.as_str()).unwrap_or("none");
     let e_fin = vals.get("terminal_end_finish").and_then(|v| v.as_str()).unwrap_or("same");
+    let raw_fam = vals.get("wire_family").and_then(|v| v.as_str()).unwrap_or("KIV");
+    let raw_spec = vals.get("wire_spec").and_then(|v| v.as_str()).unwrap_or("kiv_1.5sq");
+    // v1.23.0: 새 생성/수정 전환 시 군용 연결기를 선택했는데 기본 KIV(1.5SQ) 상태면 군용 전선(MIL22759)으로 자동 전환!
+    let mut vals_eff = vals.clone();
+    let auto_switched_mil_fam = if record_spec.is_none()
+        && !force_load_record
+        && raw_fam == "KIV"
+        && raw_spec == "kiv_1.5sq"
+    {
+        if let Some(rec_fam) = recommended_wire_family_for_connectors(s_fin, e_fin) {
+            if let Some(o) = vals_eff.as_object_mut() {
+                o.insert("wire_family".to_string(), json!(rec_fam));
+            }
+            patch.insert("wire_family".to_string(), json!({ "value": rec_fam, "default": rec_fam }));
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let _ = auto_switched_mil_fam;
+    apply_wire_family_dialog_patch_ex(patch, &vals_eff, record_spec, force_load_record);
     if effective_connector_wire_range(s_fin, e_fin).is_none() {
         return (false, false);
     }
@@ -741,14 +839,14 @@ pub fn apply_wire_family_dialog_patch_with_connectors(
         .get("wire_family")
         .and_then(|v| v.get("value").or_else(|| v.get("default")))
         .and_then(|v| v.as_str())
-        .or_else(|| vals.get("wire_family").and_then(|v| v.as_str()))
+        .or_else(|| vals_eff.get("wire_family").and_then(|v| v.as_str()))
         .unwrap_or("KIV")
         .to_string();
     let cur_spec = patch
         .get("wire_spec")
         .and_then(|v| v.get("value").or_else(|| v.get("default")))
         .and_then(|v| v.as_str())
-        .or_else(|| vals.get("wire_spec").and_then(|v| v.as_str()))
+        .or_else(|| vals_eff.get("wire_spec").and_then(|v| v.as_str()))
         .unwrap_or("kiv_1.5sq")
         .to_string();
     let (choices, auto_val, conflict, fallback_unfiltered) =

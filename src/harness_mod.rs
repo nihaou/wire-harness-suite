@@ -553,6 +553,8 @@ struct EditHarnessParams {
     end_flip_face: bool,
     #[serde(default = "default_true")]
     auto_bend_radius: bool,
+    #[serde(default = "default_auto")]
+    vg_shell_size: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -8538,7 +8540,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
     let end_fin_preview_check = resolve_effective_end_finish(&p.terminal_finish, &p.terminal_end_finish);
     let has_military_auto = crate::specs::is_military_connector_finish(&p.terminal_finish)
         || crate::specs::is_military_connector_finish(end_fin_preview_check);
-    let (tag, bundle_od, single_core_od) = resolve_strip_specs(
+    let (tag, mut bundle_od, single_core_od) = resolve_strip_specs(
         &p.sizing_mode,
         spec_key,
         p.wire_count,
@@ -8546,6 +8548,31 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
         effective_strip_flag || has_military_auto,
         p.jacket_wall_mm,
     )?;
+    if let Some((sh_min_od, sh_max_opt)) =
+        crate::specs::effective_military_shell_od_bounds(&p.terminal_finish, end_fin_preview_check, &p.vg_shell_size)
+    {
+        let raw_b_od = bundle_od;
+        if bundle_od < sh_min_od {
+            bundle_od = sh_min_od;
+            log_msg(
+                Level::Info,
+                &format!(
+                    "[Harness-Military] 쉘 최소 외피 OD 보정: Ø{raw_b_od:.2} → Ø{bundle_od:.2}mm (쉘={})",
+                    p.vg_shell_size
+                ),
+            );
+        } else if let Some(sh_max) = sh_max_opt {
+            if raw_b_od > sh_max + 0.1 {
+                log_msg(
+                    Level::Warn,
+                    &format!(
+                        "[Harness-Military] 주의: 외피 Ø{raw_b_od:.2}mm가 쉘({}) 최대 허용 Ø{sh_max:.1}mm를 초과합니다.",
+                        p.vg_shell_size
+                    ),
+                );
+            }
+        }
+    }
     let mil_s_part_auto = crate::specs::format_military_part_code(&p.terminal_finish, &p.start_conn_gender, bundle_od, p.wire_count);
     let mil_e_part_auto = crate::specs::format_military_part_code(end_fin_preview_check, &p.end_conn_gender, bundle_od, p.wire_count);
     if has_military_auto && !effective_strip_flag {
@@ -10239,6 +10266,7 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             "to_port": to_port_val,
             "vg95234_start_shell": start_mount.vg_out.as_ref().map(|v| v.shell_size),
             "vg95234_end_shell": end_mount.vg_out.as_ref().map(|v| v.shell_size),
+            "vg_shell_size": p.vg_shell_size,
             "mil_start_part": mil_s_part_auto,
             "mil_end_part": mil_e_part_auto,
             "start_conn_gender": p.start_conn_gender,
@@ -12894,13 +12922,24 @@ pub(crate) fn update_harness_dialog_fields(
                 e_fin_hk,
             );
         }
+        let vg_sh_hk = vals.get("vg_shell_size").and_then(|v| v.as_str()).unwrap_or("auto");
+        let sh_bounds_hk = crate::specs::effective_military_shell_od_bounds(s_fin_hk, eff_e_fin_hk, vg_sh_hk);
         let eff_bundle_od_hk = {
             let has_mil = crate::specs::is_military_connector_finish(s_fin_hk)
                 || crate::specs::is_military_connector_finish(eff_e_fin_hk);
             let strip_on = vals.get("strip_jacket").and_then(|v| v.as_bool()).unwrap_or(false);
             let wall_mm = vals.get("jacket_wall_mm").and_then(|v| v.as_f64()).unwrap_or(0.8).clamp(0.2, 15.0);
             let base = calc_bundle_od(eff_core_od_hk, eff_wc_hk.max(1));
-            if strip_on || has_mil { base + 2.0 * wall_mm } else { base }
+            let od0 = if strip_on || has_mil { base + 2.0 * wall_mm } else { base };
+            if let Some((smin, _)) = sh_bounds_hk { od0.max(smin) } else { od0 }
+        };
+        let sh_note_hk = match sh_bounds_hk {
+            Some((_smin, Some(smax))) if eff_bundle_od_hk > smax + 0.1 => {
+                format!(" | ⚠쉘최대초과(Ø{eff_bundle_od_hk:.1}>Ø{smax:.1})")
+            }
+            Some((smin, Some(smax))) => format!(" | 쉘Ø{smin:.1}~{smax:.1}"),
+            Some((smin, None)) => format!(" | 쉘최소Ø{smin:.1}"),
+            None => String::new(),
         };
         let (bend_ref_od_hk, bend_is_jacket_hk) = {
             let has_mil = crate::specs::is_military_connector_finish(s_fin_hk)
@@ -12988,10 +13027,10 @@ pub(crate) fn update_harness_dialog_fields(
             );
             let fb_note = if conn_fallback { " | ⚠이 전선종류에 허용굵기 없음(전체표시·KIV/AWG권장)" } else { "" };
             let combined = match sizing_info {
-                Some(si) if conn_conflict => format!("{si} | {bend_tag_hk}{fb_note} | {len_info}"),
-                Some(si) => format!("{len_info} | {bend_tag_hk} | {si}{fb_note}"),
-                None if conn_fallback => format!("{len_info} | {bend_tag_hk}{fb_note}"),
-                None => format!("{len_info} | {bend_tag_hk}"),
+                Some(si) if conn_conflict => format!("{si} | {bend_tag_hk}{sh_note_hk}{fb_note} | {len_info}"),
+                Some(si) => format!("{len_info} | {bend_tag_hk}{sh_note_hk} | {si}{fb_note}"),
+                None if conn_fallback => format!("{len_info} | {bend_tag_hk}{sh_note_hk}{fb_note}"),
+                None => format!("{len_info} | {bend_tag_hk}{sh_note_hk}"),
             };
             patch.insert(
                 "preview_length_info".to_string(),
@@ -13307,6 +13346,15 @@ pub(crate) fn update_harness_dialog_fields(
             }
             if let Some(dn) = rec.get("display_name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                 set_saved(&mut patch, "custom_name", json!(dn));
+            }
+            if let Some(sh) = rec
+                .get("vg_shell_size")
+                .or_else(|| rec.get("vg95234_start_shell"))
+                .or_else(|| rec.get("vg95234_end_shell"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                set_saved(&mut patch, "vg_shell_size", json!(sh));
             }
         }
     } else if let Some((hid, rec)) = resolved_pol {
@@ -14114,7 +14162,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     let spec_key = if p.custom_wire_spec_id.trim().is_empty() { p.wire_spec.as_str() } else { p.custom_wire_spec_id.trim() };
     let has_military_edit = crate::specs::is_military_connector_finish(&p.terminal_finish)
         || crate::specs::is_military_connector_finish(resolve_effective_end_finish(&p.terminal_finish, &p.terminal_end_finish));
-    let (tag, bundle_od, single_core_od) = resolve_strip_specs(
+    let (tag, mut bundle_od, single_core_od) = resolve_strip_specs(
         &p.sizing_mode,
         spec_key,
         p.wire_count,
@@ -14122,6 +14170,33 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         p.strip_jacket || has_military_edit,
         p.jacket_wall_mm,
     )?;
+    if let Some((sh_min_od, sh_max_opt)) = crate::specs::effective_military_shell_od_bounds(
+        &p.terminal_finish,
+        resolve_effective_end_finish(&p.terminal_finish, &p.terminal_end_finish),
+        &p.vg_shell_size,
+    ) {
+        let raw_b_od = bundle_od;
+        if bundle_od < sh_min_od {
+            bundle_od = sh_min_od;
+            log_msg(
+                Level::Info,
+                &format!(
+                    "[Harness-Military] 수정: 쉘 최소 외피 OD 보정 Ø{raw_b_od:.2} → Ø{bundle_od:.2}mm (쉘={})",
+                    p.vg_shell_size
+                ),
+            );
+        } else if let Some(sh_max) = sh_max_opt {
+            if raw_b_od > sh_max + 0.1 {
+                log_msg(
+                    Level::Warn,
+                    &format!(
+                        "[Harness-Military] 수정 주의: 외피 Ø{raw_b_od:.2}mm가 쉘({}) 최대 허용 Ø{sh_max:.1}mm 초과",
+                        p.vg_shell_size
+                    ),
+                );
+            }
+        }
+    }
     if has_military_edit && !p.strip_jacket {
         log_msg(
             Level::Info,
@@ -14487,16 +14562,30 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     let old_e_orient = old_rec.get("end_term_orient").and_then(|v| v.as_str()).unwrap_or("auto");
     let old_s_gender = old_rec.get("start_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
     let old_e_gender = old_rec.get("end_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
+    let old_s_shell = old_rec.get("vg95234_start_shell").and_then(|v| v.as_str()).unwrap_or("auto");
+    let old_e_shell = old_rec.get("vg95234_end_shell").and_then(|v| v.as_str()).unwrap_or("auto");
+    let req_shell_s = if p.vg_shell_size != "auto" && !p.vg_shell_size.trim().is_empty() {
+        p.vg_shell_size.as_str()
+    } else {
+        old_s_shell
+    };
+    let req_shell_e = if p.vg_shell_size != "auto" && !p.vg_shell_size.trim().is_empty() {
+        p.vg_shell_size.as_str()
+    } else {
+        old_e_shell
+    };
     let need_vg_rebuild_s = is_vg95234_finish(&p.terminal_finish)
         && (old_s_fin_raw != p.terminal_finish
             || old_s_orient != p.start_term_orient
             || old_s_gender != p.start_conn_gender
+            || (p.vg_shell_size != "auto" && p.vg_shell_size != old_s_shell)
             || (p.start_term_angle_deg - old_s_angle_deg).abs() > 0.1
             || p.start_flip_face != old_s_flip);
     let need_vg_rebuild_e = is_vg95234_finish(new_e_fin_eff)
         && (old_e_fin_eff != new_e_fin_eff
             || old_e_orient != p.end_term_orient
             || old_e_gender != p.end_conn_gender
+            || (p.vg_shell_size != "auto" && p.vg_shell_size != old_e_shell)
             || (p.end_term_angle_deg - old_e_angle_deg).abs() > 0.1
             || p.end_flip_face != old_e_flip);
     let mut rebuilt_vg_s: Option<HarnessEndVgOutput> = None;
@@ -14508,7 +14597,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     };
     if need_vg_rebuild_s {
         if let (Some(pm), Some(nf)) = (resolved_s_mount_pt, resolved_s_nf.and_then(vec_norm)) {
-            let s_shell = old_rec.get("vg95234_start_shell").and_then(|v| v.as_str()).unwrap_or("auto");
+            let s_shell = req_shell_s;
             let s_vg_kind = match p.start_conn_gender.as_str() {
                 "male" => "plug",
                 "female" => "receptacle",
@@ -14545,7 +14634,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     }
     if need_vg_rebuild_e {
         if let (Some(pm), Some(nf)) = (resolved_e_mount_pt, resolved_e_nf.and_then(vec_norm)) {
-            let e_shell = old_rec.get("vg95234_end_shell").and_then(|v| v.as_str()).unwrap_or("auto");
+            let e_shell = req_shell_e;
             let e_vg_kind = match p.end_conn_gender.as_str() {
                 "male" => "plug",
                 "female" => "receptacle",
@@ -15691,6 +15780,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "auto_bend_radius": p.auto_bend_radius,
         "vg95234_start_shell": final_vg_s_shell,
         "vg95234_end_shell": final_vg_e_shell,
+        "vg_shell_size": p.vg_shell_size,
         "vg_start_bodies": final_vg_s_bodies,
         "vg_start_features": final_vg_s_feats,
         "vg_start_sketches": final_vg_s_sks,

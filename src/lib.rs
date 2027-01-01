@@ -1,4 +1,4 @@
-//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.22.0, SolidCraft 0.78.0+)
+//! SolidCraft 와이어 하네스 통합 스위트 플러그인 (wire-harness-suite v1.23.0, SolidCraft 0.78.0+)
 #![recursion_limit = "512"]
 
 mod host;
@@ -122,7 +122,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.22.0");
+        assert_eq!(manifest["version"], "1.23.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -15504,5 +15504,84 @@ mod tests {
         // Apex Z must sweep substantially above p_s_exit (40+22=62) — old 18mm cap crushed it near ~72mm!
         let max_z = ctrl.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
         assert!(max_z >= 90.0, "military vertical exit arch must sweep smoothly (no 18mm hairpin cap), max_z={max_z:.1}");
+    }
+
+    #[test]
+    fn test_v1230_military_shell_od_bounds_and_mil22759_default() {
+        // 1) Shell-size minimum/maximum cable OD bounds (AS85049 / VG95234)
+        assert_eq!(crate::specs::vg95234_shell_cable_od_bounds("10SL"), Some((5.5, 10.4)));
+        assert_eq!(crate::specs::vg95234_shell_cable_od_bounds("18"), Some((9.5, 18.0)));
+        assert_eq!(
+            crate::specs::effective_military_shell_od_bounds("vg95234_straight", "none", "18"),
+            Some((9.5, Some(18.0)))
+        );
+        assert_eq!(
+            crate::specs::effective_military_shell_od_bounds("conn_mil38999", "none", "auto"),
+            Some((6.0, None))
+        );
+        assert_eq!(
+            crate::specs::effective_military_shell_od_bounds("conn_mil5015", "conn_mil38999", "auto"),
+            Some((8.0, None))
+        );
+
+        // 2) Military connector auto-switches default KIV wire_family -> MIL22759
+        let raw_hook = update_dialog_fields(
+            "auto-spline-harness",
+            &json!({
+                "wire_family": "KIV",
+                "wire_spec": "kiv_1.5sq",
+                "wire_count": 2,
+                "terminal_finish": "conn_mil38999",
+                "terminal_end_finish": "same"
+            })
+            .to_string(),
+        )
+        .expect("military dialog hook must succeed");
+        let hook_v: Value = serde_json::from_str(&raw_hook).unwrap();
+        assert_eq!(hook_v["wire_family"]["value"], "MIL22759", "military connector must default wire_family to MIL22759");
+        let info = hook_v["preview_length_info"]["value"].as_str().unwrap_or("");
+        assert!(info.contains("쉘최소Ø6.0"), "status must show shell min OD: {info}");
+
+        // 3) edit-harness exposes vg_shell_size in plugin.json
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let edit_props = manifest["runtime"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "edit-harness")
+            .unwrap()["input_schema"]["properties"]
+            .as_object()
+            .unwrap();
+        assert!(edit_props.contains_key("vg_shell_size"), "edit-harness must expose vg_shell_size");
+
+        // 4) DRC flags VG95234 shell max OD overflow
+        let (drc_r, _) = host::with_mock_host(
+            |cmd, _| match cmd {
+                "storage.get" => Ok(json!({
+                    "document": {
+                        "harnesses": {
+                            "H_R12": {
+                                "harness_id": "H_R12",
+                                "wire_spec": "mil22759_awg12",
+                                "wire_count": 4,
+                                "bundle_od_mm": 13.0,
+                                "single_core_od_mm": 3.18,
+                                "terminal_finish": "vg95234_straight",
+                                "terminal_end_finish": "none",
+                                "vg_shell_size": "10SL",
+                                "base_waypoints": [[0,0,0],[100,0,0]],
+                                "all_bodies": []
+                            }
+                        }
+                    }
+                })
+                .to_string()),
+                "document.inspect" => Ok(json!({ "bodies": [], "timeline": [] }).to_string()),
+                _ => Ok(json!({ "ok": true }).to_string()),
+            },
+            || execute_entry("check-harness-drc", &json!({ "harness_id": "H_R12", "check_interference": false, "check_bend_radius": false }).to_string()),
+        );
+        let drc_s = drc_r.expect("DRC must succeed");
+        assert!(drc_s.contains("최대 허용 외경 초과"), "DRC must detect VG95234 shell max OD overflow: {drc_s}");
     }
 }
