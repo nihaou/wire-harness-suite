@@ -169,7 +169,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.39.4");
+        assert_eq!(manifest["version"], "1.39.5");
         assert_eq!(manifest["min_host_version"], "0.80.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -14693,7 +14693,8 @@ mod tests {
         let bodies = pipe_bodies.borrow();
         assert!(bodies.iter().any(|b| b.contains("XT60_BootP")), "XT60_BootP missing: {:?}", bodies);
         assert!(bodies.iter().any(|b| b.contains("XT60_Body")), "XT60_Body missing: {:?}", bodies);
-        assert!(bodies.iter().any(|b| b.contains("XT60_Face")), "XT60_Face missing: {:?}", bodies);
+        assert!(bodies.iter().any(|b| b.contains("XT60_NoseP")), "XT60_NoseP missing for default XT60 auto(socket): {:?}", bodies);
+        assert!(bodies.iter().any(|b| b.contains("XT60_BoreP")), "XT60_BoreP missing for default XT60 auto(socket): {:?}", bodies);
     }
 
     #[test]
@@ -14760,9 +14761,10 @@ mod tests {
         assert!(bodies.iter().any(|b| b.contains("XT90_Body")), "XT90_Body missing: {:?}", bodies);
         assert!(bodies.iter().any(|b| b.contains("XT90_BootP")), "XT90_BootP missing: {:?}", bodies);
         assert!(bodies.iter().any(|b| b.contains("XT90_BootN")), "XT90_BootN missing: {:?}", bodies);
-        assert!(bodies.iter().any(|b| b.contains("XT90_NoseP")), "XT90_NoseP missing for male end: {:?}", bodies);
-        assert!(bodies.iter().any(|b| b.contains("XT90_ShroudTop")), "XT90_ShroudTop hollow cavity wall missing for female end: {:?}", bodies);
-        assert!(bodies.iter().any(|b| b.contains("XT90_InPinP")), "XT90_InPinP inner gold pin missing for female end: {:?}", bodies);
+        assert!(bodies.iter().any(|b| b.contains("XT90_ShroudTop")), "XT90_ShroudTop hollow cavity wall missing for male pin end: {:?}", bodies);
+        assert!(bodies.iter().any(|b| b.contains("XT90_InPinP")), "XT90_InPinP inner gold pin missing for male pin end: {:?}", bodies);
+        assert!(bodies.iter().any(|b| b.contains("XT90_NoseP")), "XT90_NoseP dual-barrel socket missing for female end: {:?}", bodies);
+        assert!(bodies.iter().any(|b| b.contains("XT90_BoreP")), "XT90_BoreP socket bore missing for female end: {:?}", bodies);
         assert!(!bodies.iter().any(|b| b.contains("MaleBand") || b.contains("FemCollar")), "XT must NOT use artificial orange/blue collar bands: {:?}", bodies);
     }
 
@@ -17139,7 +17141,7 @@ mod tests {
         assert!((cm_18_4.socket_bore_mm - 2.45).abs() < 1e-3);
 
         let s20 = find_vg95234_shell("20");
-        assert!((s20.flange_w - 38.4).abs() < 1e-3);
+        assert!((s20.flange_w - 38.0).abs() < 1e-3);
         let r20 = s20.barrel_od * 0.5 - (s20.barrel_od * 0.085).clamp(1.5, 3.0);
         let cm_20_2 = resolve_vg95234_contact_metrics(s20, 2, r20);
         assert_eq!(cm_20_2.contact_size, "8");
@@ -17251,7 +17253,7 @@ mod tests {
                 assert!(plug_def.all_bodies.iter().any(|b| b.contains("_Pin")));
                 let _ = &pipe_diams;
 
-                // b) Default wall receptacle => female socket holes + BootLip
+                // b) Default wall receptacle => female socket holes, exact STEP A/B flange height (no extra straight backshell/BootLip)
                 let recp_def = build_vg95234_for_harness_end_ex(
                     "S2", 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 200.0],
                     false, "receptacle_wall", "18", "auto", 10.0, 7, "auto", 0.0, 90.0, true, false,
@@ -17259,7 +17261,8 @@ mod tests {
                 assert_eq!(recp_def.conn_kind, "receptacle_wall");
                 assert_eq!(recp_def.contact_gender, "socket");
                 assert!(recp_def.all_bodies.iter().any(|b| b.contains("_Flange")));
-                assert!(recp_def.all_bodies.iter().any(|b| b.contains("_BootLip")));
+                assert!(recp_def.all_bodies.iter().any(|b| b.contains("_Barrel")));
+                assert!(!recp_def.all_bodies.iter().any(|b| b.contains("_BootLip")));
                 assert!(recp_def.all_bodies.iter().any(|b| b.contains("_Socket")));
                 assert!(!recp_def.all_bodies.iter().any(|b| b.contains("_Pin")));
 
@@ -17784,6 +17787,75 @@ mod tests {
         assert_eq!(apps[0]["bodies"], json!(["A"]));
         assert_eq!(apps[1]["color"], "#222222");
         assert_eq!(apps[1]["bodies"], json!(["C", "B"]));
+    }
+
+    #[test]
+    fn test_v1395_vg95234_style_bod_dummy_receptacle() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let cvg = manifest["runtime"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "create-vg95234")
+            .unwrap();
+        let opts: Vec<&str> = cvg["input_schema"]["properties"]["connector_type"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x["const"].as_str())
+            .collect();
+        assert!(opts.contains(&"receptacle_dummy"), "receptacle_dummy must be exposed in create-vg95234");
+
+        let created: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let cb = created.clone();
+        let seq = Rc::new(RefCell::new(10u64));
+        let sq = seq.clone();
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or_else(|_| json!({}));
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "storage.get" => Ok(json!({ "document": { "connectors": {} } }).to_string()),
+                    "storage.patch" => Ok(json!({ "ok": true }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [] }).to_string()),
+                    "sketch.create" | "sketch.create3d" => {
+                        let id = { let mut n = sq.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d" | "sketch.line3d" => Ok(json!({ "curves": ["c1"] }).to_string()),
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.extrude" | "solid.revolve" | "solid.pipe" => {
+                        let id = { let mut n = sq.borrow_mut(); *n += 1; *n };
+                        let bn = v["body_name"].as_str().unwrap_or("Body").to_string();
+                        cb.borrow_mut().push(bn.clone());
+                        Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                execute_entry(
+                    "create-vg95234",
+                    &json!({
+                        "connector_id": "BOD20",
+                        "shell_size": "20",
+                        "connector_type": "receptacle_dummy",
+                        "mount_axis": "pz"
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        let out_str = res.expect("create-vg95234 receptacle_dummy must succeed");
+        let out: Value = serde_json::from_str(&out_str).unwrap();
+        assert_eq!(out["status"], "ok");
+        assert_eq!(out["connector_type"], "receptacle_dummy");
+        let bodies = created.borrow();
+        assert!(bodies.iter().any(|b| b.contains("_Flange")), "BOD must have flange: {bodies:?}");
+        assert!(bodies.iter().any(|b| b.contains("_Barrel")), "BOD must have barrel: {bodies:?}");
+        assert!(!bodies.iter().any(|b| b.contains("_Insert")), "BOD must NOT have insert: {bodies:?}");
+        assert!(!bodies.iter().any(|b| b.contains("_Socket") || b.contains("_Pin")), "BOD must NOT have contacts: {bodies:?}");
+        assert!(!bodies.iter().any(|b| b.contains("_Boot") || b.contains("_Elbow")), "BOD must NOT have backshell/boot: {bodies:?}");
     }
 }
 #[cfg(test)]

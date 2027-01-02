@@ -57,7 +57,7 @@ pub(crate) const VG95234_SHELLS: &[Vg95234ShellSpec] = &[
     Vg95234ShellSpec { size: "16S",  barrel_od: 27.4, coupling_od: 32.0, flange_w: 32.5, hole_pitch: 24.6, hole_d: 3.2, flange_t: 3.2, mate_protrusion: 14.2, recp_total_len: 24.7, plug_total_len: 52.0, backshell_od: 22.0, recp_rear_od: 22.4, endbell_lip_od: 23.0 },
     Vg95234ShellSpec { size: "16",   barrel_od: 27.4, coupling_od: 32.0, flange_w: 32.5, hole_pitch: 24.6, hole_d: 3.2, flange_t: 3.2, mate_protrusion: 19.0, recp_total_len: 33.8, plug_total_len: 60.0, backshell_od: 22.0, recp_rear_od: 22.4, endbell_lip_od: 23.0 },
     Vg95234ShellSpec { size: "18",   barrel_od: 30.8, coupling_od: 36.5, flange_w: 35.0, hole_pitch: 27.0, hole_d: 3.2, flange_t: 4.0, mate_protrusion: 19.0, recp_total_len: 33.8, plug_total_len: 62.0, backshell_od: 25.0, recp_rear_od: 25.6, endbell_lip_od: 24.5 },
-    Vg95234ShellSpec { size: "20",   barrel_od: 34.2, coupling_od: 39.9, flange_w: 38.4, hole_pitch: 29.4, hole_d: 3.2, flange_t: 4.0, mate_protrusion: 19.0, recp_total_len: 33.8, plug_total_len: 64.0, backshell_od: 28.5, recp_rear_od: 29.0, endbell_lip_od: 28.5 },
+    Vg95234ShellSpec { size: "20",   barrel_od: 34.16, coupling_od: 39.9, flange_w: 38.0, hole_pitch: 29.39, hole_d: 3.23, flange_t: 3.99, mate_protrusion: 19.0, recp_total_len: 33.81, plug_total_len: 64.0, backshell_od: 28.5, recp_rear_od: 28.73, endbell_lip_od: 28.5 },
     Vg95234ShellSpec { size: "22",   barrel_od: 37.4, coupling_od: 43.1, flange_w: 41.0, hole_pitch: 31.8, hole_d: 3.2, flange_t: 4.0, mate_protrusion: 19.0, recp_total_len: 33.8, plug_total_len: 64.0, backshell_od: 31.5, recp_rear_od: 32.0, endbell_lip_od: 30.5 },
     Vg95234ShellSpec { size: "24",   barrel_od: 40.9, coupling_od: 46.6, flange_w: 44.5, hole_pitch: 34.9, hole_d: 3.7, flange_t: 4.0, mate_protrusion: 20.6, recp_total_len: 33.8, plug_total_len: 68.0, backshell_od: 35.0, recp_rear_od: 35.3, endbell_lip_od: 34.5 },
     Vg95234ShellSpec { size: "28",   barrel_od: 46.7, coupling_od: 53.4, flange_w: 50.8, hole_pitch: 39.7, hole_d: 3.7, flange_t: 4.0, mate_protrusion: 20.6, recp_total_len: 33.8, plug_total_len: 70.0, backshell_od: 40.5, recp_rear_od: 41.4, endbell_lip_od: 37.5 },
@@ -394,24 +394,28 @@ pub(crate) fn layout_contact_pins(pin_count: usize, cavity_r: f64) -> Vec<[f64; 
     }
 }
 
-/// 45° 모따기(챔퍼) 사각 플랜지 + 마스터 키(`0°`, +u) 방향 반원 정렬 노치 2D 외곽 다각형을 생성합니다.
-/// (VG95234 Style A/B Shell 20 STEP 실측 반영)
-fn chamfered_square_flange_polygon(half_w: f64, chamfer: f64, notch_r: f64) -> Vec<Value> {
+/// 45° 모따기(챔퍼) 사각 플랜지 + 마스터 키(`0°`, +u) 방향 완만한 원호 정렬 노치 2D 외곽 다각형을 생성합니다.
+/// (`vg95234a-20.stp` 실측: `38.0×38.0`, 챔퍼 `2.143mm`, 원호 `R=3.18mm` 중심 `21.42mm` / 깊이 `0.76mm` / 폭 `4.126mm`)
+fn chamfered_square_flange_polygon(half_w: f64, chamfer: f64, notch_r: f64, notch_depth: f64) -> Vec<Value> {
     let c = chamfer.clamp(1.2, (half_w * 0.16).max(1.4));
-    let nr = notch_r.clamp(1.2, 2.8);
-    let mut pts = Vec::with_capacity(16);
-    // +u 변(0° 마스터 키 방향): 아래쪽 → 반원 정렬 노치 → 위쪽
+    let nr = notch_r.clamp(1.6, (half_w * 0.30).max(2.0));
+    let nd = notch_depth.clamp(0.35, (nr * 0.65).max(0.5));
+    let cx = half_w + (nr - nd);
+    let dx = cx - half_w;
+    let half_chord = (nr * nr - dx * dx).max(0.25).sqrt();
+    let alpha = (half_chord / nr).clamp(0.05, 0.99).asin();
+    let mut pts = Vec::with_capacity(20);
+    // +u 변(0° 마스터 키 방향): 아래쪽 → 외곽 중심 원호 스캘롭 노치 → 위쪽
     pts.push(json!([half_w, -(half_w - c)]));
-    pts.push(json!([half_w, -nr]));
-    let n_arc = 6usize;
+    pts.push(json!([half_w, -half_chord]));
+    let n_arc = 8usize;
     for i in 1..n_arc {
-        let a = -PI * 0.5 + PI * (i as f64) / (n_arc as f64);
-        // x축 안쪽(-u)으로 파인 반원 노치 (depth ≈ nr * 0.55)
-        let nx = half_w - nr * 0.55 * a.cos();
+        let a = -alpha + 2.0 * alpha * (i as f64) / (n_arc as f64);
+        let nx = cx - nr * a.cos();
         let ny = nr * a.sin();
         pts.push(json!([nx, ny]));
     }
-    pts.push(json!([half_w, nr]));
+    pts.push(json!([half_w, half_chord]));
     pts.push(json!([half_w, half_w - c]));
     // 나머지 3개 45° 모따기 코너
     pts.push(json!([half_w - c, half_w]));
@@ -975,7 +979,7 @@ impl BuildCtx {
         let r_path = r_barrel + groove_d * 0.5 - cut_depth;
         let s_front = flange_t + mate_protrusion;
         let s_top = s_front + 0.8;
-        let s_bot = (flange_t + 4.8).min(s_front - 6.0);
+        let s_bot = (flange_t + 6.95).min(s_front - 6.0);
 
         if s_top > s_bot + 1.5 {
             let sk_name = format!("VG_{cid}_GrooveSk");
@@ -1390,6 +1394,7 @@ fn build_receptacle(
     spec: Vg95234ShellSpec,
     with_backshell: bool,
     is_angle90: bool,
+    is_dummy: bool,
     boot_clock_deg: f64,
     boot_bend_deg: f64,
     origin: [f64; 3],
@@ -1408,16 +1413,17 @@ fn build_receptacle(
 ) -> Result<BuiltConnector, PluginError> {
     let mut ctx = BuildCtx::new();
     let r_barrel = spec.barrel_od * 0.5;
-    let wall = (spec.barrel_od * 0.085).clamp(1.5, 3.0);
+    let wall = (spec.barrel_od * 0.104).clamp(1.8, 3.8);
     let r_cavity = (r_barrel - wall).max(3.5);
     let hw = spec.flange_w * 0.5;
     let hp = spec.hole_pitch * 0.5;
     let hole_r = spec.hole_d * 0.5;
-    let chamfer = (spec.flange_w * 0.056).clamp(1.6, 3.5);
-    let notch_r = (spec.flange_w * 0.054).clamp(1.4, 2.4);
+    let chamfer = (spec.flange_w * (2.143 / 38.0)).clamp(1.4, 3.8);
+    let notch_r = (spec.flange_w * (3.18 / 38.0)).clamp(1.8, 5.4);
+    let notch_depth = (spec.flange_w * (0.76 / 38.0)).clamp(0.45, 1.3);
 
-    // 1) 사각 취부 플랜지 (STEP 실측: 45° 모따기 코너 + 마스터 키 0°(+u) 반원 정렬 노치 + 4볼트 홀 + 중앙 보어)
-    let flange_seed = [0.5 * (r_cavity + hw - notch_r * 0.6), 0.0];
+    // 1) 사각 취부 플랜지 (vg95234a-20.stp 실측: 38.0×38.0, 45° 모따기 2.143mm, 0° 완만한 원호 스캘롭 깊이 0.76mm)
+    let flange_seed = [0.5 * (r_cavity + hw - notch_depth), 0.0];
     let flange_body = ctx.extrude_2d_profile(
         &format!("VG_{cid}_FlangeSk"),
         &format!("VG95234_{cid}_Flange"),
@@ -1427,7 +1433,7 @@ fn build_receptacle(
         spec.flange_t,
         flange_seed,
         || {
-            let poly = chamfered_square_flange_polygon(hw, chamfer, notch_r);
+            let poly = chamfered_square_flange_polygon(hw, chamfer, notch_r, notch_depth);
             run_cmd("sketch.line", json!({ "points": poly, "closed": true }))?;
             run_cmd("sketch.circle.center", json!({ "center": [0.0, 0.0], "radius": r_cavity }))?;
             for (hx, hy) in [(hp, hp), (-hp, hp), (-hp, -hp), (hp, -hp)] {
@@ -1439,15 +1445,30 @@ fn build_receptacle(
     ctx.shell_bodies.push(flange_body.clone());
 
     // 2) 동축 쉘 통합 회전체 (`Barrel + Rear [+ Backshell]`) — 단일 `solid.revolve` 1회! (host_calls 10~15회 -> 4회)
-    let rear_boss_len = (spec.recp_total_len - spec.mate_protrusion - spec.flange_t).max(6.5);
+    //    vg95234a-20.stp 실측: 전면 배럴 19.00mm(끝단 0.75mm 외측 챔퍼) + 플랜지 3.99mm + 후면 배럴 10.82mm = 총 33.81mm
+    let rear_boss_len = if is_dummy {
+        0.0
+    } else {
+        (spec.recp_total_len - spec.mate_protrusion - spec.flange_t).max(6.5)
+    };
     let rear_r = (spec.recp_rear_od * 0.5).max(r_cavity + 0.8);
-    let rear_in = (r_cavity * 0.82).max(2.5);
+    let rear_in = (rear_r - (spec.recp_rear_od * 0.060).clamp(1.2, 2.2)).max(2.5);
     let s_front = spec.flange_t + spec.mate_protrusion;
-    let use_straight_bs = with_backshell && !is_angle90;
+    let tip_ch = (wall * 0.21).clamp(0.45, 0.85);
+    let use_straight_bs = !is_dummy && with_backshell && !is_angle90;
     let bs_len = (spec.backshell_od * 0.72).clamp(12.0, 26.0);
     let bs_r = spec.backshell_od * 0.5;
     let bs_in = (bs_r * 0.62).max(2.5).min(rear_in).min(bs_r - 1.2);
-    let shell_profile: Vec<[f64; 2]> = if use_straight_bs {
+    let shell_profile: Vec<[f64; 2]> = if is_dummy {
+        // VG95234 Style BOD (Dummy Receptacle): 후면 배럴 없음, L3 = flange_t + mate_protrusion (Shell 20: 22.99mm)
+        vec![
+            [0.0, r_cavity],
+            [0.0, r_barrel],
+            [s_front - tip_ch, r_barrel],
+            [s_front, r_barrel - tip_ch],
+            [s_front, r_cavity],
+        ]
+    } else if use_straight_bs {
         let s_bs = -rear_boss_len - bs_len;
         vec![
             [s_bs, bs_in],
@@ -1456,7 +1477,8 @@ fn build_receptacle(
             [-rear_boss_len, rear_r],
             [0.0, rear_r],
             [0.0, r_barrel],
-            [s_front, r_barrel],
+            [s_front - tip_ch, r_barrel],
+            [s_front, r_barrel - tip_ch],
             [s_front, r_cavity],
             [0.0, r_cavity],
             [0.0, rear_in],
@@ -1469,7 +1491,8 @@ fn build_receptacle(
             [-rear_boss_len, rear_r],
             [0.0, rear_r],
             [0.0, r_barrel],
-            [s_front, r_barrel],
+            [s_front - tip_ch, r_barrel],
+            [s_front, r_barrel - tip_ch],
             [s_front, r_cavity],
             [0.0, r_cavity],
             [0.0, rear_in],
@@ -1507,8 +1530,10 @@ fn build_receptacle(
     }
     ctx.shell_bodies.push(barrel_body);
 
-    // 3) 후면 90° 엘보 또는 스트레이트 부트 리텐션 립 + 고무 부트
-    let (port_pt, port_dir) = if is_angle90 {
+    // 3) 후면 90° 엘보 또는 스트레이트 부트 리텐션 립 + 고무 부트 (Style BOD 더미 리셉터클은 후면 배럴/포트 없음)
+    let (port_pt, port_dir) = if is_dummy {
+        (origin, vec_scale(w, -1.0))
+    } else if is_angle90 {
         let elbow_start = vec_sub(origin, vec_scale(w, (rear_boss_len - 1.0).max(2.0)));
         ctx.build_angled_elbow_and_boot(
             cid,
@@ -1576,7 +1601,9 @@ fn build_receptacle(
     let r_sock_out = cm.socket_outer_mm * 0.5;
     let r_sock_bore = cm.socket_bore_mm * 0.5;
 
-    if in_preview {
+    if is_dummy {
+        // Style BOD (Dummy Receptacle): 절연 인서트·핀/소켓 없는 중공 더스트/거치용 리셉터클
+    } else if in_preview {
         // v1.39.2: 미리보기 고속 외형 유지형 — 바요넷 홈 컷·내측 키 리브·핀/소켓 배열·구멍 절삭만 생략
         let ins_body = ctx.extrude_cylinder(
             &format!("VG_{cid}_InsertSk"),
@@ -1637,14 +1664,18 @@ fn build_receptacle(
         hide_sketches_in_browser(&ctx.owned_sketches);
     }
 
-    let style_label = if is_angle90 {
+    let style_label = if is_dummy {
+        "dummy_bod"
+    } else if is_angle90 {
         "angle90"
     } else if with_backshell {
         "straight"
     } else {
         "box_mount"
     };
-    let grp_tag = if is_angle90 {
+    let grp_tag = if is_dummy {
+        "BOD".to_string()
+    } else if is_angle90 {
         format!("{}°", boot_bend_deg.round() as i32)
     } else if with_backshell {
         "B".to_string()
@@ -1670,7 +1701,7 @@ fn build_receptacle(
     let record = json!({
         "connector_id": cid,
         "hardware_family": "vg95234",
-        "connector_type": if with_backshell { "receptacle_wall" } else { "receptacle_box" },
+        "connector_type": if is_dummy { "receptacle_dummy" } else if with_backshell { "receptacle_wall" } else { "receptacle_box" },
         "backshell_style": if is_angle90 { "angle90" } else { "straight" },
         "finish": finish,
         "origin_mm": origin,
@@ -2455,7 +2486,7 @@ pub(crate) fn update_create_vg95234_dialog(values_str: &str) -> Result<String, P
                 }
             }
             if let Some(ct) = rec.get("connector_type").and_then(|v| v.as_str()) {
-                if matches!(ct, "plug" | "receptacle_wall" | "receptacle_box" | "mated_pair") {
+                if matches!(ct, "plug" | "receptacle_wall" | "receptacle_box" | "receptacle_dummy" | "mated_pair") {
                     patch.insert("connector_type".to_string(), json!({ "default": ct }));
                 }
             }
@@ -2813,7 +2844,7 @@ pub(crate) fn build_vg95234_for_harness_end_ex(
         let plug_is_pins = resolve_vg95234_is_male_pins("plug", contact_gender);
         let recp_is_pins = !plug_is_pins;
         let recp = build_receptacle(
-            &j_id, spec, false, false, 0.0, 90.0, origin, u, v, w, pin_cnt, 12, recp_is_pins,
+            &j_id, spec, false, false, false, 0.0, 90.0, origin, u, v, w, pin_cnt, 12, recp_is_pins,
             "olive_drab", 25.0, hide_sketches, false, false, in_preview,
         )?;
         let overlap = (spec.mate_protrusion * 0.72).clamp(8.0, 16.0);
@@ -2842,10 +2873,11 @@ pub(crate) fn build_vg95234_for_harness_end_ex(
         }
         (p_id, "mated_pair", if plug_is_pins { "pin" } else { "socket" }, plug.port_pt, plug.port_dir)
     } else if vg_conn_kind == "receptacle_wall" || vg_conn_kind == "receptacle" || vg_conn_kind == "receptacle_box" {
-        let with_bs = vg_conn_kind != "receptacle_box" || is_angle90;
+        // vg95234a-20.stp / vg95234b-20.stp 실측: 일자 벽면·박스 리셉터클은 후면 연장 백쉘 없이 총 33.81mm 단차 쉘 유지
+        let with_bs = is_angle90;
         let recp_is_pins = resolve_vg95234_is_male_pins("receptacle_wall", contact_gender);
         let recp = build_receptacle(
-            &cid, spec, with_bs, is_angle90, boot_clock_deg, bend_deg,
+            &cid, spec, with_bs, is_angle90, false, boot_clock_deg, bend_deg,
             origin, u, v, w, pin_cnt, 26, recp_is_pins, "olive_drab", 25.0,
             hide_sketches, false, false, in_preview,
         )?;
@@ -3140,7 +3172,7 @@ pub(crate) fn execute_create_vg95234(params: &str) -> Result<String, PluginError
     let is_pair = matches!(p.connector_type.as_str(), "mated_pair" | "mated_pair_90");
     let is_recp = matches!(
         p.connector_type.as_str(),
-        "receptacle_box" | "receptacle_wall" | "style_a_receptacle" | "style_b_receptacle"
+        "receptacle_box" | "receptacle_wall" | "receptacle_dummy" | "style_a_receptacle" | "style_b_receptacle" | "style_bod_dummy"
     );
     let mut created: Vec<BuiltConnector> = Vec::new();
 
@@ -3160,6 +3192,7 @@ pub(crate) fn execute_create_vg95234(params: &str) -> Result<String, PluginError
         let recp = build_receptacle(
             &j_id,
             spec,
+            false,
             false,
             false,
             0.0,
@@ -3214,13 +3247,17 @@ pub(crate) fn execute_create_vg95234(params: &str) -> Result<String, PluginError
         } else {
             base_id.to_string()
         };
-        let with_bs = matches!(p.connector_type.as_str(), "receptacle_wall" | "style_b_receptacle") || is_angle90;
+        // vg95234a-20.stp / vg95234b-20.stp 실측: 일자 벽면·박스 리셉터클은 후면 연장 백쉘 없이 총 33.81mm 단차 쉘 유지
+        // Style BOD (receptacle_dummy): 후면 배럴·인서트·핀 없는 더미 리셉터클 (L3 = flange_t + mate_protrusion)
+        let is_dummy = matches!(p.connector_type.as_str(), "receptacle_dummy" | "style_bod_dummy");
+        let with_bs = !is_dummy && is_angle90;
         let recp_is_pins = resolve_vg95234_is_male_pins("receptacle_wall", &p.contact_gender);
         let recp = build_receptacle(
             &cid,
             spec,
             with_bs,
-            is_angle90,
+            !is_dummy && is_angle90,
+            is_dummy,
             boot_clock_deg,
             boot_bend_deg,
             origin,
