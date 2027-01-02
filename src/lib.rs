@@ -47,12 +47,16 @@ fn changes_harness_records(entry: &str) -> bool {
 }
 
 pub fn execute_entry(entry: &str, params: &str) -> Result<String, PluginError> {
+    let _cache_guard = host::enter_entry_cache();
     let _ = host::take_storage_write_error();
     let mut result = dispatch_entry(entry, params);
     if let (Ok(_), Some(e)) = (&result, host::take_storage_write_error()) {
         // 형상만 바뀌고 기록이 남지 않는 상태를 막기 위해 작업 전체를 실패로 돌려줍니다.
         host::log(host::Level::Error, &format!("[Harness-Storage] {entry}: 하네스 기록을 저장하지 못해 작업을 취소합니다: {e:?}"));
         result = Err(e);
+    }
+    if result.is_ok() {
+        host::flush_appearance_batch();
     }
     if result.is_ok() && changes_harness_records(entry) {
         let is_readonly_compare = entry == "import-wire-netlist"
@@ -112,6 +116,7 @@ fn dispatch_entry(entry: &str, params: &str) -> Result<String, PluginError> {
 }
 
 pub fn update_dialog_fields(entry: &str, values: &str) -> Result<String, PluginError> {
+    let _cache_guard = host::enter_entry_cache();
     match entry {
         "auto-spline-harness"
         | "route-harness"
@@ -164,7 +169,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.39.3");
+        assert_eq!(manifest["version"], "1.39.4");
         assert_eq!(manifest["min_host_version"], "0.80.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -17721,6 +17726,64 @@ mod tests {
         assert!(!log.iter().any(|(c, _)| c == "sketch.spline3d" || c == "solid.pipe"), "preview must skip bayonet groove pipe cuts");
         assert!(log.iter().filter(|(c, v)| c == "solid.extrude" && v.get("operation").and_then(|x| x.as_str()) == Some("cut")).count() == 0);
         assert!(!log.iter().any(|(c, _)| c == "browser.visibility"), "preview must skip browser.visibility");
+    }
+
+    #[test]
+    fn test_v1394_inspect_cache_and_appearance_batch() {
+        let log: Rc<RefCell<Vec<(String, Value)>>> = Rc::new(RefCell::new(Vec::new()));
+        let log_c = log.clone();
+        let inspect_seq = Rc::new(RefCell::new(0usize));
+        let insp_c = inspect_seq.clone();
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or_else(|_| json!({}));
+                log_c.borrow_mut().push((cmd.to_string(), v));
+                if cmd == "document.inspect" {
+                    let mut n = insp_c.borrow_mut();
+                    *n += 1;
+                    return Ok(json!({ "bodies": [format!("B{n}")], "seq": *n }).to_string());
+                }
+                Ok("{}".to_string())
+            },
+            || {
+                let _g = host::enter_entry_cache();
+                let q = json!({ "bodies": "names", "timeline": "summary" }).to_string();
+                let r1 = host::run_command("document.inspect", &q)?;
+                let r2 = host::run_command("document.inspect", &q)?;
+                assert_eq!(r1, r2, "second identical document.inspect must hit cache");
+
+                // Simple appearance.assign batches by color and preserves lightweight inspect cache.
+                host::run_command("appearance.assign", &json!({ "bodies": ["A"], "color": "#111111" }).to_string())?;
+                host::run_command("appearance.assign", &json!({ "bodies": ["B"], "color": "#111111" }).to_string())?;
+                host::run_command("appearance.assign", &json!({ "bodies": ["C"], "color": "#222222" }).to_string())?;
+                // Override B to #222222 -> last-write-wins!
+                host::run_command("appearance.assign", &json!({ "bodies": ["B"], "color": "#222222" }).to_string())?;
+                let r3 = host::run_command("document.inspect", &q)?;
+                assert_eq!(r1, r3, "appearance.assign must keep lightweight inspect cache");
+
+                // Mutating command invalidates inspect cache.
+                host::run_command("solid.pipe", &json!({ "body_name": "P" }).to_string())?;
+                let r4 = host::run_command("document.inspect", &q)?;
+                assert_ne!(r1, r4, "solid.pipe must invalidate inspect cache");
+
+                host::flush_appearance_batch();
+                Ok::<(), PluginError>(())
+            },
+        );
+        assert!(res.is_ok(), "cache/batch test failed: {res:?}");
+        let entries = log.borrow();
+        let insp_hits = entries.iter().filter(|(c, _)| c == "document.inspect").count();
+        assert_eq!(insp_hits, 2, "expected 2 actual document.inspect calls (cached 2 of 4)");
+        let apps: Vec<&Value> = entries
+            .iter()
+            .filter(|(c, _)| c == "appearance.assign")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(apps.len(), 2, "4 appearance.assign calls must collapse to 2 color batches");
+        assert_eq!(apps[0]["color"], "#111111");
+        assert_eq!(apps[0]["bodies"], json!(["A"]));
+        assert_eq!(apps[1]["color"], "#222222");
+        assert_eq!(apps[1]["bodies"], json!(["C", "B"]));
     }
 }
 #[cfg(test)]

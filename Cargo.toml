@@ -1,6 +1,6 @@
 [package]
 name = "wire-harness-suite"
-version = "1.39.3"
+version = "1.39.4"
 edition = "2021"
 description = "SolidCraft Unified Wire Harness, Polarity & VG95234 Connector Ports Suite"
 
@@ -20,5 +20,4 @@ wit-bindgen = "0.64"
 opt-level = "s"
 lto = true
 codegen-units = 1
-panic = "abort"
 strip = true

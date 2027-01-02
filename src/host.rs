@@ -370,9 +370,11 @@ mod imp {
         MOCK_UI_CLEARS.with(|uc| uc.borrow_mut().clear());
         MOCK_PANEL_VIS.with(|pv| pv.borrow_mut().clear());
         crate::panel_mod::reset_last_event_for_test();
+        super::reset_entry_cache_for_test();
         MOCK_HANDLER.with(|h| *h.borrow_mut() = Some(Box::new(handler)));
         let res = f();
         MOCK_HANDLER.with(|h| *h.borrow_mut() = None);
+        super::reset_entry_cache_for_test();
         let logs = MOCK_LOGS.with(|logs| std::mem::take(&mut *logs.borrow_mut()));
         (res, logs)
     }
@@ -532,17 +534,231 @@ pub fn truncate_log_message_utf8(message: &str, max_bytes: usize) -> std::borrow
 
 thread_local! {
     static STORAGE_WRITE_ERROR: std::cell::RefCell<Option<PluginError>> = const { std::cell::RefCell::new(None) };
+    static ENTRY_CACHE: std::cell::RefCell<EntryCacheState> = std::cell::RefCell::new(EntryCacheState::default());
+}
+
+#[derive(Default)]
+struct EntryCacheState {
+    depth: u32,
+    inspect_cache: std::collections::HashMap<String, String>,
+    /// Ordered `(color_hex, bodies)` buckets for deferred simple `appearance.assign` batching.
+    pending_appearances: Vec<(String, Vec<String>)>,
+}
+
+/// RAII guard enabling scoped `document.inspect` caching and `appearance.assign` color batching
+/// for the lifetime of a single top-level plugin entry call.
+pub struct EntryCacheGuard;
+
+impl Drop for EntryCacheGuard {
+    fn drop(&mut self) {
+        let should_clear = ENTRY_CACHE.with(|c| {
+            let mut st = c.borrow_mut();
+            if st.depth > 0 {
+                st.depth -= 1;
+            }
+            if st.depth == 0 {
+                st.inspect_cache.clear();
+                st.pending_appearances.clear();
+                true
+            } else {
+                false
+            }
+        });
+        let _ = should_clear;
+    }
+}
+
+pub fn enter_entry_cache() -> EntryCacheGuard {
+    ENTRY_CACHE.with(|c| {
+        let mut st = c.borrow_mut();
+        st.depth += 1;
+    });
+    EntryCacheGuard
+}
+
+#[cfg(test)]
+pub fn reset_entry_cache_for_test() {
+    ENTRY_CACHE.with(|c| {
+        let mut st = c.borrow_mut();
+        st.depth = 0;
+        st.inspect_cache.clear();
+        st.pending_appearances.clear();
+    });
+}
+
+fn inspect_args_lightweight(args_json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(args_json)
+        .ok()
+        .and_then(|v| v.get("bodies").cloned())
+        .map(|b| matches!(b.as_str(), Some("names" | "none")) || b.as_bool() == Some(false))
+        .unwrap_or(false)
+}
+
+fn is_readonly_cmd(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "document.inspect"
+            | "plugin.preview"
+            | "storage.get"
+            | "browser.find"
+            | "measure.distance"
+            | "measure.angle"
+            | "measure.mass"
+            | "measure.interference"
+            | "measure.body_info"
+            | "model.faces"
+            | "model.edges"
+    )
+}
+
+fn needs_appearance_flush_before(cmd: &str, args: &str) -> bool {
+    if matches!(
+        cmd,
+        "solid.remove"
+            | "solid.delete"
+            | "solid.combine"
+            | "solid.boolean"
+            | "solid.join"
+            | "solid.cut"
+            | "solid.rename"
+            | "timeline.delete"
+            | "timeline.rollback"
+            | "timeline.suppress"
+            | "browser.delete"
+            | "browser.rename"
+            | "export.step"
+            | "export.stl"
+            | "export.obj"
+            | "export.glb"
+            | "file.save"
+            | "document.save"
+    ) {
+        return true;
+    }
+    if cmd == "document.inspect" && !inspect_args_lightweight(args) {
+        return true;
+    }
+    false
+}
+
+fn try_parse_simple_appearance(args: &str) -> Option<(Vec<String>, String)> {
+    let val = serde_json::from_str::<serde_json::Value>(args).ok()?;
+    let obj = val.as_object()?;
+    if obj.len() != 2 {
+        return None;
+    }
+    let color = obj.get("color")?.as_str()?.trim();
+    if color.is_empty() {
+        return None;
+    }
+    let bodies_val = obj.get("bodies")?;
+    let bodies: Vec<String> = match bodies_val {
+        serde_json::Value::String(s) => {
+            if s.is_empty() { return None; }
+            vec![s.clone()]
+        }
+        serde_json::Value::Array(arr) => {
+            if arr.is_empty() { return None; }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(item.as_str()?.to_string());
+            }
+            out
+        }
+        _ => return None,
+    };
+    Some((bodies, color.to_string()))
+}
+
+/// Flushes all queued simple `appearance.assign` calls batched by color (1 host call per unique color).
+pub fn flush_appearance_batch() {
+    let batches: Vec<(String, Vec<String>)> = ENTRY_CACHE.with(|c| {
+        let mut st = c.borrow_mut();
+        std::mem::take(&mut st.pending_appearances)
+    });
+    for (color, bodies) in batches {
+        if bodies.is_empty() {
+            continue;
+        }
+        let payload = serde_json::json!({ "bodies": bodies, "color": color }).to_string();
+        let _ = imp::run_command("appearance.assign", &payload);
+    }
 }
 
 /// 호스트 명령을 실행합니다. `storage.patch` 실패는 호출한 쪽이 무시하더라도 기억해 두어,
 /// `execute_entry`가 저장되지 않은 작업을 "ok"로 끝내지 않게 합니다.
 pub fn run_command(cmd: &str, args: &str) -> Result<String, PluginError> {
+    let cache_active = ENTRY_CACHE.with(|c| c.borrow().depth > 0);
+    if cache_active {
+        if cmd == "appearance.assign" {
+            if let Some((bodies, color)) = try_parse_simple_appearance(args) {
+                ENTRY_CACHE.with(|c| {
+                    let mut st = c.borrow_mut();
+                    // Keep lightweight document.inspect entries (names/none/false) valid across pure color edits.
+                    st.inspect_cache.retain(|k, _| inspect_args_lightweight(k));
+                    for body in &bodies {
+                        for (_, list) in st.pending_appearances.iter_mut() {
+                            list.retain(|b| b != body);
+                        }
+                    }
+                    if let Some((_, list)) = st
+                        .pending_appearances
+                        .iter_mut()
+                        .find(|(col, _)| col.eq_ignore_ascii_case(&color))
+                    {
+                        for body in bodies {
+                            if !list.contains(&body) {
+                                list.push(body);
+                            }
+                        }
+                    } else {
+                        st.pending_appearances.push((color, bodies));
+                    }
+                });
+                return Ok(r#"{"bodies":[],"faces":[],"components":[],"appearance":null}"#.to_string());
+            } else {
+                // Non-simple appearance.assign (clear / pbr / emissive / faces / components): flush first so ordering holds.
+                flush_appearance_batch();
+            }
+        } else if needs_appearance_flush_before(cmd, args) {
+            flush_appearance_batch();
+        }
+
+        if cmd == "document.inspect" {
+            if let Some(cached) = ENTRY_CACHE.with(|c| c.borrow().inspect_cache.get(args).cloned()) {
+                return Ok(cached);
+            }
+        }
+    }
+
     let result = imp::run_command(cmd, args);
     if let (Err(e), "storage.patch") = (&result, cmd) {
         STORAGE_WRITE_ERROR.with(|s| {
             s.borrow_mut().get_or_insert_with(|| e.clone());
         });
     }
+
+    if cache_active {
+        if cmd == "document.inspect" {
+            if let Ok(ref raw) = result {
+                ENTRY_CACHE.with(|c| {
+                    c.borrow_mut()
+                        .inspect_cache
+                        .insert(args.to_string(), raw.clone());
+                });
+            }
+        } else if !is_readonly_cmd(cmd) {
+            ENTRY_CACHE.with(|c| {
+                let mut st = c.borrow_mut();
+                if cmd == "appearance.assign" {
+                    st.inspect_cache.retain(|k, _| inspect_args_lightweight(k));
+                } else {
+                    st.inspect_cache.clear();
+                }
+            });
+        }
+    }
+
     result
 }
 
