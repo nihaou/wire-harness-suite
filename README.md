@@ -1,10 +1,10 @@
 # 와이어 하네스 통합 스위트 (`wire-harness-suite`)
 
-SolidCraft(`0.77.0+`)용 3D 와이어 하네스 설계·라우팅·DRC·전개도·BOM 통합 플러그인입니다.
+SolidCraft(`0.80.0+` 전용)용 3D 와이어 하네스 설계·라우팅·DRC·전개도·BOM 통합 플러그인입니다.
 
 - **플러그인 ID**: `wire-harness-suite`
-- **최신 버전**: `v1.37.1` ([Releases](https://github.com/nihaou/wire-harness-suite/releases/latest))
-- **지원 호스트**: SolidCraft `0.77.0+` (31/32 엔트리 한도 준수, `0.80.0` `plugin check` 검증 완료)
+- **최신 버전**: `v1.39.1` ([Releases](https://github.com/nihaou/wire-harness-suite/releases/latest))
+- **지원 호스트**: SolidCraft `0.80.0+` 전용 (31/32 엔트리 한도 준수, `0.80.0` `plugin check` 검증 완료)
 - **변경 이력**: [CHANGES.md](./CHANGES.md)
 
 ---
@@ -13,7 +13,7 @@ SolidCraft(`0.77.0+`)용 3D 와이어 하네스 설계·라우팅·DRC·전개�
 
 ### 1. SolidCraft 데스크톱 앱에서 설치 (권장)
 
-1. [최신 릴리즈 페이지](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 **`wire-harness-suite-v1.37.1-install.zip`** (또는 `wire-harness-suite-1.37.1.zip`)을 다운로드합니다.
+1. [최신 릴리즈 페이지](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 **`wire-harness-suite-v1.39.1-install.zip`** (또는 `wire-harness-suite-v1.39.1.zip`)을 다운로드합니다.
 2. SolidCraft를 실행한 뒤 플러그인 설정 화면을 엽니다.
    - **Windows / Linux**: `File` → `Settings` → `Plugins` (또는 `Preferences` → `Plugins`)
    - **macOS**: `SolidCraft` → `Preferences...` → `Plugins`
@@ -27,19 +27,19 @@ SolidCraft(`0.77.0+`)용 3D 와이어 하네스 설계·라우팅·DRC·전개�
 1. 먼저 **드라이런(`dry_run: true`)** 으로 매니페스트·권한·승인 토큰을 확인합니다.
 
 ```bash
-solidcraft-cli exec plugin.install '{"path":"wire-harness-suite-v1.37.1-install.zip","dry_run":true}'
+solidcraft-cli exec plugin.install '{"path":"wire-harness-suite-v1.39.1-install.zip","dry_run":true}'
 ```
 
 **Windows PowerShell**에서는 따옴표 이스케이프를 아래처럼 사용하세요.
 
 ```powershell
-solidcraft-cli exec plugin.install '{\"path\":\"wire-harness-suite-v1.37.1-install.zip\",\"dry_run\":true}'
+solidcraft-cli exec plugin.install '{\"path\":\"wire-harness-suite-v1.39.1-install.zip\",\"dry_run\":true}'
 ```
 
 2. 위 명령 결과에 포함된 승인 값(`approval`, `archive`, `approve`)을 넣어 실제로 설치합니다.
 
 ```bash
-solidcraft-cli --keep-plugin-approvals exec plugin.install '{"path":"wire-harness-suite-v1.37.1-install.zip","approval":"<DRY_RUN_APPROVAL>","archive":"<DRY_RUN_ARCHIVE>","approve":{...}}'
+solidcraft-cli --keep-plugin-approvals exec plugin.install '{"path":"wire-harness-suite-v1.39.1-install.zip","approval":"<DRY_RUN_APPROVAL>","archive":"<DRY_RUN_ARCHIVE>","approve":{...}}'
 ```
 
 - 별도 플러그인 폴더를 지정하려면 `--plugins-dir <DIR>` 옵션을 추가합니다.

@@ -13358,13 +13358,31 @@ pub(crate) fn update_harness_dialog_fields(
                     }
                     if let Ok(vn) = val_s.parse::<u32>() {
                         if vn != cur_wc {
-                            patch.insert("wire_count".to_string(), json!({ "value": vn }));
+                            let e = patch.entry("wire_count".to_string()).or_insert_with(|| json!({}));
+                            if let Some(o) = e.as_object_mut() {
+                                o.insert("value".to_string(), json!(vn));
+                                o.insert("visible".to_string(), json!(false));
+                            }
+                        } else {
+                            let e = patch.entry("wire_count".to_string()).or_insert_with(|| json!({}));
+                            if let Some(o) = e.as_object_mut() {
+                                o.insert("visible".to_string(), json!(false));
+                            }
+                        }
+                    } else {
+                        let e = patch.entry("wire_count".to_string()).or_insert_with(|| json!({}));
+                        if let Some(o) = e.as_object_mut() {
+                            o.insert("visible".to_string(), json!(false));
                         }
                     }
                     patch.insert("mil_pin_choice".to_string(), json!({ "visible": true, "value": val_s }));
                     merge_field_choices(&mut patch, "mil_pin_choice", choices, 32);
                 } else {
                     patch.insert("mil_pin_choice".to_string(), json!({ "visible": false }));
+                    let e = patch.entry("wire_count".to_string()).or_insert_with(|| json!({}));
+                    if let Some(o) = e.as_object_mut() {
+                        o.insert("visible".to_string(), json!(true));
+                    }
                 }
             }
         }
@@ -13828,13 +13846,31 @@ pub(crate) fn update_harness_dialog_fields(
             }
             if let Ok(vn) = val_s.parse::<u32>() {
                 if vn != cur_wc {
-                    patch.insert("wire_count".to_string(), json!({ "value": vn }));
+                    let e = patch.entry("wire_count".to_string()).or_insert_with(|| json!({}));
+                    if let Some(o) = e.as_object_mut() {
+                        o.insert("value".to_string(), json!(vn));
+                        o.insert("visible".to_string(), json!(false));
+                    }
+                } else {
+                    let e = patch.entry("wire_count".to_string()).or_insert_with(|| json!({}));
+                    if let Some(o) = e.as_object_mut() {
+                        o.insert("visible".to_string(), json!(false));
+                    }
+                }
+            } else {
+                let e = patch.entry("wire_count".to_string()).or_insert_with(|| json!({}));
+                if let Some(o) = e.as_object_mut() {
+                    o.insert("visible".to_string(), json!(false));
                 }
             }
             patch.insert("mil_pin_choice".to_string(), json!({ "visible": true, "value": val_s }));
             merge_field_choices(&mut patch, "mil_pin_choice", choices, 32);
         } else {
             patch.insert("mil_pin_choice".to_string(), json!({ "visible": false }));
+            let e = patch.entry("wire_count".to_string()).or_insert_with(|| json!({}));
+            if let Some(o) = e.as_object_mut() {
+                o.insert("visible".to_string(), json!(true));
+            }
         }
     }
 
