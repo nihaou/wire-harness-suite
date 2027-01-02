@@ -169,7 +169,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.39.7");
+        assert_eq!(manifest["version"], "1.39.8");
         assert_eq!(manifest["min_host_version"], "0.80.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -18286,6 +18286,118 @@ mod tests {
         assert_eq!(mate_out["bend_adjusted"], true);
         assert!(mate_out["receptacle_rotated_deg"].as_f64().unwrap() > 10.0, "expected receptacle rotation: {mate_out}");
         assert!(mate_out["receptacle_moved_mm"].as_f64().unwrap() <= 30.0, "exceeded 30mm max shift: {mate_out}");
+    }
+
+    #[test]
+    fn test_v1398_mate_loop_preserves_straight_exit_on_both_ends() {
+        let store: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({ "document": { "harnesses": {}, "connectors": {} } })));
+        let created: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let seq = Rc::new(RefCell::new(300u64));
+        let st_c = store.clone();
+        let cb_c = created.clone();
+        let sq_c = seq.clone();
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or_else(|_| json!({}));
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": cb_c.borrow().clone(), "timeline": [], "sketches": [] }).to_string()),
+                    "storage.get" => Ok(st_c.borrow().to_string()),
+                    "storage.patch" => {
+                        let mut d = st_c.borrow_mut();
+                        if let Some(patch) = v.get("patch").and_then(|x| x.as_object()) {
+                            for (section, val) in patch {
+                                if let Some(obj) = val.as_object() {
+                                    if d["document"].get(section).is_none() {
+                                        d["document"][section] = json!({});
+                                    }
+                                    for (k, entry) in obj {
+                                        if entry.is_null() {
+                                            if let Some(m) = d["document"][section].as_object_mut() { m.remove(k); }
+                                        } else {
+                                            d["document"][section][k] = entry.clone();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "sketch.create" | "sketch.create3d" => {
+                        let id = { let mut n = sq_c.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" => Ok(json!({ "curves": ["w1"] }).to_string()),
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" => {
+                        let id = { let mut n = sq_c.borrow_mut(); *n += 1; *n };
+                        let bn = v["body_name"].as_str().unwrap_or("Body").to_string();
+                        cb_c.borrow_mut().push(bn.clone());
+                        Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                let r1 = execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [{ "kind": "point", "point": [-40.0, 0.0, 10.0] }, { "kind": "point", "point": [40.0, 0.0, 10.0] }],
+                        "terminal_finish": "conn_xt60",
+                        "terminal_end_finish": "conn_xt60",
+                        "start_conn_gender": "male",
+                        "end_conn_gender": "female",
+                        "strip_jacket": true,
+                        "twin_polarized_no_jacket": true,
+                        "obstacle_mode": "ignore_gravity",
+                        "wire_count": 2
+                    })
+                    .to_string(),
+                )?;
+                let r2 = execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [{ "kind": "point", "point": [-40.0, 40.0, 10.0] }, { "kind": "point", "point": [40.0, 40.0, 10.0] }],
+                        "terminal_finish": "conn_xt60",
+                        "terminal_end_finish": "conn_xt60",
+                        "start_conn_gender": "female",
+                        "end_conn_gender": "male",
+                        "strip_jacket": true,
+                        "twin_polarized_no_jacket": true,
+                        "obstacle_mode": "ignore_gravity",
+                        "wire_count": 2
+                    })
+                    .to_string(),
+                )?;
+                let h1 = serde_json::from_str::<Value>(&r1).unwrap()["harness_id"].as_str().unwrap().to_string();
+                let h2 = serde_json::from_str::<Value>(&r2).unwrap()["harness_id"].as_str().unwrap().to_string();
+                let mr = execute_entry(
+                    "mate-connectors",
+                    &json!({
+                        "plug_id": format!("{h2}_S"),
+                        "receptacle_id": format!("{h1}_S"),
+                        "mate_gap_mm": 0.0,
+                        "bend_fix_mode": "auto_extend"
+                    })
+                    .to_string(),
+                )?;
+                Ok::<(String, String), PluginError>((h2, mr))
+            },
+        );
+        let (h2, _) = res.expect("auto_extend loop must succeed");
+        let rec = &store.borrow()["document"]["harnesses"][&h2];
+        let wps = rec["base_waypoints"].as_array().unwrap();
+        assert!(wps.len() >= 9, "expected full collinear straight exits on BOTH ends, got {} pts", wps.len());
+        // Verify BOTH start and end have full >=18mm (XT60 15mm boot + 3mm) straight exit!
+        let p = |i: usize| -> [f64; 3] {
+            let a = wps[i].as_array().unwrap();
+            [a[0].as_f64().unwrap(), a[1].as_f64().unwrap(), a[2].as_f64().unwrap()]
+        };
+        let n = wps.len();
+        let d_start = ((p(2)[0] - p(0)[0]).powi(2) + (p(2)[1] - p(0)[1]).powi(2) + (p(2)[2] - p(0)[2]).powi(2)).sqrt();
+        let d_end = ((p(n - 3)[0] - p(n - 1)[0]).powi(2) + (p(n - 3)[1] - p(n - 1)[1]).powi(2) + (p(n - 3)[2] - p(n - 1)[2]).powi(2)).sqrt();
+        assert!(d_start >= 17.5, "start straight boot exit too short: {d_start}");
+        assert!(d_end >= 17.5, "end straight boot exit too short: {d_end}");
     }
 }
 #[cfg(test)]

@@ -12718,11 +12718,11 @@ pub(crate) fn resolve_legacy_harness_port_from_body(body_name: &str) -> Option<(
     Some((port_id, port_rec))
 }
 
-/// 하네스의 반대쪽(이동하지 않는) 끝단 좌표·방향·권장 굽힘 반경(`req_r_mm`)·커넥터 후단 길이(`rear_mm`)·원본 경유점을 반환합니다.
+/// 하네스의 반대쪽(이동하지 않는) 끝단 좌표·방향·권장 굽힘 반경(`req_r_mm`)·이동단/고정단 후단 길이(`rear_mm`, `fixed_rear_mm`)·원본 경유점을 반환합니다.
 pub(crate) fn get_harness_bend_context(
     harness_id: &str,
     moving_is_start: bool,
-) -> Option<([f64; 3], [f64; 3], f64, f64, Vec<[f64; 3]>)> {
+) -> Option<([f64; 3], [f64; 3], f64, f64, f64, Vec<[f64; 3]>)> {
     let hmap = load_harness_records();
     let rec = hmap.get(harness_id)?;
     let mut pts: Vec<[f64; 3]> = Vec::new();
@@ -12760,15 +12760,11 @@ pub(crate) fn get_harness_bend_context(
         .unwrap_or(10.0);
     let s_fin = rec.get("terminal_finish").and_then(|v| v.as_str()).unwrap_or("none");
     let e_fin_raw = rec.get("terminal_end_finish").and_then(|v| v.as_str()).unwrap_or("same");
-    let mov_fin = if moving_is_start {
-        s_fin
-    } else if e_fin_raw == "same" {
-        s_fin
-    } else {
-        e_fin_raw
-    };
+    let e_fin = if e_fin_raw == "same" { s_fin } else { e_fin_raw };
+    let (mov_fin, fix_fin) = if moving_is_start { (s_fin, e_fin) } else { (e_fin, s_fin) };
     let (_, rear_mm) = crate::specs::builtin_connector_profile_mm(mov_fin);
-    Some((other_pt, other_dir, req_r, rear_mm, pts))
+    let (_, fixed_rear_mm) = crate::specs::builtin_connector_profile_mm(fix_fin);
+    Some((other_pt, other_dir, req_r, rear_mm, fixed_rear_mm, pts))
 }
 
 /// 커넥터 결합(Mate) 시 이동된 끝단 커넥터의 정확한 위치·결합 방향(`t_out`)·극성 회전각(`angle_deg`)으로

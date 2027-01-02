@@ -2102,11 +2102,12 @@ fn resolve_saved_end_exit_and_stem(
         .get(stub_key)
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0);
-    let stem_mm = if saved_stem > 0.5 {
-        saved_stem.clamp(0.0, 45.0)
-    } else if exit_dir.is_some() && is_builtin {
+    let stem_mm = if is_builtin && exit_dir.is_some() {
         let (_, rear_mm) = crate::specs::builtin_connector_profile_mm(finish);
-        (rear_mm * 0.45).clamp(6.0, 24.0)
+        let min_boot_stem = (rear_mm + 3.0).clamp(10.0, 32.0);
+        saved_stem.max(min_boot_stem).clamp(10.0, 36.0)
+    } else if saved_stem > 0.5 {
+        saved_stem.clamp(0.0, 45.0)
     } else if exit_dir.is_some() && is_vg {
         12.0
     } else {
@@ -2230,22 +2231,57 @@ fn ensure_terminal_leads_and_arch(
     let mut out = pts.to_vec();
     let mut changed = false;
     if let Some(su) = s_dir.filter(|_| has_s) {
-        let v = vec_sub(out[1], out[0]);
-        let l = vec_len(v);
-        let aligned = l >= s_stem * 0.65 && (vec_dot(v, su) / l.max(1e-6)) >= 0.94;
-        if !aligned {
-            out.insert(1, vec_add(out[0], vec_scale(su, s_stem)));
-            changed = true;
+        let p_mid = vec_add(out[0], vec_scale(su, s_stem * 0.55));
+        let p_out = vec_add(out[0], vec_scale(su, s_stem));
+        let v1 = vec_sub(out[1], out[0]);
+        let l1 = vec_len(v1);
+        let aligned1 = l1 >= s_stem * 0.4 && (vec_dot(v1, su) / l1.max(1e-6)) >= 0.96;
+        let aligned2 = out.len() >= 3 && {
+            let v2 = vec_sub(out[2], out[0]);
+            let l2 = vec_len(v2);
+            l2 >= s_stem * 0.85 && (vec_dot(v2, su) / l2.max(1e-6)) >= 0.96
+        };
+        if !(aligned1 && aligned2) {
+            if !aligned1 {
+                if dist3(out[1], p_out) > 1.5 {
+                    out.insert(1, p_out);
+                }
+                if dist3(out[1], p_mid) > 1.5 {
+                    out.insert(1, p_mid);
+                }
+                changed = true;
+            } else if !aligned2 && dist3(out[1], p_out) > 1.5 {
+                out.insert(2, p_out);
+                changed = true;
+            }
         }
     }
     if let Some(eu) = e_dir.filter(|_| has_e) {
         let n = out.len();
-        let v = vec_sub(out[n - 2], out[n - 1]);
-        let l = vec_len(v);
-        let aligned = l >= e_stem * 0.65 && (vec_dot(v, eu) / l.max(1e-6)) >= 0.94;
-        if !aligned {
-            out.insert(n - 1, vec_add(out[n - 1], vec_scale(eu, e_stem)));
-            changed = true;
+        let p_mid = vec_add(out[n - 1], vec_scale(eu, e_stem * 0.55));
+        let p_out = vec_add(out[n - 1], vec_scale(eu, e_stem));
+        let v1 = vec_sub(out[n - 2], out[n - 1]);
+        let l1 = vec_len(v1);
+        let aligned1 = l1 >= e_stem * 0.4 && (vec_dot(v1, eu) / l1.max(1e-6)) >= 0.96;
+        let aligned2 = n >= 3 && {
+            let v2 = vec_sub(out[n - 3], out[n - 1]);
+            let l2 = vec_len(v2);
+            l2 >= e_stem * 0.85 && (vec_dot(v2, eu) / l2.max(1e-6)) >= 0.96
+        };
+        if !(aligned1 && aligned2) {
+            if !aligned1 {
+                if dist3(out[n - 2], p_out) > 1.5 {
+                    out.insert(n - 1, p_out);
+                }
+                if dist3(out[out.len() - 2], p_mid) > 1.5 {
+                    let ins = out.len() - 1;
+                    out.insert(ins, p_mid);
+                }
+                changed = true;
+            } else if !aligned2 && dist3(out[n - 2], p_out) > 1.5 {
+                out.insert(n - 2, p_out);
+                changed = true;
+            }
         }
     }
     (out, changed)

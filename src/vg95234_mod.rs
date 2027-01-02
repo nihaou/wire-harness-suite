@@ -1039,13 +1039,15 @@ fn v_len(a: [f64; 3]) -> f64 {
 }
 
 /// 결합 시 배선이 급꺾이거나 곡률반경(`req_r_mm`)을 위반하는지 평가하고,
-/// 위반 시 자연스러운 `R_min` 우회/U턴 루프 제어점(`p_tip -> ... -> fixed_end_pt`)을 생성합니다.
+/// 위반 시 **양쪽 커넥터 부트 끝 직선 탈출(`rear_mm + 3mm`)**과 자연스러운 `R_min` 루프 제어점을 생성합니다.
 fn plan_smooth_mate_loop(
     is_start: bool,
     new_p_tip: [f64; 3],
     exit_dir: [f64; 3],
     fixed_end_pt: [f64; 3],
+    fixed_exit_dir: [f64; 3],
     rear_mm: f64,
+    fixed_rear_mm: f64,
     req_r_mm: f64,
 ) -> (f64, bool, Option<Vec<[f64; 3]>>) {
     let to_fixed = v_sub(fixed_end_pt, new_p_tip);
@@ -1055,6 +1057,7 @@ fn plan_smooth_mate_loop(
     }
     let u_to = v_scale(to_fixed, 1.0 / dist);
     let u_exit = vec_norm(exit_dir);
+    let u_fexit = vec_norm(fixed_exit_dir);
     let cos_turn = v_dot(u_exit, u_to).clamp(-1.0, 1.0);
     let turn_deg = cos_turn.acos().to_degrees();
     let needs_fix = cos_turn < 0.55 || dist < req_r_mm * 2.2;
@@ -1076,16 +1079,22 @@ fn plan_smooth_mate_loop(
         vec_norm(c)
     };
     let r = req_r_mm.max(8.0);
-    let lead_out = (rear_mm + 2.0).max(8.0);
+    let lead_out = (rear_mm + 3.0).max(10.0);
+    let f_lead_out = (fixed_rear_mm + 3.0).max(10.0);
+    let p_mid = v_add(new_p_tip, v_scale(u_exit, lead_out * 0.55));
     let p1 = v_add(new_p_tip, v_scale(u_exit, lead_out));
-    let p2 = v_add(p1, v_add(v_scale(u_exit, r * 1.1), v_scale(side_dir, r * 0.7)));
-    let p3 = v_add(p1, v_add(v_scale(u_exit, r * 1.15), v_scale(side_dir, r * 2.2)));
-    let along_frac = v_dot(to_fixed, u_to).max(r * 2.0);
-    let p4 = v_add(
-        v_add(new_p_tip, v_scale(side_dir, r * 2.4)),
-        v_scale(u_to, along_frac * 0.35),
-    );
-    let mut seq = vec![new_p_tip, p1, p2, p3, p4, fixed_end_pt];
+    let p2 = v_add(p1, v_add(v_scale(u_exit, r * 1.05), v_scale(side_dir, r * 0.75)));
+    let p3 = v_add(p1, v_add(v_scale(u_exit, r * 1.15), v_scale(side_dir, r * 2.25)));
+
+    // 반대쪽(고정단) 부트 끝 직선 탈출 + 완만한 진입 아치점 보장 (부트 옆면 관통 원천 차단!)
+    let pf_mid = v_add(fixed_end_pt, v_scale(u_fexit, f_lead_out * 0.55));
+    let pf1 = v_add(fixed_end_pt, v_scale(u_fexit, f_lead_out));
+    let to_loop_from_f = v_sub(p3, pf1);
+    let f_perp = v_sub(to_loop_from_f, v_scale(u_fexit, v_dot(to_loop_from_f, u_fexit)));
+    let f_side = if v_len(f_perp) > 1.0 { vec_norm(f_perp) } else { v_scale(side_dir, -1.0) };
+    let pf_arc = v_add(pf1, v_add(v_scale(u_fexit, r * 0.85), v_scale(f_side, r * 0.85)));
+
+    let mut seq = vec![new_p_tip, p_mid, p1, p2, p3, pf_arc, pf1, pf_mid, fixed_end_pt];
     if !is_start {
         seq.reverse();
     }
@@ -1167,9 +1176,19 @@ fn mate_connectors(p: &MateParams) -> Result<String, PluginError> {
     let init_plug_dir = v_scale(recp_dir, -1.0);
     let init_target = v_add(recp_mate, v_scale(recp_dir, eff_gap));
     let init_p_tip = v_sub(init_target, v_scale(init_plug_dir, plug_front_mm));
-    let init_turn = if let Some((plug_fixed, _, req_r, rear_mm, _)) = plug_ctx.as_ref() {
+    let init_turn = if let Some((plug_fixed, plug_fixed_t_out, req_r, rear_mm, fixed_rear_mm, _)) = plug_ctx.as_ref() {
         let is_s = harness_ref.is_some_and(|(_, hend)| hend == "start");
-        plan_smooth_mate_loop(is_s, init_p_tip, recp_dir, *plug_fixed, rear_mm.max(plug_rear_mm), *req_r)
+        let fixed_exit = v_scale(*plug_fixed_t_out, -1.0);
+        plan_smooth_mate_loop(
+            is_s,
+            init_p_tip,
+            recp_dir,
+            *plug_fixed,
+            fixed_exit,
+            rear_mm.max(plug_rear_mm),
+            *fixed_rear_mm,
+            *req_r,
+        )
     } else {
         (0.0, false, None)
     };
@@ -1184,9 +1203,9 @@ fn mate_connectors(p: &MateParams) -> Result<String, PluginError> {
     let mut recp_rotated_deg = 0.0_f64;
     let mut bend_adjusted = false;
     if bend_mode == "move_receptacle" && init_turn.1 {
-        if let Some((plug_fixed, _, req_r, _, _)) = plug_ctx.as_ref() {
+        if let Some((plug_fixed, _, req_r, _, _, _)) = plug_ctx.as_ref() {
             let mut desired_dir = vec_norm(v_sub(*plug_fixed, recp_mate));
-            if let Some((recp_fixed, _, _, _, _)) = recp_ctx.as_ref() {
+            if let Some((recp_fixed, _, _, _, _, _)) = recp_ctx.as_ref() {
                 // 두 하네스 반대쪽 끝단 사이 축으로 정렬해 양쪽 모두 급꺾임 최소화
                 let bridge = v_sub(*plug_fixed, *recp_fixed);
                 if v_len(bridge) > 1e-3 {
@@ -1264,10 +1283,19 @@ fn mate_connectors(p: &MateParams) -> Result<String, PluginError> {
 
     // ① 선 길이 자동 연장 루프 또는 ③ 경고 처리
     let mut override_loop: Option<Vec<[f64; 3]>> = None;
-    if let Some((plug_fixed, _, req_r, rear_mm, _)) = plug_ctx.as_ref() {
+    if let Some((plug_fixed, plug_fixed_t_out, req_r, rear_mm, fixed_rear_mm, _)) = plug_ctx.as_ref() {
         let is_s = harness_ref.is_some_and(|(_, hend)| hend == "start");
-        let (turn_deg, needs_fix, loop_opt) =
-            plan_smooth_mate_loop(is_s, new_p_tip, recp_dir, *plug_fixed, rear_mm.max(plug_rear_mm), *req_r);
+        let fixed_exit = v_scale(*plug_fixed_t_out, -1.0);
+        let (turn_deg, needs_fix, loop_opt) = plan_smooth_mate_loop(
+            is_s,
+            new_p_tip,
+            recp_dir,
+            *plug_fixed,
+            fixed_exit,
+            rear_mm.max(plug_rear_mm),
+            *fixed_rear_mm,
+            *req_r,
+        );
         if needs_fix {
             match bend_mode {
                 "auto_extend" => {
