@@ -214,8 +214,8 @@ fn build_corrugated_ribs_on_curve(
     // v1.8.1: 초고속 생성 & 미리보기 1:1 일치 + 깔끔한 브라우저 트리
     // - SMLib의 느린 불리언 join(O(N^2))을 완전히 제거하고 검증된 "operation": "new" (최대 32개 사다리꼴 리브)로 복귀
     // - 생성된 리브 바디들은 execute_add_sleeve에서 browser.group 단일 폴더로 깔끔하게 정리
-    let eff_pitch = pitch_mm.max(1.5).max(span_total / 60.0);
-    let n_ribs = ((span_total / eff_pitch).floor() as usize).clamp(1, 60);
+    let eff_pitch = pitch_mm.max(1.5).max(span_total / 32.0);
+    let n_ribs = ((span_total / eff_pitch).floor() as usize).clamp(1, 32);
     let mut built_ok = 0usize;
     let rib_base_w = (eff_pitch * 0.72).clamp(1.2, 16.0);
     let rib_top_w = (rib_base_w * 0.44).clamp(0.6, 10.0);

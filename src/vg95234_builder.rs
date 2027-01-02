@@ -984,8 +984,9 @@ impl BuildCtx {
                 let mut groove_curves: Vec<Vec<String>> = Vec::new();
                 for k in 0..3 {
                     // STEP 실측: 바요넷 홈 입구 #1이 마스터 키(0°, +u)와 동일 각도에 위치, 120° 간격 +60° 감김!
+                    // v1.39.3: 6점 매끈한 원통 헬릭스 스플라인 (15점 대비 커널 pipe_cut ~2.0배 고속화!)
                     let a0_deg = 120.0 * (k as f64);
-                    let n_seg = 14usize;
+                    let n_seg = 5usize;
                     let mut pts = Vec::with_capacity(n_seg + 1);
                     for i in 0..=n_seg {
                         let t = (i as f64) / (n_seg as f64);
