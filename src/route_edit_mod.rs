@@ -2055,8 +2055,8 @@ pub(crate) fn update_route_edit_dialog_fields(values_str: &str) -> Result<String
     finalize(patch)
 }
 
-struct RebuildResult {
-    new_rec: Value,
+pub(crate) struct RebuildResult {
+    pub(crate) new_rec: Value,
     body: String,
     all_bodies: Vec<String>,
     terminal_bodies: Vec<String>,
@@ -2927,7 +2927,7 @@ fn handle_swap_order(
 /// 단일 하네스(기본 배선·메인 트렁크·소묶음·개별 심선 공통)를 새 경유점과 곡선 종류로 완전 재생성합니다.
 /// - VG95234 커넥터, 전오 링/핀 단자, 분기 부트(`TransBoot`/`YBoot`), 단심 색상, 보호 슬리브, 트리 메타를 100% 보존합니다.
 #[allow(clippy::too_many_arguments)]
-fn rebuild_single_harness_route(
+pub(crate) fn rebuild_single_harness_route(
     hid: &str,
     old_rec: &Value,
     raw_pts: &[[f64; 3]],

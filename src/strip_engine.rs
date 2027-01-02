@@ -9,6 +9,32 @@ use std::cell::RefCell;
 thread_local! {
     static ACTIVE_CONN_GENDERS: RefCell<(String, String)> = const { RefCell::new((String::new(), String::new())) };
     static ACTIVE_TERM_ANGLES: RefCell<(f64, f64)> = const { RefCell::new((0.0, 0.0)) };
+    static ACTIVE_CORE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
+}
+
+pub(crate) fn set_active_core_count(count: usize) {
+    ACTIVE_CORE_COUNT.with(|c| c.set(count.max(1)));
+}
+
+pub(crate) fn active_core_count() -> usize {
+    ACTIVE_CORE_COUNT.with(|c| c.get().max(1))
+}
+
+/// 전 커넥터 통합 접점 기준 암수 해석:
+/// - 명시적 `"male"` → `"male"` (돌출 수핀 / Pin)
+/// - 명시적 `"female"` → `"female"` (암소켓 구멍 / Socket)
+/// - `"auto"`: XT30/60/90 = `"female"`(배터리 측 안전 소켓), Anderson = `"hermaphroditic"`,
+///   그 외 원형·군용·상용 플러그 = `"male"`(케이블 측 수핀)
+pub(crate) fn effective_conn_gender(finish: &str, raw_gender: &str) -> &'static str {
+    match raw_gender.trim().to_ascii_lowercase().as_str() {
+        "male" | "pin" | "p" => "male",
+        "female" | "socket" | "s" => "female",
+        _ => match finish {
+            "conn_xt30" | "conn_xt60" | "conn_xt90" => "female",
+            "conn_anderson" => "hermaphroditic",
+            _ => "male",
+        },
+    }
 }
 
 /// v1.12.0: 현재 생성/수정 중인 케이블의 시작·끝 커넥터 암수(`"auto"|"male"|"female"`) 설정
@@ -2203,6 +2229,11 @@ struct PlannedCoreWire {
     pts: Vec<[f64; 3]>,
 }
 
+enum HollowShape {
+    Poly(Vec<[f64; 2]>),
+    Circle { center: [f64; 2], radius: f64 },
+}
+
 struct PlannedLugPlate {
     is_fork: bool,
     body_name: String,
@@ -2218,6 +2249,12 @@ struct PlannedLugPlate {
     thickness: f64,
     /// v1.11.0: 실제 3D 커넥터 단면 압출용 옵션 (다각형 2D 점들, 색상 HEX)
     custom_poly: Option<(Vec<[f64; 2]>, &'static str)>,
+    /// 원형 외곽 압출용 옵션 (반지름, 색상 HEX) — M12 중공 배럴 등에 사용
+    outer_circle: Option<(f64, &'static str)>,
+    /// 내부 관통 중공 홀 목록 (단일 `solid.extrude`로 불리언 컷 없이 중공 캐비티 생성)
+    hollow_holes: Vec<HollowShape>,
+    /// 중공 단면의 명시적 프로파일 내부 시드 점
+    seed_override: Option<[f64; 2]>,
 }
 
 pub(crate) struct StrippedCoresOutput {
@@ -2354,6 +2391,9 @@ fn plan_jeono_terminal_at_tip(
                 neck_half_w,
                 thickness: spec.plate_t_mm,
                 custom_poly: None,
+                outer_circle: None,
+                hollow_holes: Vec::new(),
+                seed_override: None,
             });
         }
         "pin_terminal" => {
@@ -2491,9 +2531,9 @@ fn plan_jeono_terminal_at_tip(
                 pts
             };
 
-            let mut push_ext = |suf: &str, s0: f64, s1: f64, poly: Vec<[f64; 2]>, hex: &'static str| {
+            let mut push_ext_ex = |suf: &str, s0: f64, s1: f64, poly: Vec<[f64; 2]>, outer_circ: Option<f64>, holes: Vec<HollowShape>, seed: Option<[f64; 2]>, hex: &'static str| {
                 let len = (s1 - s0).abs();
-                if len < 0.6 {
+                if len < 0.5 {
                     return;
                 }
                 let origin = vec_add(p_tip, vec_scale(t_c, s0.min(s1)));
@@ -2509,9 +2549,17 @@ fn plan_jeono_terminal_at_tip(
                     neck_len: 0.0,
                     neck_half_w: 0.0,
                     thickness: len,
-                    custom_poly: Some((poly, hex)),
+                    custom_poly: if outer_circ.is_some() { None } else { Some((poly, hex)) },
+                    outer_circle: outer_circ.map(|r| (r, hex)),
+                    hollow_holes: holes,
+                    seed_override: seed,
                 });
             };
+            macro_rules! push_ext {
+                ($suf:expr, $s0:expr, $s1:expr, $poly:expr, $hex:expr $(,)?) => {
+                    push_ext_ex($suf, $s0, $s1, $poly, None, Vec::new(), None, $hex)
+                };
+            }
             let push_cyl = |suf: &str, s0: f64, s1: f64, seg_od: f64, hex: &'static str, pw: &mut Vec<PlannedCoreWire>| {
                 let p0 = vec_add(p_tip, vec_scale(t_c, s0));
                 let p1 = vec_add(p_tip, vec_scale(t_c, s1));
@@ -2529,21 +2577,143 @@ fn plan_jeono_terminal_at_tip(
                 }
             };
 
+            let skip_pins = crate::harness_mod::is_preview_mode();
+            let eff_gender = effective_conn_gender(finish, &active_conn_gender(is_start));
+            let n_cores = active_core_count();
             match finish {
                 "conn_m12" => {
-                    push_cyl("M12_Boot", -18.0, -9.0, (d + 3.8).max(7.2), "#1f2937", planned_wires);
-                    push_cyl("M12_Body", -9.5, -1.5, (d + 7.5).max(12.0), "#b8c0c8", planned_wires);
-                    push_ext("M12_Hex", -1.5, 3.8, make_hex((d + 7.8).max(12.6) * 0.5), "#94a3b8");
-                    push_cyl("M12_Tip", 3.8, 7.5, (d + 6.5).max(10.5), "#111827", planned_wires);
+                    // IEC 61076-2-101 M12×1 A-coded: SW15 육각 커플링 너트 + 실제 중공 M12 배럴(OD 12.0 / ID 9.4) + 4/5/8P 접점
+                    let body_od = (d + 8.5).max(14.5).clamp(14.5, 19.0);
+                    let m12_r = 6.0_f64;
+                    let m12_ir = 4.7_f64;
+                    push_cyl("M12_Boot", -22.0, -11.0, (d + 3.8).max(7.2), "#1f2937", planned_wires);
+                    push_cyl("M12_Body", -11.5, -1.8, body_od, "#1e293b", planned_wires);
+                    push_ext!("M12_Hex", -1.8, 3.2, make_hex(7.5), "#94a3b8");
+                    push_ext_ex(
+                        "M12_Barrel",
+                        3.0,
+                        7.5,
+                        Vec::new(),
+                        Some(m12_r),
+                        vec![HollowShape::Circle { center: [0.0, 0.0], radius: m12_ir }],
+                        Some([0.5 * (m12_r + m12_ir), 0.0]),
+                        "#94a3b8",
+                    );
+                    push_cyl("M12_Face", 3.0, 5.2, m12_ir * 1.94, "#111827", planned_wires);
+                    if !skip_pins {
+                        let pin_n = if n_cores <= 4 { 4usize } else if n_cores <= 5 { 5 } else { 8 };
+                        let p_ring = if pin_n >= 8 { 2.85 } else { 2.45 };
+                        let p_od = if pin_n >= 8 { 0.85 } else { 1.05 };
+                        let (s0, s1, col, suf) = if eff_gender == "female" {
+                            (4.9, 5.5, "#334155", "Sock")
+                        } else {
+                            (4.9, 7.6, "#f59e0b", "Pin")
+                        };
+                        for k in 0..pin_n {
+                            let ang = (k as f64) * std::f64::consts::TAU / (pin_n as f64) + std::f64::consts::FRAC_PI_4;
+                            let off = vec_add(vec_scale(x_ax, p_ring * ang.cos()), vec_scale(y_ax, p_ring * ang.sin()));
+                            planned_wires.push(PlannedCoreWire {
+                                is_start,
+                                is_terminal: true,
+                                is_marker: false,
+                                core_idx,
+                                body_name: format!("Harness_R{run_id}_{end_tag}_C{}_M12_{suf}{}", core_idx + 1, k + 1),
+                                od_mm: p_od,
+                                color_hex: Some(col),
+                                pts: vec![vec_add(vec_add(p_tip, off), vec_scale(t_c, s0)), vec_add(vec_add(p_tip, off), vec_scale(t_c, s1))],
+                            });
+                        }
+                    }
                 }
                 "conn_molex" => {
+                    // Molex Mini-Fit Jr. (5557/5559): 4.2mm 피치 2×N(최대 12P), 중공 슈라우드 + 상단 썸 래치
+                    let cols = ((n_cores + 1) / 2).clamp(1, 6);
+                    let w = (cols as f64) * 4.2 + 1.2;
+                    let h = 10.8_f64;
+                    let wt = 1.05_f64;
                     push_cyl("Molex_Boot", -14.0, -8.5, (d + 2.8).max(5.5), "#9ca3af", planned_wires);
-                    push_ext("Molex_Hsg", -8.5, 5.5, make_chamfer_rect((d + 7.2).max(10.8), (d + 5.6).max(8.8), 1.0), "#e5e7eb");
-                    push_ext("Molex_Latch", -3.0, 4.8, make_rect((d + 2.4).max(4.6), 2.2, (d + 5.6).max(8.8) * 0.5 + 0.8), "#d1d5db");
+                    push_ext!("Molex_Hsg", -8.5, 0.4, make_rect(w, h, 0.0), "#f1f5f9");
+                    push_ext_ex(
+                        "Molex_Shroud",
+                        0.0,
+                        5.5,
+                        make_rect(w, h, 0.0),
+                        None,
+                        vec![HollowShape::Poly(make_rect((w - wt * 2.0).max(2.0), (h - wt * 2.0).max(2.0), 0.0))],
+                        Some([0.0, h * 0.5 - wt * 0.5]),
+                        "#f1f5f9",
+                    );
+                    push_ext!("Molex_Latch", -3.8, 5.2, make_rect((w * 0.48).clamp(3.6, 8.5), 2.1, h * 0.5 + 0.9), "#e2e8f0");
+                    if !skip_pins {
+                        let p_od = 1.25_f64;
+                        let (s0, s1, col, suf) = if eff_gender == "female" {
+                            (0.4, 2.2, "#334155", "Sock")
+                        } else {
+                            (0.4, 5.2, "#f59e0b", "Pin")
+                        };
+                        let x0 = -0.5 * ((cols - 1) as f64) * 4.2;
+                        let mut idx = 0usize;
+                        for r in 0..2 {
+                            let py = if r == 0 { -2.1 } else { 2.1 };
+                            for c in 0..cols {
+                                idx += 1;
+                                let px = x0 + (c as f64) * 4.2;
+                                let off = vec_add(vec_scale(x_ax, px), vec_scale(y_ax, py));
+                                planned_wires.push(PlannedCoreWire {
+                                    is_start,
+                                    is_terminal: true,
+                                    is_marker: false,
+                                    core_idx,
+                                    body_name: format!("Harness_R{run_id}_{end_tag}_C{}_Molex_{suf}{idx}", core_idx + 1),
+                                    od_mm: p_od,
+                                    color_hex: Some(col),
+                                    pts: vec![vec_add(vec_add(p_tip, off), vec_scale(t_c, s0)), vec_add(vec_add(p_tip, off), vec_scale(t_c, s1))],
+                                });
+                            }
+                        }
+                    }
                 }
                 "conn_jst" => {
-                    push_ext("JST_Hsg", -8.0, 3.5, make_rect((d + 5.2).max(8.0), (d + 3.4).max(5.8), 0.0), "#f3f4f6");
-                    push_ext("JST_Flange", 3.0, 5.0, make_rect((d + 6.8).max(9.6), (d + 4.4).max(6.8), 0.0), "#d1d5db");
+                    // JST XH (2.5mm 피치): 1×N(2~8P), 실측 폭 B=(n-1)*2.5+3.2 / 높이 5.7 / 중공 캐비티
+                    let n_pin = n_cores.clamp(2, 8);
+                    let w = ((n_pin - 1) as f64) * 2.5 + 3.2;
+                    let h = 5.7_f64;
+                    let wt = 0.72_f64;
+                    push_ext!("JST_Hsg", -5.8, 0.2, make_rect(w, h, 0.0), "#f8fafc");
+                    push_ext_ex(
+                        "JST_Shroud",
+                        0.0,
+                        4.8,
+                        make_rect(w, h, 0.0),
+                        None,
+                        vec![HollowShape::Poly(make_rect((w - wt * 2.0).max(1.8), (h - wt * 2.0).max(1.8), 0.0))],
+                        Some([0.0, h * 0.5 - wt * 0.5]),
+                        "#f8fafc",
+                    );
+                    push_ext!("JST_Lip", 3.6, 5.0, make_rect(w + 1.6, 1.4, h * 0.5 + 0.55), "#e2e8f0");
+                    if !skip_pins {
+                        let p_od = 0.72_f64;
+                        let (s0, s1, col, suf) = if eff_gender == "female" {
+                            (0.2, 1.8, "#334155", "Sock")
+                        } else {
+                            (0.2, 4.4, "#f59e0b", "Pin")
+                        };
+                        let x0 = -0.5 * ((n_pin - 1) as f64) * 2.5;
+                        for c in 0..n_pin {
+                            let px = x0 + (c as f64) * 2.5;
+                            let off = vec_scale(x_ax, px);
+                            planned_wires.push(PlannedCoreWire {
+                                is_start,
+                                is_terminal: true,
+                                is_marker: false,
+                                core_idx,
+                                body_name: format!("Harness_R{run_id}_{end_tag}_C{}_JST_{suf}{}", core_idx + 1, c + 1),
+                                od_mm: p_od,
+                                color_hex: Some(col),
+                                pts: vec![vec_add(vec_add(p_tip, off), vec_scale(t_c, s0)), vec_add(vec_add(p_tip, off), vec_scale(t_c, s1))],
+                            });
+                        }
+                    }
                 }
                 "conn_xt30" | "conn_xt60" | "conn_xt90" => {
                     // 공식 Amass XT30/XT60/XT90 데이터시트 + 접점 기준 암수 정렬:
@@ -2603,7 +2773,7 @@ fn plan_jeono_terminal_at_tip(
                     let body_back = -rear_mm * 0.48;
                     if gender == "male" {
                         // 수핀(Male / XT*-M): 노란 D형 본체와 플러시 정합되는 정확한 45° 마이터 6벽 외곽 슈라우드 + 내부 금색 수핀 2개
-                        push_ext(&format!("{pfx}_Body"), body_back, front_mm * 0.15, make_xt60_d(bw, bh), "#eab308");
+                        push_ext!(&format!("{pfx}_Body"), body_back, front_mm * 0.15, make_xt60_d(bw, bh), "#eab308");
                         let hw = bw * 0.50;
                         let hh = bh * 0.50;
                         let wt = (bh * 0.14).clamp(0.80, 1.55);
@@ -2623,12 +2793,12 @@ fn plan_jeono_terminal_at_tip(
                         let i3 = [hw - wt, hh - ch - k];
                         let i4 = [hw - ch - k, hh - wt];
                         let i5 = [-hw + wt, hh - wt];
-                        push_ext(&format!("{pfx}_ShroudTop"), s0, s1, vec![i5, i4, o4, o5], "#eab308");
-                        push_ext(&format!("{pfx}_ShroudBot"), s0, s1, vec![o0, o1, i1, i0], "#eab308");
-                        push_ext(&format!("{pfx}_ShroudFlat"), s0, s1, vec![o0, i0, i5, o5], "#eab308");
-                        push_ext(&format!("{pfx}_ShroudChTop"), s0, s1, vec![i4, i3, o3, o4], "#eab308");
-                        push_ext(&format!("{pfx}_ShroudChMid"), s0, s1, vec![i2, o2, o3, i3], "#eab308");
-                        push_ext(&format!("{pfx}_ShroudChBot"), s0, s1, vec![o1, o2, i2, i1], "#eab308");
+                        push_ext!(&format!("{pfx}_ShroudTop"), s0, s1, vec![i5, i4, o4, o5], "#eab308");
+                        push_ext!(&format!("{pfx}_ShroudBot"), s0, s1, vec![o0, o1, i1, i0], "#eab308");
+                        push_ext!(&format!("{pfx}_ShroudFlat"), s0, s1, vec![o0, i0, i5, o5], "#eab308");
+                        push_ext!(&format!("{pfx}_ShroudChTop"), s0, s1, vec![i4, i3, o3, o4], "#eab308");
+                        push_ext!(&format!("{pfx}_ShroudChMid"), s0, s1, vec![i2, o2, o3, i3], "#eab308");
+                        push_ext!(&format!("{pfx}_ShroudChBot"), s0, s1, vec![o1, o2, i2, i1], "#eab308");
                         for (sgn, psuf) in [(-1.0_f64, "P"), (1.0_f64, "N")] {
                             let c_off = vec_scale(x_ax, sgn * hp);
                             let p0 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, front_mm * 0.10));
@@ -2646,7 +2816,7 @@ fn plan_jeono_terminal_at_tip(
                         }
                     } else {
                         // 암소켓(Female / XT*-F, 기본 auto 포함): 노란 D형 본체 + 듀얼 배럴 노즈 + 금색 소켓 슬리브 + 어두운 내경 구멍
-                        push_ext(&format!("{pfx}_Body"), body_back, front_mm * 0.12, make_xt60_d(bw, bh), "#eab308");
+                        push_ext!(&format!("{pfx}_Body"), body_back, front_mm * 0.12, make_xt60_d(bw, bh), "#eab308");
                         let nose_od = (bh * 0.86).min(pitch + 0.25);
                         for (sgn, nsuf, psuf) in [(-1.0_f64, "NoseP", "P"), (1.0_f64, "NoseN", "N")] {
                             let c_off = vec_scale(x_ax, sgn * hp);
@@ -2690,52 +2860,151 @@ fn plan_jeono_terminal_at_tip(
                     }
                 }
                 "conn_dsub" => {
-                    push_ext("DSub_Hood", -18.0, -4.0, make_chamfer_rect((d + 16.0).max(20.0), (d + 8.0).max(11.5), 1.8), "#1f2937");
-                    push_ext("DSub_Flange", -4.0, -1.5, make_rect((d + 25.0).max(30.8), (d + 9.5).max(12.5), 0.0), "#9ca3af");
-                    push_ext("DSub_Shell", -1.5, 5.5, make_dsub_trap((d + 16.5).max(20.5), (d + 7.5).max(10.5)), "#cbd5e1");
+                    // D-Sub DE-9 / DA-15 / DB-25 실측 규격 (심수 자동 연동 + 2홀 귀 플랜지 + 잭스크류 + 중공 사다리꼴 쉘 + 2열 핀/소켓)
+                    let (flange_w, hole_pitch, trap_w, top_n) = if n_cores <= 9 {
+                        (30.81_f64, 24.99_f64, 16.90_f64, 5usize)
+                    } else if n_cores <= 15 {
+                        (39.20_f64, 33.32_f64, 25.25_f64, 8usize)
+                    } else {
+                        (53.05_f64, 47.04_f64, 38.95_f64, 13usize)
+                    };
+                    let flange_h = 12.50_f64;
+                    let trap_h = 8.40_f64;
+                    let shell_wt = 0.85_f64;
+                    push_ext!("DSub_Hood", -18.0, -3.5, make_chamfer_rect(trap_w + 4.8, flange_h + 1.2, 2.0), "#1f2937");
+                    push_ext_ex(
+                        "DSub_Flange",
+                        -3.5,
+                        -1.3,
+                        make_chamfer_rect(flange_w, flange_h, 1.5),
+                        None,
+                        vec![
+                            HollowShape::Circle { center: [-hole_pitch * 0.5, 0.0], radius: 1.525 },
+                            HollowShape::Circle { center: [hole_pitch * 0.5, 0.0], radius: 1.525 },
+                        ],
+                        Some([0.0, 0.0]),
+                        "#9ca3af",
+                    );
+                    push_ext_ex(
+                        "DSub_Shell",
+                        -1.3,
+                        5.5,
+                        make_dsub_trap(trap_w, trap_h),
+                        None,
+                        vec![HollowShape::Poly(make_dsub_trap((trap_w - shell_wt * 2.0).max(6.0), (trap_h - shell_wt * 2.0).max(3.6)))],
+                        Some([0.0, trap_h * 0.5 - shell_wt * 0.5]),
+                        "#cbd5e1",
+                    );
+                    push_ext!("DSub_Face", -1.3, 0.6, make_dsub_trap((trap_w - shell_wt * 2.2).max(5.6), (trap_h - shell_wt * 2.2).max(3.2)), "#111827");
+                    for (sgn, jsuf) in [(-1.0_f64, "JScrL"), (1.0_f64, "JScrR")] {
+                        let off = vec_scale(x_ax, sgn * hole_pitch * 0.5);
+                        planned_wires.push(PlannedCoreWire {
+                            is_start,
+                            is_terminal: true,
+                            is_marker: false,
+                            core_idx,
+                            body_name: format!("Harness_R{run_id}_{end_tag}_C{}_DSub_{jsuf}", core_idx + 1),
+                            od_mm: 3.1,
+                            color_hex: Some("#94a3b8"),
+                            pts: vec![vec_add(vec_add(p_tip, off), vec_scale(t_c, -1.3)), vec_add(vec_add(p_tip, off), vec_scale(t_c, 4.8))],
+                        });
+                    }
+                    if !skip_pins {
+                        let vis_cols = top_n.min(5);
+                        let p_pitch = if vis_cols > 1 { ((trap_w - 5.2) / ((vis_cols - 1) as f64)).clamp(2.4, 3.2) } else { 2.77 };
+                        let x0 = -0.5 * ((vis_cols - 1) as f64) * p_pitch;
+                        let (s0, s1, col, suf) = if eff_gender == "female" {
+                            (0.6, 1.5, "#334155", "Sock")
+                        } else {
+                            (0.6, 5.1, "#f59e0b", "Pin")
+                        };
+                        let mut idx = 0usize;
+                        for c in 0..vis_cols {
+                            idx += 1;
+                            let off = vec_add(vec_scale(x_ax, x0 + (c as f64) * p_pitch), vec_scale(y_ax, 1.42));
+                            planned_wires.push(PlannedCoreWire {
+                                is_start,
+                                is_terminal: true,
+                                is_marker: false,
+                                core_idx,
+                                body_name: format!("Harness_R{run_id}_{end_tag}_C{}_DSub_{suf}{idx}", core_idx + 1),
+                                od_mm: 1.0,
+                                color_hex: Some(col),
+                                pts: vec![vec_add(vec_add(p_tip, off), vec_scale(t_c, s0)), vec_add(vec_add(p_tip, off), vec_scale(t_c, s1))],
+                            });
+                        }
+                    }
                 }
                 "conn_anderson" => {
-                    let mw = (d + 5.4).max(8.2);
-                    let mh = (d + 5.4).max(8.2);
+                    // Anderson Powerpole PP15/30/45 실측 규격: 단일 모듈 7.9×7.9mm, 길이 24.6mm, 적/흑 더브테일 결합
+                    let mw = 7.9_f64;
+                    let mh = 7.9_f64;
                     let mut p_red = make_rect(mw, mh, 0.0);
-                    for p in &mut p_red { p[0] -= mw * 0.5 + 0.25; }
+                    for p in &mut p_red { p[0] -= mw * 0.5 + 0.15; }
                     let mut p_blk = make_rect(mw, mh, 0.0);
-                    for p in &mut p_blk { p[0] += mw * 0.5 + 0.25; }
-                    push_ext("And_Red", -13.0, 7.5, p_red, "#dc2626");
-                    push_ext("And_Blk", -13.0, 7.5, p_blk, "#1f2937");
-                    push_ext("And_Tip", 7.2, 9.0, make_rect(mw * 1.9, mh * 0.72, 0.0), "#cbd5e1");
+                    for p in &mut p_blk { p[0] += mw * 0.5 + 0.15; }
+                    push_ext!("And_Red", -15.6, 9.0, p_red, "#dc2626");
+                    push_ext!("And_Blk", -15.6, 9.0, p_blk, "#1f2937");
+                    push_ext!("And_Dove", -10.0, 5.5, make_rect(1.0, mh * 0.62, 0.0), "#374151");
+                    push_ext!("And_CollarR", -16.8, -14.8, make_rect(mw * 0.78, mh * 0.78, 0.0), "#991b1b");
+                    push_ext!("And_Tip", 7.8, 9.1, make_rect(mw * 1.72, mh * 0.56, 0.0), "#cbd5e1");
                 }
                 "conn_superseal" => {
-                    push_ext("SS_Lock", -16.0, -10.5, make_stadium((d + 7.8).max(11.2), (d + 4.4).max(6.8)), "#ea580c");
-                    push_ext("SS_Body", -10.5, 4.5, make_stadium((d + 10.2).max(14.0), (d + 6.2).max(8.8)), "#1f2937");
-                    push_ext("SS_Seal", 1.8, 5.5, make_stadium((d + 11.4).max(15.2), (d + 7.2).max(9.8)), "#eab308");
+                    // TE AMP Superseal 1.5 실측 규격 (2P 기준 폭 9.3mm~, 높이 15.3mm, 피치 6.0mm)
+                    let cols = n_cores.clamp(2, 6);
+                    let w = (cols as f64) * 6.0 - 2.7 + 4.8;
+                    let h = 15.3_f64;
+                    push_ext!("SS_Lock", -16.0, -10.5, make_stadium(w - 2.2, h - 3.0), "#ea580c");
+                    push_ext!("SS_Body", -10.5, 4.5, make_stadium(w, h - 1.2), "#1f2937");
+                    push_ext!("SS_Seal", 1.8, 5.2, make_stadium(w + 1.2, h), "#eab308");
+                    push_ext!("SS_Latch", -3.0, 4.8, make_rect((w * 0.42).clamp(4.0, 9.0), 2.4, h * 0.5 + 0.5), "#374151");
+                    push_ext!("SS_Face", 4.3, 5.5, make_stadium((w - 2.6).max(5.0), (h - 4.0).max(6.0)), "#111827");
+                    if !skip_pins {
+                        let (s0, s1, col, suf) = if eff_gender == "female" {
+                            (4.5, 5.65, "#334155", "Sock")
+                        } else {
+                            (4.5, 7.2, "#f59e0b", "Pin")
+                        };
+                        let x0 = -0.5 * ((cols - 1) as f64) * 6.0;
+                        for c in 0..cols {
+                            let off = vec_scale(x_ax, x0 + (c as f64) * 6.0);
+                            planned_wires.push(PlannedCoreWire {
+                                is_start,
+                                is_terminal: true,
+                                is_marker: false,
+                                core_idx,
+                                body_name: format!("Harness_R{run_id}_{end_tag}_C{}_SS_{suf}{}", core_idx + 1, c + 1),
+                                od_mm: 1.5,
+                                color_hex: Some(col),
+                                pts: vec![vec_add(vec_add(p_tip, off), vec_scale(t_c, s0)), vec_add(vec_add(p_tip, off), vec_scale(t_c, s1))],
+                            });
+                        }
+                    }
                 }
                 "conn_mil38999" => {
-                    // v1.16.0: MIL-DTL-38999 Series III — 올리브 드랍 다단 쉘 + 암수 실물형 플랜지/너링/인서트·핀·소켓
+                    // MIL-DTL-38999 Series III — 암수 접점 정합 수정: male=너링 플러그+돌출 수핀, female=사각 플랜지+암소켓!
                     let shell_od = (d * 2.4).max(16.0).clamp(16.0, 38.0);
-                    let gender = active_conn_gender(is_start);
                     push_cyl("M38999_Boot", -22.0, -12.5, (d + 4.2).max(8.2), "#1f2937", planned_wires);
                     push_cyl("M38999_EMI", -13.0, -7.5, (shell_od * 0.72).max(11.5), "#94a3b8", planned_wires);
                     push_cyl("M38999_Shell", -8.0, 1.5, shell_od * 0.88, "#3f4f3c", planned_wires);
-                    if gender == "female" {
-                        push_ext("M38999_Flange", 0.5, 3.3, make_bayonet_flange(shell_od * 1.18), "#364133");
+                    if eff_gender == "female" {
+                        push_ext!("M38999_Flange", 0.5, 3.3, make_bayonet_flange(shell_od * 1.18), "#364133");
                         push_cyl("M38999_Skirt", 3.0, 8.6, shell_od * 0.84, "#475544", planned_wires);
                         push_cyl("M38999_Face", 8.2, 9.0, shell_od * 0.68, "#111827", planned_wires);
                     } else {
-                        push_ext("M38999_Knurl", 1.0, 7.8, make_knurled_ring(shell_od * 0.56, shell_od * 0.49, 12), "#2f3b2c");
+                        push_ext!("M38999_Knurl", 1.0, 7.8, make_knurled_ring(shell_od * 0.56, shell_od * 0.49, 12), "#2f3b2c");
                         push_cyl("M38999_Face", 7.4, 9.0, shell_od * 0.76, "#111827", planned_wires);
                     }
-                    let skip_mil_pins = crate::harness_mod::is_preview_mode();
                     let pin_r = (shell_od * 0.19).clamp(2.2, 5.2);
                     let pin_od = (shell_od * 0.085).clamp(1.0, 2.2);
-                    if !skip_mil_pins {
+                    if !skip_pins {
                         for k in 0..3 {
                             let ang = (k as f64) * std::f64::consts::TAU / 3.0 - std::f64::consts::FRAC_PI_2;
                             let off = vec_add(vec_scale(x_ax, pin_r * ang.cos()), vec_scale(y_ax, pin_r * ang.sin()));
-                            let (s0, s1, col, suf, od_k) = if gender == "female" {
-                                (8.4, 11.4, "#f59e0b", "Pin", pin_od)
-                            } else {
+                            let (s0, s1, col, suf, od_k) = if eff_gender == "female" {
                                 (8.3, 9.2, "#334155", "Sock", pin_od * 1.05)
+                            } else {
+                                (8.4, 11.4, "#f59e0b", "Pin", pin_od)
                             };
                             planned_wires.push(PlannedCoreWire {
                                 is_start,
@@ -2751,29 +3020,28 @@ fn plan_jeono_terminal_at_tip(
                     }
                 }
                 "conn_mil26482" => {
-                    // v1.16.0: MIL-DTL-26482 Series II — 소형 베요넷 원형 + 암수 실물형 쉘/인서트·핀·소켓
+                    // MIL-DTL-26482 Series II — 암수 접점 정합 수정: male=로킹링+수핀, female=사각 플랜지+암소켓!
                     let shell_od = (d * 2.1).max(14.0).clamp(14.0, 32.0);
-                    let gender = active_conn_gender(is_start);
                     push_cyl("M26482_Boot", -19.0, -10.5, (d + 3.8).max(7.2), "#1f2937", planned_wires);
                     push_cyl("M26482_Shell", -11.0, 1.5, shell_od * 0.82, "#475544", planned_wires);
-                    if gender == "female" {
-                        push_ext("M26482_Flange", 0.8, 3.6, make_bayonet_flange(shell_od * 1.22), "#364133");
+                    if eff_gender == "female" {
+                        push_ext!("M26482_Flange", 0.8, 3.6, make_bayonet_flange(shell_od * 1.22), "#364133");
                         push_cyl("M26482_Skirt", 3.3, 7.2, shell_od * 0.78, "#475544", planned_wires);
                         push_cyl("M26482_Face", 6.8, 7.5, shell_od * 0.62, "#111827", planned_wires);
                     } else {
-                        push_ext("M26482_Lock", 1.2, 6.8, make_knurled_ring(shell_od * 0.48, shell_od * 0.42, 8), "#2c3529");
+                        push_ext!("M26482_Lock", 1.2, 6.8, make_knurled_ring(shell_od * 0.48, shell_od * 0.42, 8), "#2c3529");
                         push_cyl("M26482_Face", 6.5, 7.5, shell_od * 0.70, "#111827", planned_wires);
                     }
                     let pin_r = (shell_od * 0.18).clamp(2.0, 4.4);
                     let pin_od = (shell_od * 0.085).clamp(0.95, 2.0);
-                    if !crate::harness_mod::is_preview_mode() {
+                    if !skip_pins {
                         for k in 0..3 {
                             let ang = (k as f64) * std::f64::consts::TAU / 3.0 - std::f64::consts::FRAC_PI_2;
                             let off = vec_add(vec_scale(x_ax, pin_r * ang.cos()), vec_scale(y_ax, pin_r * ang.sin()));
-                            let (s0, s1, col, suf) = if gender == "female" {
-                                (6.9, 9.6, "#f59e0b", "Pin")
-                            } else {
+                            let (s0, s1, col, suf) = if eff_gender == "female" {
                                 (6.8, 7.7, "#334155", "Sock")
+                            } else {
+                                (6.9, 9.6, "#f59e0b", "Pin")
                             };
                             planned_wires.push(PlannedCoreWire {
                                 is_start,
@@ -2789,30 +3057,29 @@ fn plan_jeono_terminal_at_tip(
                     }
                 }
                 "conn_mil5015" => {
-                    // v1.16.0: MIL-DTL-5015 — 중하중 원형 나사 체결 + 암수 실물형 쉘/인서트·핀·소켓
+                    // MIL-DTL-5015 — 암수 접점 정합 수정: male=대형 너링 너트+수핀, female=사각 플랜지+암소켓!
                     let shell_od = (d * 2.8).max(19.0).clamp(19.0, 44.0);
-                    let gender = active_conn_gender(is_start);
                     push_cyl("M5015_Boot", -24.0, -14.0, (d + 5.0).max(9.5), "#1f2937", planned_wires);
                     push_cyl("M5015_Gland", -14.5, -8.0, shell_od * 0.68, "#64748b", planned_wires);
                     push_cyl("M5015_Shell", -8.5, 2.0, shell_od * 0.86, "#334135", planned_wires);
-                    if gender == "female" {
-                        push_ext("M5015_Flange", 1.2, 4.4, make_bayonet_flange(shell_od * 1.20), "#2c3529");
+                    if eff_gender == "female" {
+                        push_ext!("M5015_Flange", 1.2, 4.4, make_bayonet_flange(shell_od * 1.20), "#2c3529");
                         push_cyl("M5015_Skirt", 4.0, 10.0, shell_od * 0.82, "#3f4f3c", planned_wires);
                         push_cyl("M5015_Face", 9.6, 10.5, shell_od * 0.68, "#111827", planned_wires);
                     } else {
-                        push_ext("M5015_Nut", 1.8, 9.5, make_knurled_ring(shell_od * 0.58, shell_od * 0.50, 14), "#242e25");
+                        push_ext!("M5015_Nut", 1.8, 9.5, make_knurled_ring(shell_od * 0.58, shell_od * 0.50, 14), "#242e25");
                         push_cyl("M5015_Face", 9.0, 10.5, shell_od * 0.78, "#111827", planned_wires);
                     }
                     let pin_r = (shell_od * 0.21).clamp(2.8, 6.2);
                     let pin_od = (shell_od * 0.085).clamp(1.15, 2.6);
-                    if !crate::harness_mod::is_preview_mode() {
+                    if !skip_pins {
                         for k in 0..4 {
                             let ang = (k as f64) * std::f64::consts::FRAC_PI_2 + std::f64::consts::FRAC_PI_4;
                             let off = vec_add(vec_scale(x_ax, pin_r * ang.cos()), vec_scale(y_ax, pin_r * ang.sin()));
-                            let (s0, s1, col, suf) = if gender == "female" {
-                                (9.8, 13.0, "#f59e0b", "Pin")
-                            } else {
+                            let (s0, s1, col, suf) = if eff_gender == "female" {
                                 (9.6, 10.7, "#334155", "Sock")
+                            } else {
+                                (9.8, 13.0, "#f59e0b", "Pin")
                             };
                             planned_wires.push(PlannedCoreWire {
                                 is_start,
@@ -2828,39 +3095,40 @@ fn plan_jeono_terminal_at_tip(
                     }
                 }
                 "conn_microd" => {
-                    // v1.16.0: MIL-DTL-83513 (Micro-D) — 초소형 항공 사다리꼴 쉘 + 잭스크류 포스트 2개 + 암수 핀/소켓
-                    let w = (d * 2.6 + 8.0).max(15.5).clamp(15.5, 32.0);
-                    let h = (d * 1.4 + 4.2).max(8.5).clamp(8.5, 16.0);
-                    let gender = active_conn_gender(is_start);
-                    push_ext("MicroD_Hood", -16.0, -3.5, make_chamfer_rect(w * 0.92, h * 0.95, 1.4), "#1f2937");
-                    push_ext("MicroD_Flange", -3.5, -1.0, make_rect(w * 1.38, h * 1.12, 0.0), "#94a3b8");
-                    push_ext("MicroD_Shell", -1.0, 5.5, make_dsub_trap(w, h * 0.88), "#cbd5e1");
-                    push_ext("MicroD_Face", 4.6, 5.6, make_dsub_trap(w * 0.82, h * 0.66), "#111827");
-                    // 양쪽 귀 플랜지 위 금속 잭스크류 포스트 2개
+                    // MIL-DTL-83513 (Micro-D) 9/15/25P 실측 규격 + 암수 접점 정합 수정(male=수핀, female=암소켓)!
+                    let (w, fl_w, hole_p) = if n_cores <= 9 {
+                        (14.35_f64, 24.50_f64, 19.6_f64)
+                    } else if n_cores <= 15 {
+                        (18.16_f64, 28.40_f64, 23.4_f64)
+                    } else {
+                        (24.51_f64, 34.70_f64, 29.7_f64)
+                    };
+                    let h = 8.46_f64;
+                    push_ext!("MicroD_Hood", -16.0, -3.5, make_chamfer_rect(w * 0.96, h * 0.96, 1.2), "#1f2937");
+                    push_ext!("MicroD_Flange", -3.5, -1.0, make_rect(fl_w, h * 1.12, 0.0), "#94a3b8");
+                    push_ext!("MicroD_Shell", -1.0, 5.5, make_dsub_trap(w, h * 0.88), "#cbd5e1");
+                    push_ext!("MicroD_Face", 4.6, 5.6, make_dsub_trap(w * 0.82, h * 0.66), "#111827");
                     for (sgn, jsuf) in [(-1.0_f64, "JScrL"), (1.0_f64, "JScrR")] {
-                        let off = vec_scale(x_ax, sgn * w * 0.56);
-                        let p0 = vec_add(vec_add(p_tip, off), vec_scale(t_c, -1.0));
-                        let p1 = vec_add(vec_add(p_tip, off), vec_scale(t_c, 6.2));
+                        let off = vec_scale(x_ax, sgn * hole_p * 0.5);
                         planned_wires.push(PlannedCoreWire {
                             is_start,
                             is_terminal: true,
                             is_marker: false,
                             core_idx,
                             body_name: format!("Harness_R{run_id}_{end_tag}_C{}_MicroD_{jsuf}", core_idx + 1),
-                            od_mm: (h * 0.24).clamp(2.0, 3.2),
+                            od_mm: 2.3,
                             color_hex: Some("#94a3b8"),
-                            pts: vec![p0, p1],
+                            pts: vec![vec_add(vec_add(p_tip, off), vec_scale(t_c, -1.0)), vec_add(vec_add(p_tip, off), vec_scale(t_c, 6.2))],
                         });
                     }
-                    // 전면 3핀 또는 3소켓 (미리보기에서는 호스트 호출 절감을 위해 생략)
-                    let pin_od = (h * 0.13).clamp(0.9, 1.5);
-                    if !crate::harness_mod::is_preview_mode() {
+                    let pin_od = 0.95_f64;
+                    if !skip_pins {
                         for (idx, sgn) in [-1.0_f64, 0.0_f64, 1.0_f64].into_iter().enumerate() {
                             let off = vec_scale(x_ax, sgn * w * 0.22);
-                            let (s0, s1, col, suf) = if gender == "female" {
-                                (4.8, 6.8, "#f59e0b", "Pin")
-                            } else {
+                            let (s0, s1, col, suf) = if eff_gender == "female" {
                                 (4.8, 5.75, "#334155", "Sock")
+                            } else {
+                                (4.8, 6.8, "#f59e0b", "Pin")
                             };
                             planned_wires.push(PlannedCoreWire {
                                 is_start,
@@ -2879,17 +3147,7 @@ fn plan_jeono_terminal_at_tip(
             }
             // v1.16.0: XT30/60/90과 MIL-DTL 4종은 실물 쉘/플랜지/핀·소켓 형상으로 암수를 구분하므로
             // 인위적인 주황/청색 띠를 붙이지 않고, 일반 커넥터만 식별 띠를 추가합니다.
-            if !matches!(
-                finish,
-                "conn_anderson"
-                    | "conn_xt30"
-                    | "conn_xt60"
-                    | "conn_xt90"
-                    | "conn_mil38999"
-                    | "conn_mil26482"
-                    | "conn_mil5015"
-                    | "conn_microd"
-            ) {
+            if false && !crate::specs::is_builtin_connector_finish(finish) {
                 let gender = active_conn_gender(is_start);
                 let (front_mm, rear_mm) = crate::specs::builtin_connector_profile_mm(finish);
                 if gender == "male" {
@@ -2897,7 +3155,7 @@ fn plan_jeono_terminal_at_tip(
                     let bh = (d + 6.8).max(9.8);
                     let b_lo = (-rear_mm + 2.5).min(-2.5);
                     let b_hi = (b_lo + 3.0).min(front_mm - 1.0);
-                    push_ext(
+                    push_ext!(
                         "MaleBand",
                         b_lo,
                         b_hi,
@@ -2925,7 +3183,7 @@ fn plan_jeono_terminal_at_tip(
                     let ch = (d + 10.5).max(14.5);
                     let c_lo = (-rear_mm * 0.55).min(-3.0);
                     let c_hi = (c_lo + 3.6).min(front_mm - 0.8);
-                    push_ext(
+                    push_ext!(
                         "FemCollar",
                         c_lo,
                         c_hi,
@@ -2934,7 +3192,7 @@ fn plan_jeono_terminal_at_tip(
                     );
                     let sw = (d + 10.5).max(14.0);
                     let sh = (d + 6.5).max(9.5);
-                    push_ext(
+                    push_ext!(
                         "FemShroud",
                         front_mm - 0.6,
                         front_mm + 2.6,
@@ -2975,11 +3233,39 @@ fn execute_planned_lugs(
         let mut draw_color: &'static str = JOR_METAL_COLOR_HEX;
         let mut custom_seed: Option<[f64; 2]> = None;
         let draw_res = (|| -> Result<(), PluginError> {
-            if let Some((ref cpts, chex)) = lug.custom_poly {
+            if let Some((orad, chex)) = lug.outer_circle {
+                draw_color = chex;
+                run_cmd("sketch.circle.center", json!({ "center": [0.0, 0.0], "radius": orad }))?;
+                for hole in &lug.hollow_holes {
+                    match hole {
+                        HollowShape::Poly(hpts) => {
+                            let hv: Vec<Value> = hpts.iter().map(|p| json!([p[0], p[1]])).collect();
+                            run_cmd("sketch.line", json!({ "points": hv, "closed": true }))?;
+                        }
+                        HollowShape::Circle { center, radius } => {
+                            run_cmd("sketch.circle.center", json!({ "center": center, "radius": radius }))?;
+                        }
+                    }
+                }
+                custom_seed = lug.seed_override.or(Some([orad * 0.75, 0.0]));
+            } else if let Some((ref cpts, chex)) = lug.custom_poly {
                 draw_color = chex;
                 let pts_v: Vec<Value> = cpts.iter().map(|p| json!([p[0], p[1]])).collect();
                 run_cmd("sketch.line", json!({ "points": pts_v, "closed": true }))?;
-                if !cpts.is_empty() {
+                for hole in &lug.hollow_holes {
+                    match hole {
+                        HollowShape::Poly(hpts) => {
+                            let hv: Vec<Value> = hpts.iter().map(|p| json!([p[0], p[1]])).collect();
+                            run_cmd("sketch.line", json!({ "points": hv, "closed": true }))?;
+                        }
+                        HollowShape::Circle { center, radius } => {
+                            run_cmd("sketch.circle.center", json!({ "center": center, "radius": radius }))?;
+                        }
+                    }
+                }
+                if let Some(ov) = lug.seed_override {
+                    custom_seed = Some(ov);
+                } else if !cpts.is_empty() {
                     let cx: f64 = cpts.iter().map(|p| p[0]).sum::<f64>() / (cpts.len() as f64);
                     let cy: f64 = cpts.iter().map(|p| p[1]).sum::<f64>() / (cpts.len() as f64);
                     custom_seed = Some([cx, cy]);
@@ -3286,6 +3572,7 @@ pub(crate) fn build_stripped_cores_and_colors(
     add_marker_sleeves: bool,
 ) -> Result<StrippedCoresOutput, PluginError> {
     let total_len = cum_s.last().copied().unwrap_or(0.0);
+    set_active_core_count(wire_count.max(1) as usize);
     let has_jacket = jacket_body.is_some();
     let visual_cores = (wire_count.max(1) as usize).min(MAX_VISUAL_CORES);
     if (wire_count as usize) > MAX_VISUAL_CORES {

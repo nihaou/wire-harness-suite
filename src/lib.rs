@@ -169,7 +169,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.39.5");
+        assert_eq!(manifest["version"], "1.39.6");
         assert_eq!(manifest["min_host_version"], "0.80.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -15101,7 +15101,7 @@ mod tests {
         let mb = mil_bodies.borrow();
         assert!(!mb.iter().any(|b| b.ends_with("_Pos_Red") || b.ends_with("_Neg_Blk")), "military end must disable twin bare wires: {mb:?}");
         assert!(!mb.iter().any(|b| b.contains("MaleBand") || b.contains("FemCollar")), "MIL-DTL must not have artificial MaleBand/FemCollar");
-        assert!(mb.iter().any(|b| b.contains("M38999_Flange")) && mb.iter().any(|b| b.contains("M38999_Pin1")), "female MIL-38999 must have flange + pins");
+        assert!(mb.iter().any(|b| b.contains("M38999_Flange")) && mb.iter().any(|b| b.contains("M38999_Sock1")), "female MIL-38999 must have flange + sockets");
         let mc = mil_colors.borrow();
         let jbody = parsed["jacket_body"].as_str().or_else(|| parsed["body"].as_str()).unwrap();
         assert!(mc.iter().any(|(b, c)| b == jbody && c == "#1f2937"), "military auto jacket must default to #1f2937");
@@ -17856,6 +17856,146 @@ mod tests {
         assert!(!bodies.iter().any(|b| b.contains("_Insert")), "BOD must NOT have insert: {bodies:?}");
         assert!(!bodies.iter().any(|b| b.contains("_Socket") || b.contains("_Pin")), "BOD must NOT have contacts: {bodies:?}");
         assert!(!bodies.iter().any(|b| b.contains("_Boot") || b.contains("_Elbow")), "BOD must NOT have backshell/boot: {bodies:?}");
+    }
+
+    #[test]
+    fn test_v1396_builtin_auto_ports_and_modernized_connectors() {
+        // 1) Unified gender helper checks
+        assert_eq!(crate::strip_engine::effective_conn_gender("conn_xt60", "auto"), "female");
+        assert_eq!(crate::strip_engine::effective_conn_gender("conn_xt60", "male"), "male");
+        assert_eq!(crate::strip_engine::effective_conn_gender("conn_dsub", "auto"), "male");
+        assert_eq!(crate::strip_engine::effective_conn_gender("conn_mil38999", "female"), "female");
+        assert_eq!(crate::strip_engine::effective_conn_gender("conn_anderson", "auto"), "hermaphroditic");
+
+        // 2) Create two harnesses with built-in connectors (H1: XT60, H2: D-Sub + M12) and verify auto port registration
+        let store: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({ "document": { "harnesses": {}, "connectors": {} } })));
+        let created: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let seq = Rc::new(RefCell::new(100u64));
+        let st_c = store.clone();
+        let cb_c = created.clone();
+        let sq_c = seq.clone();
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or_else(|_| json!({}));
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "document.inspect" => {
+                        let bnames: Vec<String> = cb_c.borrow().clone();
+                        Ok(json!({ "bodies": bnames, "timeline": [], "sketches": [] }).to_string())
+                    }
+                    "storage.get" => Ok(st_c.borrow().to_string()),
+                    "storage.patch" => {
+                        let mut d = st_c.borrow_mut();
+                        if let Some(patch) = v.get("patch").and_then(|x| x.as_object()) {
+                            for (section, val) in patch {
+                                if let Some(obj) = val.as_object() {
+                                    if d["document"].get(section).is_none() {
+                                        d["document"][section] = json!({});
+                                    }
+                                    for (k, entry) in obj {
+                                        if entry.is_null() {
+                                            if let Some(m) = d["document"][section].as_object_mut() { m.remove(k); }
+                                        } else {
+                                            d["document"][section][k] = entry.clone();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "sketch.create" | "sketch.create3d" => {
+                        let id = { let mut n = sq_c.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" => {
+                        let id = { let mut n = sq_c.borrow_mut(); *n += 1; *n };
+                        let bn = v["body_name"].as_str().unwrap_or("Body").to_string();
+                        cb_c.borrow_mut().push(bn.clone());
+                        Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                let r1 = execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "kind": "point", "point": [0.0, 0.0, 0.0] },
+                            { "kind": "point", "point": [100.0, 0.0, 0.0] }
+                        ],
+                        "terminal_finish": "conn_xt60",
+                        "terminal_end_finish": "conn_m12",
+                        "start_conn_gender": "male",
+                        "end_conn_gender": "female",
+                        "obstacle_mode": "ignore_gravity",
+                        "wire_spec": "kiv_2.5sq",
+                        "wire_count": 4
+                    })
+                    .to_string(),
+                )?;
+                let r2 = execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "kind": "point", "point": [60.0, 80.0, 0.0] },
+                            { "kind": "point", "point": [160.0, 80.0, 0.0] }
+                        ],
+                        "terminal_finish": "conn_dsub",
+                        "terminal_end_finish": "conn_molex",
+                        "obstacle_mode": "ignore_gravity",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 4
+                    })
+                    .to_string(),
+                )?;
+                let j1: Value = serde_json::from_str(&r1).unwrap();
+                let j2: Value = serde_json::from_str(&r2).unwrap();
+                let h1 = j1["harness_id"].as_str().unwrap().to_string();
+                let h2 = j2["harness_id"].as_str().unwrap().to_string();
+
+                // Self-mate must fail cleanly
+                let self_err = execute_entry(
+                    "mate-connectors",
+                    &json!({
+                        "plug_id": format!("{h1}_S"),
+                        "receptacle_id": format!("{h1}_S")
+                    })
+                    .to_string(),
+                );
+                assert!(self_err.is_err(), "self-mate must fail");
+
+                // Mate H2_S (D-Sub) onto H1_S (XT60) -> auto-resolves registered ports!
+                let mate_r = execute_entry(
+                    "mate-connectors",
+                    &json!({
+                        "plug_id": format!("{h2}_S"),
+                        "receptacle_id": format!("{h1}_S"),
+                        "mate_gap_mm": 0.0
+                    })
+                    .to_string(),
+                )?;
+                Ok::<(String, String, String), PluginError>((h1, h2, mate_r))
+            },
+        );
+        let (h1, h2, mate_str) = res.expect("builtin auto-port & mate test must succeed");
+        let conns = &store.borrow()["document"]["connectors"];
+        assert!(conns.get(format!("{h1}_S")).is_some(), "H1_S port must be auto-registered");
+        assert!(conns.get(format!("{h1}_E")).is_some(), "H1_E port must be auto-registered");
+        assert!(conns.get(format!("{h2}_S")).is_some(), "H2_S port must be auto-registered");
+        assert!(conns.get(format!("{h2}_E")).is_some(), "H2_E port must be auto-registered");
+        let mate_out: Value = serde_json::from_str(&mate_str).unwrap();
+        assert_eq!(mate_out["status"], "ok");
+        assert_eq!(conns[format!("{h2}_S")]["mated_to"], format!("{h1}_S"));
+        let bodies = created.borrow();
+        assert!(bodies.iter().any(|b| b.contains("M12_Barrel")), "M12 hollow barrel missing: {bodies:?}");
+        assert!(bodies.iter().any(|b| b.contains("DSub_Shell")), "DSub hollow shell missing: {bodies:?}");
+        assert!(bodies.iter().any(|b| b.contains("Molex_Shroud")), "Molex hollow shroud missing: {bodies:?}");
     }
 }
 #[cfg(test)]

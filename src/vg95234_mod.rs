@@ -261,6 +261,9 @@ fn resolve_port_id_from_pick(
                 return Some(cid.clone());
             }
         }
+        if let Some((lid, _)) = crate::harness_mod::resolve_legacy_harness_port_from_body(bname.as_str()) {
+            return Some(lid);
+        }
     }
     let id = manual_id.trim();
     if !id.is_empty() {
@@ -901,20 +904,43 @@ fn register_port(p: &RegisterPortParams) -> Result<String, PluginError> {
     Ok(json!({ "status": "ok", "connector": rec }).to_string())
 }
 
+fn ensure_port_with_legacy(
+    target: &[Value],
+    manual_id: &str,
+    ports: &mut serde_json::Map<String, Value>,
+) -> Option<String> {
+    if let Some(id) = resolve_port_id_from_pick(target, manual_id, ports) {
+        if !ports.contains_key(&id) {
+            if let Some(bname) = extract_body_from_pick(target) {
+                if let Some((lid, rec)) = crate::harness_mod::resolve_legacy_harness_port_from_body(bname.as_str()) {
+                    if !is_preview_mode() {
+                        save_port(&lid, rec.clone());
+                    }
+                    ports.insert(lid.clone(), rec);
+                    return Some(lid);
+                }
+            }
+            return None;
+        }
+        return Some(id);
+    }
+    None
+}
+
 fn mate_connectors(p: &MateParams) -> Result<String, PluginError> {
-    let ports = load_ports();
-    let plug_id = resolve_port_id_from_pick(&p.plug_target, &p.plug_id, &ports)
+    let mut ports = load_ports();
+    let plug_id = ensure_port_with_legacy(&p.plug_target, &p.plug_id, &mut ports)
         .ok_or_else(|| invalid_input("plug_id", "등록된 플러그를 뷰포트에서 클릭하거나 ID를 입력해 주세요."))?;
-    let recp_id = resolve_port_id_from_pick(&p.receptacle_target, &p.receptacle_id, &ports)
+    let recp_id = ensure_port_with_legacy(&p.receptacle_target, &p.receptacle_id, &mut ports)
         .ok_or_else(|| invalid_input("receptacle_id", "등록된 리셉터클을 뷰포트에서 클릭하거나 ID를 입력해 주세요."))?;
     if plug_id == recp_id {
-        return Err(invalid_input("receptacle_id", "같은 커넥터를 자기 자신과 결합할 수 없습니다."));
+        return Err(invalid_input("receptacle_id", "같은 커넥터(또는 같은 끝단의 하위 바디)끼리는 결합할 수 없습니다."));
     }
 
-    let plug = &ports[&plug_id];
-    let recp = &ports[&recp_id];
+    let plug = ports[&plug_id].clone();
+    let recp = ports[&recp_id].clone();
 
-    let plug_bodies = connector_bodies_to_move(plug);
+    let plug_bodies = connector_bodies_to_move(&plug);
     let plug_mate = parse_vec3(plug.get("mate_anchor").and_then(|a| a.get("xyz_mm"))).unwrap_or([0.0, 0.0, 0.0]);
     let recp_mate = parse_vec3(recp.get("mate_anchor").and_then(|a| a.get("xyz_mm"))).unwrap_or([0.0, 0.0, 0.0]);
     let recp_dir = vec_norm(parse_vec3(recp.get("mate_anchor").and_then(|a| a.get("dir_xyz"))).unwrap_or([0.0, 0.0, 1.0]));
@@ -926,13 +952,34 @@ fn mate_connectors(p: &MateParams) -> Result<String, PluginError> {
     ];
     let delta = [target[0] - plug_mate[0], target[1] - plug_mate[1], target[2] - plug_mate[2]];
 
-    run_cmd("solid.move", json!({ "bodies": plug_bodies, "translate": delta }))?;
+    let harness_ref = plug
+        .get("harness_id")
+        .and_then(|v| v.as_str())
+        .zip(plug.get("harness_end").and_then(|v| v.as_str()));
+
+    let mut reswept = false;
+    if !is_preview_mode() {
+        if let Some((hid, hend)) = harness_ref {
+            if crate::harness_mod::resweep_harness_endpoint_by_delta(hid, hend == "start", delta).is_ok() {
+                reswept = true;
+            }
+        }
+    }
+    if !reswept {
+        run_cmd("solid.move", json!({ "bodies": plug_bodies, "translate": delta }))?;
+    }
 
     if !is_preview_mode() {
-        let mut updated = plug.clone();
-        let plug_port = parse_vec3(plug.get("cable_port").and_then(|a| a.get("xyz_mm"))).unwrap_or([0.0, 0.0, 0.0]);
-        updated["mate_anchor"]["xyz_mm"] = json!(target);
-        updated["cable_port"]["xyz_mm"] = json!([plug_port[0] + delta[0], plug_port[1] + delta[1], plug_port[2] + delta[2]]);
+        let mut updated = if reswept {
+            load_ports().get(&plug_id).cloned().unwrap_or_else(|| plug.clone())
+        } else {
+            plug.clone()
+        };
+        if !reswept {
+            let plug_port = parse_vec3(plug.get("cable_port").and_then(|a| a.get("xyz_mm"))).unwrap_or([0.0, 0.0, 0.0]);
+            updated["mate_anchor"]["xyz_mm"] = json!(target);
+            updated["cable_port"]["xyz_mm"] = json!([plug_port[0] + delta[0], plug_port[1] + delta[1], plug_port[2] + delta[2]]);
+        }
         updated["mated_to"] = json!(recp_id);
         save_port(&plug_id, updated);
 
@@ -941,28 +988,49 @@ fn mate_connectors(p: &MateParams) -> Result<String, PluginError> {
         save_port(&recp_id, updated_recp);
     }
 
-    log_msg(Level::Info, &format!("[VG95234] 결합 완료: {plug_id} -> {recp_id} (Δ={delta:?})"));
-    Ok(json!({ "status": "ok", "plug_id": plug_id, "receptacle_id": recp_id, "delta_mm": delta }).to_string())
+    log_msg(Level::Info, &format!("[VG95234] 결합 완료: {plug_id} -> {recp_id} (Δ={delta:?}, 재스윕={reswept})"));
+    Ok(json!({ "status": "ok", "plug_id": plug_id, "receptacle_id": recp_id, "delta_mm": delta, "reswept": reswept }).to_string())
 }
 
 fn unmate_connectors(p: &UnmateParams) -> Result<String, PluginError> {
-    let ports = load_ports();
-    let plug_id = resolve_port_id_from_pick(&p.plug_target, &p.plug_id, &ports)
+    let mut ports = load_ports();
+    let plug_id = ensure_port_with_legacy(&p.plug_target, &p.plug_id, &mut ports)
         .ok_or_else(|| invalid_input("plug_id", "분리할 플러그를 뷰포트에서 클릭하거나 ID를 입력해 주세요."))?;
-    let plug = &ports[&plug_id];
-    let plug_bodies = connector_bodies_to_move(plug);
+    let plug = ports[&plug_id].clone();
+    let plug_bodies = connector_bodies_to_move(&plug);
     let plug_mate = parse_vec3(plug.get("mate_anchor").and_then(|a| a.get("xyz_mm"))).unwrap_or([0.0, 0.0, 0.0]);
     let plug_dir = vec_norm(parse_vec3(plug.get("mate_anchor").and_then(|a| a.get("dir_xyz"))).unwrap_or([0.0, 0.0, -1.0]));
 
     let delta = [-plug_dir[0] * p.separate_mm, -plug_dir[1] * p.separate_mm, -plug_dir[2] * p.separate_mm];
-    run_cmd("solid.move", json!({ "bodies": plug_bodies, "translate": delta }))?;
+    let harness_ref = plug
+        .get("harness_id")
+        .and_then(|v| v.as_str())
+        .zip(plug.get("harness_end").and_then(|v| v.as_str()));
+
+    let mut reswept = false;
+    if !is_preview_mode() {
+        if let Some((hid, hend)) = harness_ref {
+            if crate::harness_mod::resweep_harness_endpoint_by_delta(hid, hend == "start", delta).is_ok() {
+                reswept = true;
+            }
+        }
+    }
+    if !reswept {
+        run_cmd("solid.move", json!({ "bodies": plug_bodies, "translate": delta }))?;
+    }
 
     if !is_preview_mode() {
         let prev_mate = plug.get("mated_to").and_then(|v| v.as_str()).map(String::from);
-        let mut updated = plug.clone();
-        let plug_port = parse_vec3(plug.get("cable_port").and_then(|a| a.get("xyz_mm"))).unwrap_or([0.0, 0.0, 0.0]);
-        updated["mate_anchor"]["xyz_mm"] = json!([plug_mate[0] + delta[0], plug_mate[1] + delta[1], plug_mate[2] + delta[2]]);
-        updated["cable_port"]["xyz_mm"] = json!([plug_port[0] + delta[0], plug_port[1] + delta[1], plug_port[2] + delta[2]]);
+        let mut updated = if reswept {
+            load_ports().get(&plug_id).cloned().unwrap_or_else(|| plug.clone())
+        } else {
+            plug.clone()
+        };
+        if !reswept {
+            let plug_port = parse_vec3(plug.get("cable_port").and_then(|a| a.get("xyz_mm"))).unwrap_or([0.0, 0.0, 0.0]);
+            updated["mate_anchor"]["xyz_mm"] = json!([plug_mate[0] + delta[0], plug_mate[1] + delta[1], plug_mate[2] + delta[2]]);
+            updated["cable_port"]["xyz_mm"] = json!([plug_port[0] + delta[0], plug_port[1] + delta[1], plug_port[2] + delta[2]]);
+        }
         updated["mated_to"] = Value::Null;
         save_port(&plug_id, updated);
 

@@ -4837,6 +4837,7 @@ impl Drop for ActiveBuildStateGuard {
     fn drop(&mut self) {
         crate::strip_engine::set_active_conn_genders("auto", "auto");
         crate::strip_engine::set_active_term_angles(0.0, 0.0);
+        crate::strip_engine::set_active_core_count(1);
         set_active_twin_polarized(false);
     }
 }
@@ -12510,8 +12511,241 @@ pub(crate) fn save_harness_record_checked(
     if in_preview {
         return Ok(());
     }
-    let patch = json!({ "harnesses": { (harness_id): record } });
+    let mut patch = json!({ "harnesses": { (harness_id): record } });
+    if let Some(c_patch) = build_builtin_connector_ports_patch(harness_id, &record) {
+        patch["connectors"] = Value::Object(c_patch);
+    }
     run_cmd("storage.patch", json!({ "patch": patch })).map(|_| ())
+}
+
+fn extract_harness_end_pose(record: &Value, is_start: bool) -> Option<([f64; 3], [f64; 3])> {
+    let mut pts: Vec<[f64; 3]> = Vec::new();
+    for key in [
+        "cable_points",
+        "spline_points",
+        "base_waypoints",
+        "raw_guide_waypoints",
+        "centerline_pts",
+        "waypoints",
+        "points",
+    ] {
+        if let Some(arr) = record.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(p) = parse_vec3(item).or_else(|| item.get("point").and_then(parse_vec3)) {
+                    pts.push(p);
+                }
+            }
+            if pts.len() >= 2 {
+                break;
+            }
+            pts.clear();
+        }
+    }
+    if pts.len() < 2 {
+        return None;
+    }
+    let (p_tip, p_adj) = if is_start {
+        (pts[0], pts[1])
+    } else {
+        (pts[pts.len() - 1], pts[pts.len() - 2])
+    };
+    let t_out = vec_norm(vec_sub(p_tip, p_adj)).unwrap_or([0.0, 0.0, 1.0]);
+    Some((p_tip, t_out))
+}
+
+fn collect_builtin_end_bodies(record: &Value, is_start: bool) -> Vec<String> {
+    let tag = if is_start { "_S_" } else { "_E_" };
+    let mut out: Vec<String> = Vec::new();
+    if let Some(arr) = record.get("terminal_bodies").and_then(|v| v.as_array()) {
+        for item in arr.iter().filter_map(|v| v.as_str()) {
+            if item.contains(tag) && !item.starts_with("VG95234_") && !out.iter().any(|x| x == item) {
+                out.push(item.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn build_builtin_port_record(
+    port_id: &str,
+    harness_id: &str,
+    is_start: bool,
+    finish: &str,
+    raw_gender: &str,
+    bodies: Vec<String>,
+    p_tip: [f64; 3],
+    t_out: [f64; 3],
+    prev_mated_to: Value,
+) -> Value {
+    let (front_mm, _rear_mm) = crate::specs::builtin_connector_profile_mm(finish);
+    let eff_gender = crate::strip_engine::effective_conn_gender(finish, raw_gender);
+    let mate_xyz = vec_add(p_tip, vec_scale(t_out, front_mm));
+    let port_dir = vec_scale(t_out, -1.0);
+    let primary_body = bodies
+        .iter()
+        .find(|b| b.contains("_Body") || b.contains("_Shell") || b.contains("_Hsg") || b.contains("_Hood"))
+        .or_else(|| bodies.first())
+        .cloned()
+        .unwrap_or_else(|| port_id.to_string());
+    json!({
+        "connector_id": port_id,
+        "harness_id": harness_id,
+        "harness_end": if is_start { "start" } else { "end" },
+        "connector_family": finish,
+        "body_name": primary_body,
+        "all_bodies": bodies,
+        "shell_size": finish,
+        "style": "harness_builtin",
+        "gender": eff_gender,
+        "mate_anchor": { "xyz_mm": mate_xyz, "dir_xyz": t_out },
+        "cable_port": { "xyz_mm": p_tip, "dir_xyz": port_dir },
+        "default_stub_mm": 20.0,
+        "insert_depth_mm": (front_mm * 0.6).clamp(2.0, 10.0),
+        "mated_to": prev_mated_to
+    })
+}
+
+/// 하네스 저장/수정 시 내장 커넥터(`XT30/60/90`, `M12`, `Molex`, `JST`, `D-Sub`, `Anderson`, `Superseal`, `MIL-DTL`, `Micro-D`)
+/// 끝단을 `document.connectors`에 동일 `storage.patch`로 원자적 자동 등록합니다 (host_call 0회 추가!).
+fn build_builtin_connector_ports_patch(
+    harness_id: &str,
+    record: &Value,
+) -> Option<serde_json::Map<String, Value>> {
+    let s_fin = record.get("terminal_finish").and_then(|v| v.as_str()).unwrap_or("none");
+    let e_fin_raw = record.get("terminal_end_finish").and_then(|v| v.as_str()).unwrap_or("same");
+    let e_fin = if e_fin_raw == "same" { s_fin } else { e_fin_raw };
+    if !crate::specs::is_builtin_connector_finish(s_fin) && !crate::specs::is_builtin_connector_finish(e_fin) {
+        return None;
+    }
+    let s_gender = record.get("start_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
+    let e_gender = record.get("end_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
+    let existing = crate::vg95234_mod::load_ports_pub();
+
+    let mut c_patch = serde_json::Map::new();
+    for (is_start, suffix, fin, raw_g) in [
+        (true, "S", s_fin, s_gender),
+        (false, "E", e_fin, e_gender),
+    ] {
+        let port_id = format!("{harness_id}_{suffix}");
+        if crate::specs::is_builtin_connector_finish(fin) {
+            let bodies = collect_builtin_end_bodies(record, is_start);
+            if !bodies.is_empty() {
+                if let Some((p_tip, t_out)) = extract_harness_end_pose(record, is_start) {
+                    let prev_mated = existing
+                        .get(&port_id)
+                        .and_then(|r| r.get("mated_to"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let port_rec = build_builtin_port_record(
+                        &port_id, harness_id, is_start, fin, raw_g, bodies, p_tip, t_out, prev_mated,
+                    );
+                    c_patch.insert(port_id, port_rec);
+                    continue;
+                }
+            }
+        }
+        if existing.contains_key(&port_id) {
+            c_patch.insert(port_id, Value::Null);
+        }
+    }
+    if c_patch.is_empty() {
+        None
+    } else {
+        Some(c_patch)
+    }
+}
+
+/// 이전 버전(`<= v1.39.5`)에서 생성되어 `document.connectors`에 미등록된 `Harness_R{n}_S_*` / `_E_*` 바디를
+/// `document.harnesses`에서 찾아 즉시 포트 레코드로 복원합니다.
+pub(crate) fn resolve_legacy_harness_port_from_body(body_name: &str) -> Option<(String, Value)> {
+    let hid = extract_harness_run_id_from_body_name(body_name)?;
+    let is_start = if body_name.contains("_S_") {
+        true
+    } else if body_name.contains("_E_") {
+        false
+    } else {
+        return None;
+    };
+    let hmap = load_harness_records();
+    let rec = hmap.get(&hid)?;
+    let s_fin = rec.get("terminal_finish").and_then(|v| v.as_str()).unwrap_or("none");
+    let e_fin_raw = rec.get("terminal_end_finish").and_then(|v| v.as_str()).unwrap_or("same");
+    let fin = if is_start { s_fin } else if e_fin_raw == "same" { s_fin } else { e_fin_raw };
+    if !crate::specs::is_builtin_connector_finish(fin) {
+        return None;
+    }
+    let raw_g = if is_start {
+        rec.get("start_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto")
+    } else {
+        rec.get("end_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto")
+    };
+    let bodies = collect_builtin_end_bodies(rec, is_start);
+    if bodies.is_empty() {
+        return None;
+    }
+    let (p_tip, t_out) = extract_harness_end_pose(rec, is_start)?;
+    let port_id = format!("{hid}_{}", if is_start { "S" } else { "E" });
+    let port_rec = build_builtin_port_record(
+        &port_id, &hid, is_start, fin, raw_g, bodies, p_tip, t_out, Value::Null,
+    );
+    Some((port_id, port_rec))
+}
+
+/// 커넥터 결합(Mate) / 분리(Unmate) 시 이동된 끝단 커넥터와 연결된 하네스를 `delta`만큼 이동·재스윕합니다.
+pub(crate) fn resweep_harness_endpoint_by_delta(
+    harness_id: &str,
+    is_start: bool,
+    delta: [f64; 3],
+) -> Result<(), PluginError> {
+    let hmap = load_harness_records();
+    let old_rec = hmap
+        .get(harness_id)
+        .ok_or_else(|| invalid_input("harness_id", format!("하네스 레코드를 찾을 수 없습니다: {harness_id}")))?;
+    let mut pts: Vec<[f64; 3]> = Vec::new();
+    for key in [
+        "base_waypoints",
+        "raw_guide_waypoints",
+        "spline_points",
+        "cable_points",
+        "centerline_pts",
+        "waypoints",
+        "points",
+    ] {
+        if let Some(arr) = old_rec.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(p) = parse_vec3(item).or_else(|| item.get("point").and_then(parse_vec3)) {
+                    pts.push(p);
+                }
+            }
+            if pts.len() >= 2 {
+                break;
+            }
+            pts.clear();
+        }
+    }
+    if pts.len() < 2 {
+        return Err(invalid_input("harness_id", format!("재스윕할 경로 좌표가 부족합니다: {harness_id}")));
+    }
+    let idx = if is_start { 0 } else { pts.len() - 1 };
+    pts[idx] = vec_add(pts[idx], delta);
+    let rkind = old_rec
+        .get("route_kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("spline");
+    let run_id = next_harness_run_id();
+    let doc_snap = run_cmd("document.inspect", json!({ "timeline": "summary", "bodies": "names" })).ok();
+    let rebuilt = crate::route_edit_mod::rebuild_single_harness_route(
+        harness_id,
+        old_rec,
+        &pts,
+        rkind,
+        &hmap,
+        run_id,
+        doc_snap.as_ref(),
+        false,
+    )?;
+    save_harness_record_checked(harness_id, rebuilt.new_rec, false)?;
+    Ok(())
 }
 
 fn extract_harness_run_id_from_body_name(body_name: &str) -> Option<String> {
@@ -14381,6 +14615,14 @@ fn delete_harness_entry(p: &DeleteHarnessParams) -> Result<String, PluginError> 
             if !p_patch.is_empty() {
                 root.insert("polarity_harnesses".to_string(), Value::Object(p_patch));
             }
+            let mut c_patch = serde_json::Map::new();
+            for did in &deleted_ids {
+                c_patch.insert(format!("{did}_S"), Value::Null);
+                c_patch.insert(format!("{did}_E"), Value::Null);
+            }
+            if !c_patch.is_empty() {
+                root.insert("connectors".to_string(), Value::Object(c_patch));
+            }
             if !root.is_empty() {
                 let _ = run_cmd("storage.patch", json!({ "patch": Value::Object(root) }));
             }
@@ -14620,6 +14862,10 @@ fn delete_harness_entry(p: &DeleteHarnessParams) -> Result<String, PluginError> 
             let mut patch = json!({ "harnesses": Value::Object(h_patch) });
             for id in &added_core_ids {
                 patch["polarity_harnesses"][id.as_str()] = Value::Null;
+            }
+            for did in &ids_to_delete {
+                patch["connectors"][format!("{did}_S")] = Value::Null;
+                patch["connectors"][format!("{did}_E")] = Value::Null;
             }
             let _ = run_cmd("storage.patch", json!({ "patch": patch }));
         }
