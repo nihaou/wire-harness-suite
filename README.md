@@ -2,72 +2,44 @@
 
 SolidCraft(`0.80.0+` 전용)용 3D 와이어 하네스 설계·라우팅·DRC·전개도·BOM 통합 플러그인입니다.
 
-- **플러그인 ID**: `wire-harness-suite`
-- **최신 버전**: `v1.39.5` ([Releases](https://github.com/nihaou/wire-harness-suite/releases/latest))
-- **지원 호스트**: SolidCraft `0.80.0+` 전용 (31/32 엔트리 한도 준수, `0.80.0` `plugin check` 검증 완료)
-- **변경 이력**: [CHANGES.md](./CHANGES.md)
+- **플러그인 ID:** `wire-harness-suite`
+- **최신 버전:** `v1.39.5` · **지원 호스트:** SolidCraft `0.80.0` 이상 (31/32 엔트리 한도 준수, `0.80.0` `plugin check` 검증 완료)
+- **최신 ZIP 직접 다운로드:** [wire-harness-suite-v1.39.5-install.zip](https://github.com/nihaou/wire-harness-suite/releases/latest/download/wire-harness-suite-v1.39.5-install.zip)
+- **변경 이력:** [CHANGES.md](./CHANGES.md)
 
-### 빠른 설치 명령어 (`solidcraft-cli`)
+## 빠른 설치
 
-**Windows PowerShell** (최신 릴리즈 다운로드 → 드라이런 승인 정보 확인):
+### 1. SolidCraft 앱에서 설치 (권장 · 자동 업데이트 연동)
+**Preferences > Plugins > Install from URL…** 에 아래 주소를 입력하고 **Review package → Install**:
+```text
+nihaou/wire-harness-suite
+```
 
+### 2. 터미널 명령어로 설치 (`solidcraft-cli`)
+
+**Windows (PowerShell):**
 ```powershell
-Invoke-WebRequest -Uri "https://github.com/nihaou/wire-harness-suite/releases/download/v1.39.5/wire-harness-suite-v1.39.5-install.zip" -OutFile "wire-harness-suite-v1.39.5-install.zip"
-solidcraft-cli exec plugin.install '{\"path\":\"wire-harness-suite-v1.39.5-install.zip\",\"dry_run\":true}'
+$cli = "C:\Program Files\SolidCraft\solidcraft-cli.exe"
+$u = "nihaou/wire-harness-suite"
+$j = ('[{"command":"plugin.install","params":{"url":"'+$u+'","dry_run":true}}]' | & $cli run - --results) -join ""
+$a = ([regex]::Match($j, '"approval"\s*:\s*"([^"]+)"')).Groups[1].Value
+$h = ([regex]::Match($j, '"archive"\s*:\s*"([^"]+)"')).Groups[1].Value
+('[{"command":"plugin.install","params":{"url":"'+$u+'","approval":"'+$a+'","archive":"'+$h+'"}}]') | & $cli --keep-plugin-approvals run - --results
 ```
 
-**macOS / Linux**:
-
+**macOS / Linux (`bash` + `jq`):**
 ```bash
-curl -LO "https://github.com/nihaou/wire-harness-suite/releases/download/v1.39.5/wire-harness-suite-v1.39.5-install.zip"
-solidcraft-cli exec plugin.install '{"path":"wire-harness-suite-v1.39.5-install.zip","dry_run":true}'
+URL="nihaou/wire-harness-suite"
+REV=$(printf '[{"command":"plugin.install","params":{"url":"%s","dry_run":true}}]' "$URL" | solidcraft-cli run - --results)
+printf '[{"command":"plugin.install","params":{"url":"%s","approval":"%s","archive":"%s"}}]' \
+  "$URL" "$(echo "$REV" | jq -r '.[0].approval')" "$(echo "$REV" | jq -r '.[0].archive')" \
+  | solidcraft-cli --keep-plugin-approvals run - --results
 ```
 
-> 드라이런 결과의 `approval`, `archive`, `approve` 값을 넣어 실행하면 설치가 완료됩니다. (SolidCraft `0.80.0+`에서는 `Max plugin host calls`를 **`768` 이상**으로 설정하세요. 자세한 설명은 아래 참고.)
-
----
-
-## 설치 방법
-
-### 1. SolidCraft 데스크톱 앱에서 설치 (권장)
-
-1. [최신 릴리즈 페이지](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 **`wire-harness-suite-v1.39.5-install.zip`** (또는 `wire-harness-suite-v1.39.5.zip`)을 다운로드합니다.
-2. SolidCraft를 실행한 뒤 플러그인 설정 화면을 엽니다.
-   - **Windows / Linux**: `File` → `Settings` → `Plugins` (또는 `Preferences` → `Plugins`)
-   - **macOS**: `SolidCraft` → `Preferences...` → `Plugins`
-3. **`Install plugin...`** 버튼을 클릭하고 내려받은 `.zip` 파일을 선택합니다.
-4. 권한·런타임 한도 확인 창을 승인한 뒤, 설치된 플러그인 카드의 스위치를 **켜기(Enable)** 합니다.
-
-> **참고**: `plugin.json`에 `"updates": { "github": "nihaou/wire-harness-suite" }`가 설정되어 있어 이후 버전 업데이트 확인에 GitHub 저장소를 참조합니다.
-
-### 2. `solidcraft-cli` 명령어로 설치 (CLI / 헤드리스)
-
-1. 먼저 **드라이런(`dry_run: true`)** 으로 매니페스트·권한·승인 토큰을 확인합니다.
-
-```bash
-solidcraft-cli exec plugin.install '{"path":"wire-harness-suite-v1.39.5-install.zip","dry_run":true}'
-```
-
-**Windows PowerShell**에서는 따옴표 이스케이프를 아래처럼 사용하세요.
-
-```powershell
-solidcraft-cli exec plugin.install '{\"path\":\"wire-harness-suite-v1.39.5-install.zip\",\"dry_run\":true}'
-```
-
-2. 위 명령 결과에 포함된 승인 값(`approval`, `archive`, `approve`)을 넣어 실제로 설치합니다.
-
-```bash
-solidcraft-cli --keep-plugin-approvals exec plugin.install '{"path":"wire-harness-suite-v1.39.5-install.zip","approval":"<DRY_RUN_APPROVAL>","archive":"<DRY_RUN_ARCHIVE>","approve":{...}}'
-```
-
-**Windows PowerShell**:
-
-```powershell
-solidcraft-cli --keep-plugin-approvals exec plugin.install '{\"path\":\"wire-harness-suite-v1.39.5-install.zip\",\"approval\":\"<DRY_RUN_APPROVAL>\",\"archive\":\"<DRY_RUN_ARCHIVE>\",\"approve\":{...}}'
-```
-
-- 별도 플러그인 폴더를 지정하려면 `--plugins-dir <DIR>` 옵션을 추가합니다.
-- **SolidCraft 0.80.0 안내**: `0.80.0` 기본 호스트 호출 천장(`max_host_calls`)은 `256`입니다. 본 플러그인은 양단 VG95234·다심 탈피 배선을 위해 `runtime.limits.host_calls: 768`을 요청하므로, `Preferences` → `Plugins`에서 **`Max plugin host calls`를 `768` 이상**(예: `1024`)으로 설정한 뒤 설치·실행하세요. (`--plugin-limits` 파일 사용 시에도 동일하게 `max_host_calls >= 768` 필요)
+> **참고 (SolidCraft `0.80.0+`):**
+> - 본 플러그인은 양단 VG95234·다심 탈피 배선을 위해 `runtime.limits.host_calls: 768`을 요청하므로, **Preferences > Plugins**에서 **`Max plugin host calls`를 `768` 이상**(예: `1024`)으로 설정한 뒤 설치·실행하세요. (`--plugin-limits` 파일 사용 시에도 동일하게 `max_host_calls >= 768` 필요)
+> - ZIP 파일을 수동 설치하려면 [Releases](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 `wire-harness-suite-v1.39.5-install.zip`을 내려받아 SolidCraft **Preferences > Plugins > Install plugin…** 으로 선택하세요.
+> - `plugin.json`에 `"updates": { "github": "nihaou/wire-harness-suite" }`가 설정되어 있어 이후 버전 업데이트 확인에 GitHub 저장소를 참조합니다.
 
 ---
 
