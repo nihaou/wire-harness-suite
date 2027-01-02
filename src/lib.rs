@@ -169,7 +169,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.39.9");
+        assert_eq!(manifest["version"], "1.39.10");
         assert_eq!(manifest["min_host_version"], "0.80.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -18398,6 +18398,134 @@ mod tests {
         let d_end = ((p(n - 3)[0] - p(n - 1)[0]).powi(2) + (p(n - 3)[1] - p(n - 1)[1]).powi(2) + (p(n - 3)[2] - p(n - 1)[2]).powi(2)).sqrt();
         assert!(d_start >= 17.5, "start straight boot exit too short: {d_start}");
         assert!(d_end >= 17.5, "end straight boot exit too short: {d_end}");
+    }
+
+    #[test]
+    fn test_v13910_mate_avoids_other_harness_and_solids() {
+        let store: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({ "document": { "harnesses": {}, "connectors": {} } })));
+        let created: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(vec!["MountPlate".to_string()]));
+        let dist_queries: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let seq = Rc::new(RefCell::new(400u64));
+        let st_c = store.clone();
+        let cb_c = created.clone();
+        let dq_c = dist_queries.clone();
+        let sq_c = seq.clone();
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or_else(|_| json!({}));
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": cb_c.borrow().clone(), "timeline": [], "sketches": [] }).to_string()),
+                    "inspect.distance_to_body" => {
+                        let bn = v["body"].as_str().unwrap_or("").to_string();
+                        dq_c.borrow_mut().push(bn.clone());
+                        let n = v["points"].as_array().map(|a| a.len()).unwrap_or(0);
+                        let results: Vec<Value> = (0..n)
+                            .map(|i| {
+                                let p = &v["points"][i];
+                                let px = p[0].as_f64().unwrap_or(0.0);
+                                let py = p[1].as_f64().unwrap_or(0.0);
+                                let pz = p[2].as_f64().unwrap_or(0.0);
+                                // Simulate collision with H_R1 wire at interior probes!
+                                if bn.contains("Harness_R1_") && i == n / 2 {
+                                    json!({ "distance_mm": 0.5, "closest": [px, py, pz - 0.5] })
+                                } else {
+                                    json!({ "distance_mm": 50.0, "closest": [px, py, pz - 50.0] })
+                                }
+                            })
+                            .collect();
+                        Ok(json!({ "results": results }).to_string())
+                    }
+                    "storage.get" => Ok(st_c.borrow().to_string()),
+                    "storage.patch" => {
+                        let mut d = st_c.borrow_mut();
+                        if let Some(patch) = v.get("patch").and_then(|x| x.as_object()) {
+                            for (section, val) in patch {
+                                if let Some(obj) = val.as_object() {
+                                    if d["document"].get(section).is_none() {
+                                        d["document"][section] = json!({});
+                                    }
+                                    for (k, entry) in obj {
+                                        if entry.is_null() {
+                                            if let Some(m) = d["document"][section].as_object_mut() { m.remove(k); }
+                                        } else {
+                                            d["document"][section][k] = entry.clone();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "sketch.create" | "sketch.create3d" => {
+                        let id = { let mut n = sq_c.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" => Ok(json!({ "curves": ["w1"] }).to_string()),
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" => {
+                        let id = { let mut n = sq_c.borrow_mut(); *n += 1; *n };
+                        let bn = v["body_name"].as_str().unwrap_or("Body").to_string();
+                        cb_c.borrow_mut().push(bn.clone());
+                        Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                let r1 = execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [{ "kind": "point", "point": [-35.0, 0.0, 10.0] }, { "kind": "point", "point": [35.0, 0.0, 10.0] }],
+                        "terminal_finish": "conn_xt60",
+                        "terminal_end_finish": "conn_xt60",
+                        "start_conn_gender": "male",
+                        "end_conn_gender": "female",
+                        "strip_jacket": true,
+                        "twin_polarized_no_jacket": true,
+                        "obstacle_mode": "ignore_gravity",
+                        "wire_count": 2
+                    })
+                    .to_string(),
+                )?;
+                let r2 = execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [{ "kind": "point", "point": [0.0, -35.0, 10.0] }, { "kind": "point", "point": [0.0, 35.0, 10.0] }],
+                        "terminal_finish": "conn_xt60",
+                        "terminal_end_finish": "conn_xt60",
+                        "start_conn_gender": "female",
+                        "end_conn_gender": "male",
+                        "strip_jacket": true,
+                        "twin_polarized_no_jacket": true,
+                        "obstacle_mode": "ignore_gravity",
+                        "wire_count": 2
+                    })
+                    .to_string(),
+                )?;
+                let h1 = serde_json::from_str::<Value>(&r1).unwrap()["harness_id"].as_str().unwrap().to_string();
+                let h2 = serde_json::from_str::<Value>(&r2).unwrap()["harness_id"].as_str().unwrap().to_string();
+                let mr = execute_entry(
+                    "mate-connectors",
+                    &json!({
+                        "plug_id": format!("{h2}_S"),
+                        "receptacle_id": format!("{h1}_S"),
+                        "mate_gap_mm": 0.0,
+                        "bend_fix_mode": "auto_extend"
+                    })
+                    .to_string(),
+                )?;
+                Ok::<(String, String), PluginError>((h2, mr))
+            },
+        );
+        let (h2, _) = res.expect("mate with avoidance must succeed");
+        let queried = dist_queries.borrow();
+        assert!(queried.iter().any(|b| b == "MountPlate"), "solid body must be checked during mate: {queried:?}");
+        assert!(queried.iter().any(|b| b.contains("Pos_Red") || b.contains("Neg_Blk")), "other harness twin wires must be checked first: {queried:?}");
+        let rec = &store.borrow()["document"]["harnesses"][&h2];
+        let sps = rec["spline_points"].as_array().unwrap();
+        let max_z = sps.iter().map(|p| p[2].as_f64().unwrap_or(0.0)).fold(f64::NEG_INFINITY, f64::max);
+        assert!(max_z > 15.0, "expected arch lift above colliding wire (start z=10.0), max_z={max_z}");
     }
 }
 #[cfg(test)]

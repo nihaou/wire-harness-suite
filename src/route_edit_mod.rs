@@ -3367,8 +3367,166 @@ fn rebuild_single_harness_route_ex_inner(
         && doc_snap.is_some();
 
     let cross_layer = get_cross_layer(old_rec);
+    let eff_avoid_od = if re_twin_bare_active {
+        crate::specs::effective_twin_sleeve_base_od(single_core_od, bundle_od)
+    } else {
+        bundle_od
+    };
     let mut rerouted_by_obs = false;
-    if should_run_obs {
+    if skip_obs_reroute && !is_polyline_route && pts.len() >= 4 && doc_snap.is_some() {
+        // v1.39.10: 결합/분리 시 중력 재드레이프(루프 파괴)는 건너뛰되,
+        // 기존 하네스(코사인 벨 아치 상승) + 장면 솔리드 구조물(법선 밀어내기) 자동 회피는
+        // 양단 부트 직선 구간(prot_s/prot_e)을 100% 보호한 채 여유 간격 1.5mm로 적용합니다.
+        let mut excl: HashSet<&str> = HashSet::new();
+        if let Some(b) = old_rec.get("body").and_then(|v| v.as_str()) {
+            excl.insert(b);
+        }
+        if let Some(arr) = old_rec.get("all_bodies").and_then(|v| v.as_array()) {
+            for b in arr.iter().filter_map(|v| v.as_str()) {
+                excl.insert(b);
+            }
+        }
+        for b in extra_excl {
+            excl.insert(b.as_str());
+        }
+        // 내부 구간만 촘촘히 샘플링해 교차 지점을 정확히 감지 (양단 부트 직선점 0..=2, n-3..=n-1 보존)
+        if pts.len() >= 6 && pts.len() < 16 {
+            let mut dens: Vec<[f64; 3]> = Vec::with_capacity(pts.len() + 10);
+            dens.push(pts[0]);
+            dens.push(pts[1]);
+            for i in 2..(pts.len() - 2) {
+                let a = pts[i];
+                let b = pts[i + 1];
+                dens.push(a);
+                let seg = dist3(a, b);
+                let sub = ((seg / 10.0).ceil() as usize).clamp(1, 3);
+                for s in 1..sub {
+                    let t = (s as f64) / (sub as f64);
+                    dens.push([
+                        a[0] + (b[0] - a[0]) * t,
+                        a[1] + (b[1] - a[1]) * t,
+                        a[2] + (b[2] - a[2]) * t,
+                    ]);
+                }
+            }
+            dens.push(pts[pts.len() - 2]);
+            dens.push(pts[pts.len() - 1]);
+            pts = dens;
+        }
+        let prot_s = if pts.len() >= 8 { 3 } else { 2 };
+        let prot_e = if pts.len() >= 8 { 3 } else { 2 };
+        let mate_clear = 1.5_f64;
+
+        // 1) 장면 솔리드 구조물(플레이트·보스·브래킷 등) 법선 바깥쪽 밀어내기
+        let mut eff_obs_bodies = saved_obs_bodies.clone();
+        if eff_obs_bodies.is_empty() {
+            if let Some(arr) = doc_snap.and_then(|d| d.get("bodies")).and_then(|v| v.as_array()) {
+                for item in arr {
+                    let bname = item.as_str().or_else(|| item.get("name").and_then(|v| v.as_str()));
+                    if let Some(bn) = bname {
+                        if bn.is_empty()
+                            || bn.starts_with("Harness_")
+                            || bn.starts_with("H_R")
+                            || bn.starts_with("Flat_")
+                            || bn.starts_with("WH_Marker")
+                            || bn.starts_with("VG95234_")
+                            || excl.contains(bn)
+                        {
+                            continue;
+                        }
+                        if !eff_obs_bodies.iter().any(|x| x == bn) {
+                            eff_obs_bodies.push(bn.to_string());
+                            if eff_obs_bodies.len() >= 8 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !eff_obs_bodies.is_empty() {
+            let _ = crate::harness_mod::avoid_scene_obstacles(
+                &mut pts,
+                true,
+                eff_avoid_od,
+                &eff_obs_bodies,
+                &excl,
+                mate_clear,
+                prot_s,
+                prot_e,
+                s_stem.clamp(10.0, 32.0),
+                e_stem.clamp(10.0, 32.0),
+            );
+        }
+
+        // 2) 기존 하네스 본선/2선/슬리브 교차 시 반중력 방향 코사인 벨 아치로 부드럽게 넘기기
+        // (본선·2선·외피·슬리브를 최우선 정렬해 커넥터 하우징 조각이 .take(12)로 본선을 밀어내지 않도록 보장!)
+        let mut other_hs: Vec<String> = crate::harness_mod::collect_other_harness_body_names(&excl)
+            .into_iter()
+            .filter(|bn| {
+                !(bn.contains("_Pol")
+                    || bn.contains("_InPin")
+                    || bn.contains("_Sock")
+                    || bn.contains("_MateMk")
+                    || bn.contains("_PortMk"))
+            })
+            .collect();
+        other_hs.sort_by_key(|bn| {
+            let is_wire = bn.contains("_Pos_Red")
+                || bn.contains("_Neg_Blk")
+                || bn.contains("_Jacket")
+                || bn.contains("_Sleeve")
+                || bn.contains("_Cable")
+                || bn.contains("_Route");
+            if is_wire { 0u8 } else { 1u8 }
+        });
+        other_hs.truncate(12);
+        if !other_hs.is_empty() {
+            let up_hat = vec_scale(crate::harness_mod::gravity_dir_vector(&saved_grav_dir), -1.0);
+            let lifted = crate::harness_mod::lift_over_existing_harnesses(
+                &mut pts,
+                &other_hs,
+                up_hat,
+                eff_avoid_od * 0.5,
+                mate_clear,
+                prot_s,
+                prot_e,
+            );
+            if lifted > 0 {
+                is_control_spline = pts.len() >= 3;
+                rerouted_by_obs = true;
+                // 아치 상승 직후 솔리드 장애물 재투영 (보스·플레이트 내부 파고듦 방지)
+                if !eff_obs_bodies.is_empty() {
+                    let contact_r = (eff_avoid_od * 0.5 + mate_clear).max(1.5);
+                    let hi = pts.len().saturating_sub(prot_e);
+                    if prot_s < hi {
+                        let probes: Vec<Value> = pts[prot_s..hi].iter().map(|q| json!([q[0], q[1], q[2]])).collect();
+                        for bn in &eff_obs_bodies {
+                            if let Ok(resp) = run_cmd("inspect.distance_to_body", json!({ "body": bn, "points": probes })) {
+                                if let Some(dres) = resp.get("results").and_then(|r| r.as_array()) {
+                                    for (k, item) in dres.iter().take(probes.len()).enumerate() {
+                                        let d = item.get("distance_mm").and_then(|v| v.as_f64()).unwrap_or(f64::INFINITY);
+                                        if d.is_finite() && d < contact_r {
+                                            let idx = prot_s + k;
+                                            let cl = item.get("closest").and_then(parse_vec3).unwrap_or(pts[idx]);
+                                            let n_out = if d > 1e-4 {
+                                                vec_norm_re(vec_sub(pts[idx], cl)).unwrap_or(up_hat)
+                                            } else if d < -1e-4 {
+                                                vec_norm_re(vec_sub(cl, pts[idx])).unwrap_or(up_hat)
+                                            } else {
+                                                up_hat
+                                            };
+                                            pts[idx] = vec_add(cl, vec_scale(n_out, contact_r));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if should_run_obs {
         let mut excl: HashSet<&str> = HashSet::new();
         if let Some(b) = old_rec.get("body").and_then(|v| v.as_str()) {
             excl.insert(b);

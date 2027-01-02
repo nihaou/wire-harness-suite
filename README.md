@@ -3,8 +3,8 @@
 SolidCraft(`0.80.0+` 전용)용 3D 와이어 하네스 설계·라우팅·DRC·전개도·BOM 통합 플러그인입니다.
 
 - **플러그인 ID:** `wire-harness-suite`
-- **최신 버전:** `v1.39.9` · **지원 호스트:** SolidCraft `0.80.0` 이상 (31/32 엔트리 한도 준수, `0.80.0` `plugin check` 검증 완료)
-- **최신 ZIP 직접 다운로드:** [wire-harness-suite-v1.39.9-install.zip](https://github.com/nihaou/wire-harness-suite/releases/latest/download/wire-harness-suite-v1.39.9-install.zip)
+- **최신 버전:** `v1.39.10` · **지원 호스트:** SolidCraft `0.80.0` 이상 (31/32 엔트리 한도 준수, `0.80.0` `plugin check` 검증 완료)
+- **최신 ZIP 직접 다운로드:** [wire-harness-suite-v1.39.10-install.zip](https://github.com/nihaou/wire-harness-suite/releases/latest/download/wire-harness-suite-v1.39.10-install.zip)
 - **변경 이력:** [CHANGES.md](./CHANGES.md)
 
 ## 빠른 설치
@@ -38,7 +38,7 @@ printf '[{"command":"plugin.install","params":{"url":"%s","approval":"%s","archi
 
 > **참고 (SolidCraft `0.80.0+`):**
 > - 본 플러그인은 양단 VG95234·다심 탈피 배선을 위해 `runtime.limits.host_calls: 768`을 요청하므로, **Preferences > Plugins**에서 **`Max plugin host calls`를 `768` 이상**(예: `1024`)으로 설정한 뒤 설치·실행하세요. (`--plugin-limits` 파일 사용 시에도 동일하게 `max_host_calls >= 768` 필요)
-> - ZIP 파일을 수동 설치하려면 [Releases](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 `wire-harness-suite-v1.39.9-install.zip`을 내려받아 SolidCraft **Preferences > Plugins > Install plugin…** 으로 선택하세요.
+> - ZIP 파일을 수동 설치하려면 [Releases](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 `wire-harness-suite-v1.39.10-install.zip`을 내려받아 SolidCraft **Preferences > Plugins > Install plugin…** 으로 선택하세요.
 > - `plugin.json`에 `"updates": { "github": "nihaou/wire-harness-suite" }`가 설정되어 있어 이후 버전 업데이트 확인에 GitHub 저장소를 참조합니다.
 
 ---
