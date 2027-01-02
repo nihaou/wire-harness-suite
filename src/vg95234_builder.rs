@@ -1489,19 +1489,21 @@ fn build_receptacle(
     } else {
         None
     };
-    ctx.cut_receptacle_bayonet_grooves_and_keyway(
-        cid,
-        &barrel_body,
-        origin,
-        u,
-        v,
-        w,
-        spec.flange_t,
-        spec.mate_protrusion,
-        r_barrel,
-        r_cavity,
-        socket_recess,
-    );
+    if !in_preview {
+        ctx.cut_receptacle_bayonet_grooves_and_keyway(
+            cid,
+            &barrel_body,
+            origin,
+            u,
+            v,
+            w,
+            spec.flange_t,
+            spec.mate_protrusion,
+            r_barrel,
+            r_cavity,
+            socket_recess,
+        );
+    }
     ctx.shell_bodies.push(barrel_body);
 
     // 3) 후면 90° 엘보 또는 스트레이트 부트 리텐션 립 + 고무 부트
@@ -1573,7 +1575,20 @@ fn build_receptacle(
     let r_sock_out = cm.socket_outer_mm * 0.5;
     let r_sock_bore = cm.socket_bore_mm * 0.5;
 
-    if is_male_pins {
+    if in_preview {
+        // v1.39.2: 미리보기 고속 외형 유지형 — 바요넷 홈 컷·내측 키 리브·핀/소켓 배열·구멍 절삭만 생략
+        let ins_body = ctx.extrude_cylinder(
+            &format!("VG_{cid}_InsertSk"),
+            &format!("VG95234_{cid}_Insert"),
+            ins_orig,
+            u,
+            v,
+            ins_r,
+            None,
+            ins_len,
+        )?;
+        ctx.dark_bodies.push(ins_body);
+    } else if is_male_pins {
         let ins_body = ctx.extrude_cylinder(
             &format!("VG_{cid}_InsertSk"),
             &format!("VG95234_{cid}_Insert"),
@@ -1617,7 +1632,7 @@ fn build_receptacle(
     }
 
     ctx.apply_colors(finish);
-    if hide_sketches {
+    if hide_sketches && !in_preview {
         hide_sketches_in_browser(&ctx.owned_sketches);
     }
 
@@ -1733,43 +1748,69 @@ fn build_plug(
     let inner_bar_id = (inner_bar_od - 1.25).max(3.8);
     let slot_half_w = ((r_barrel * 0.12).clamp(1.6, 2.4) + 0.50) * 0.5;
 
-    // 1) 전면 36-리브 미세 널링 바요넷 커플링 너트 (0 host_calls 추가 — 단일 sketch.line!)
+    // 1) 전면 36-리브 미세 널링 바요넷 커플링 너트 (미리보기에서는 단순 중공 원통으로 고속 표시!)
     let cpl_orig = vec_sub(origin, vec_scale(w, cpl_end));
-    let cpl_seed = [0.5 * (r_inner_cpl + r_cpl_valley), 0.0];
-    let cpl_body = ctx.extrude_2d_profile(
-        &format!("VG_{cid}_CouplingSk"),
-        &format!("VG95234_{cid}_Coupling"),
-        cpl_orig,
-        u,
-        v,
-        cpl_len,
-        cpl_seed,
-        || {
-            let poly = knurled_coupling_polygon(r_cpl, r_cpl_valley, 36);
-            run_cmd("sketch.line", json!({ "points": poly, "closed": true }))?;
-            run_cmd("sketch.circle.center", json!({ "center": [0.0, 0.0], "radius": r_inner_cpl }))?;
-            Ok(())
-        },
-    )?;
+    let cpl_body = if in_preview {
+        ctx.extrude_cylinder(
+            &format!("VG_{cid}_CouplingSk"),
+            &format!("VG95234_{cid}_Coupling"),
+            cpl_orig,
+            u,
+            v,
+            r_cpl,
+            Some(r_inner_cpl),
+            cpl_len,
+        )?
+    } else {
+        let cpl_seed = [0.5 * (r_inner_cpl + r_cpl_valley), 0.0];
+        ctx.extrude_2d_profile(
+            &format!("VG_{cid}_CouplingSk"),
+            &format!("VG95234_{cid}_Coupling"),
+            cpl_orig,
+            u,
+            v,
+            cpl_len,
+            cpl_seed,
+            || {
+                let poly = knurled_coupling_polygon(r_cpl, r_cpl_valley, 36);
+                run_cmd("sketch.line", json!({ "points": poly, "closed": true }))?;
+                run_cmd("sketch.circle.center", json!({ "center": [0.0, 0.0], "radius": r_inner_cpl }))?;
+                Ok(())
+            },
+        )?
+    };
     ctx.coupling_bodies.push(cpl_body.clone());
 
-    // 1b) 돌출 내부 배럴 + 마스터 키홈 슬롯(0°, +u) — 단일 C형 폴리곤 압출(cut 없음, 4 host_calls!)
+    // 1b) 돌출 내부 배럴 + 마스터 키홈 슬롯(0°, +u) (미리보기에서는 단순 중공 원통!)
     let inner_bar_orig = vec_sub(origin, vec_scale(w, cpl_end + 1.0));
-    let inner_bar_seed = [-0.5 * (inner_bar_od + inner_bar_id), 0.0];
-    let inner_bar_body = ctx.extrude_2d_profile(
-        &format!("VG_{cid}_InnerBarrelSk"),
-        &format!("VG95234_{cid}_InnerBarrel"),
-        inner_bar_orig,
-        u,
-        v,
-        cpl_end + 1.0,
-        inner_bar_seed,
-        || {
-            let poly = slotted_ring_polygon(inner_bar_od, inner_bar_id, slot_half_w);
-            run_cmd("sketch.line", json!({ "points": poly, "closed": true }))?;
-            Ok(())
-        },
-    )?;
+    let inner_bar_body = if in_preview {
+        ctx.extrude_cylinder(
+            &format!("VG_{cid}_InnerBarrelSk"),
+            &format!("VG95234_{cid}_InnerBarrel"),
+            inner_bar_orig,
+            u,
+            v,
+            inner_bar_od,
+            Some(inner_bar_id),
+            cpl_end + 1.0,
+        )?
+    } else {
+        let inner_bar_seed = [-0.5 * (inner_bar_od + inner_bar_id), 0.0];
+        ctx.extrude_2d_profile(
+            &format!("VG_{cid}_InnerBarrelSk"),
+            &format!("VG95234_{cid}_InnerBarrel"),
+            inner_bar_orig,
+            u,
+            v,
+            cpl_end + 1.0,
+            inner_bar_seed,
+            || {
+                let poly = slotted_ring_polygon(inner_bar_od, inner_bar_id, slot_half_w);
+                run_cmd("sketch.line", json!({ "points": poly, "closed": true }))?;
+                Ok(())
+            },
+        )?
+    };
     ctx.shell_bodies.push(inner_bar_body);
 
     // 2) 플러그 메인 바디 하우징 [+ 스트레이트 백쉘] — 동축 회전체 `solid.revolve` 1회 통합!
@@ -1851,7 +1892,20 @@ fn build_plug(
     // STEP 실측: 스테인리스 로킹 핀이 커플링 너트 전면 림 바로 안쪽에 박힘
     let bayo_pin_s = -inner_protrude - bayo_pin_d * 1.15;
 
-    if is_male_pins {
+    if in_preview {
+        // v1.39.2: 미리보기 고속 외형 유지형 — 롤러 핀 3개·핀/소켓 배열·구멍 절삭만 생략
+        let ins_body = ctx.extrude_cylinder(
+            &format!("VG_{cid}_InsertSk"),
+            &format!("VG95234_{cid}_Insert"),
+            ins_orig,
+            u,
+            v,
+            ins_r,
+            None,
+            ins_len,
+        )?;
+        ctx.dark_bodies.push(ins_body);
+    } else if is_male_pins {
         let ins_body = ctx.extrude_cylinder(
             &format!("VG_{cid}_InsertSk"),
             &format!("VG95234_{cid}_Insert"),
@@ -1967,7 +2021,7 @@ fn build_plug(
     };
 
     ctx.apply_colors(finish);
-    if hide_sketches {
+    if hide_sketches && !in_preview {
         hide_sketches_in_browser(&ctx.owned_sketches);
     }
 
@@ -2759,7 +2813,7 @@ pub(crate) fn build_vg95234_for_harness_end_ex(
         let recp_is_pins = !plug_is_pins;
         let recp = build_receptacle(
             &j_id, spec, false, false, 0.0, 90.0, origin, u, v, w, pin_cnt, 12, recp_is_pins,
-            "olive_drab", 25.0, hide_sketches, false, false, false,
+            "olive_drab", 25.0, hide_sketches, false, false, in_preview,
         )?;
         let overlap = (spec.mate_protrusion * 0.72).clamp(8.0, 16.0);
         let plug_mate_origin = vec_sub(recp.mate_pt, vec_scale(w, overlap));
@@ -2767,7 +2821,7 @@ pub(crate) fn build_vg95234_for_harness_end_ex(
             &p_id, spec, is_angle90, boot_clock_deg, bend_deg,
             plug_mate_origin, u, vec_scale(v, -1.0), vec_scale(w, -1.0),
             pin_cnt, 12, plug_is_pins, "olive_drab", 25.0, Some(&j_id),
-            hide_sketches, false, false, false,
+            hide_sketches, false, false, in_preview,
         )?;
         save_port_pub(&j_id, recp.record.clone());
         save_port_pub(&p_id, plug.record.clone());
@@ -2792,7 +2846,7 @@ pub(crate) fn build_vg95234_for_harness_end_ex(
         let recp = build_receptacle(
             &cid, spec, with_bs, is_angle90, boot_clock_deg, bend_deg,
             origin, u, v, w, pin_cnt, 26, recp_is_pins, "olive_drab", 25.0,
-            hide_sketches, false, false, false,
+            hide_sketches, false, false, in_preview,
         )?;
         save_port_pub(&cid, recp.record.clone());
         all_bodies.extend(recp.all_bodies);
@@ -2810,7 +2864,7 @@ pub(crate) fn build_vg95234_for_harness_end_ex(
             &cid, spec, is_angle90, boot_clock_deg, bend_deg,
             origin, u, vec_scale(v, -1.0), vec_scale(w, -1.0),
             pin_cnt, 26, plug_is_pins, "olive_drab", 25.0, None,
-            hide_sketches, false, false, false,
+            hide_sketches, false, false, in_preview,
         )?;
         save_port_pub(&cid, plug.record.clone());
         all_bodies.extend(plug.all_bodies);

@@ -164,7 +164,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.39.1");
+        assert_eq!(manifest["version"], "1.39.2");
         assert_eq!(manifest["min_host_version"], "0.80.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -17670,6 +17670,57 @@ mod tests {
             },
         );
         assert!(res.is_ok(), "v1.39.0 military pin dropdown + edit rebuild test failed: {res:?}");
+    }
+
+    #[test]
+    fn test_v1392_vg95234_fast_preview_skips_booleans_and_pins() {
+        let cmds: Rc<RefCell<Vec<(String, Value)>>> = Rc::new(RefCell::new(Vec::new()));
+        let cc = cmds.clone();
+        let seq = Rc::new(RefCell::new(10u64));
+        let sc = seq.clone();
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                let id = { let mut s = sc.borrow_mut(); *s += 1; *s };
+                cc.borrow_mut().push((cmd.to_string(), v.clone()));
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": true }).to_string()),
+                    "storage.get" => Ok(json!({ "document": { "connectors": {}, "harnesses": {} } }).to_string()),
+                    "storage.patch" => Ok("{}".to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    "sketch.create" | "sketch.create3d" => Ok(json!({ "sketch": id }).to_string()),
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.extrude" | "solid.revolve" => {
+                        let bn = v["body_name"].as_str().unwrap_or("").to_string();
+                        Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                let r = crate::vg95234_builder::build_vg95234_for_harness_end_ex(
+                    "PV_J", 1, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 200.0],
+                    false, "receptacle_wall", "28", "auto", 18.0, 26, "auto", 0.0, 90.0, true, true,
+                )?;
+                let p = crate::vg95234_builder::build_vg95234_for_harness_end_ex(
+                    "PV_P", 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 200.0],
+                    false, "plug", "20", "auto", 14.0, 17, "auto", 0.0, 90.0, true, true,
+                )?;
+                assert!(r.all_bodies.iter().any(|b| b.contains("_Flange")));
+                assert!(r.all_bodies.iter().any(|b| b.contains("_Barrel")));
+                assert!(!r.all_bodies.iter().any(|b| b.contains("_Socket")));
+                assert!(p.all_bodies.iter().any(|b| b.contains("_Coupling")));
+                assert!(p.all_bodies.iter().any(|b| b.contains("_InnerBarrel")));
+                assert!(!p.all_bodies.iter().any(|b| b.contains("_Pin")));
+                assert!(!p.all_bodies.iter().any(|b| b.contains("BayoPin")));
+                Ok::<(), PluginError>(())
+            },
+        );
+        assert!(res.is_ok(), "fast preview failed: {res:?}");
+        let log = cmds.borrow();
+        assert!(!log.iter().any(|(c, _)| c == "sketch.spline3d" || c == "solid.pipe"), "preview must skip bayonet groove pipe cuts");
+        assert!(log.iter().filter(|(c, v)| c == "solid.extrude" && v.get("operation").and_then(|x| x.as_str()) == Some("cut")).count() == 0);
+        assert!(!log.iter().any(|(c, _)| c == "browser.visibility"), "preview must skip browser.visibility");
     }
 }
 #[cfg(test)]
