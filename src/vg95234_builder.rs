@@ -722,9 +722,11 @@ impl BuildCtx {
         Ok(())
     }
 
-    /// 리셉터클 전면 배럴에 실제 리버스 바요넷 특징 형상을 절삭(`operation: "cut"`, `targets: [barrel_body]`)합니다:
-    /// 1) 외벽 3점 나선형 바요넷 가이드 캠 홈 (`solid.pipe` 컷)
-    /// 2) 전면 림 정렬 키홈 노치 (`solid.extrude` 컷)
+    /// 리셉터클 전면 배럴에 실제 리버스 바요넷 특징 형상을 반영합니다:
+    /// 1) 외벽 3점 연속 나선형 바요넷 가이드 캠 홈 (`solid.pipe` `cut`, `targets: [barrel_body]`)
+    ///    — 15점 균등 원통 나선 스플라인(급격한 꺾임 없음)으로 외벽에 밀착, 전면 키홈(0°)과 70° 여유 확보!
+    /// 2) 전면 림 얕고 넓은 정렬 키홈 노치 (`solid.extrude` `cut`, 소켓 인서트 상단 유지)
+    /// 3) 내벽 상단(180°) 축방향 가이드 키 리브 (`solid.extrude` `join`, `targets: [barrel_body]`)
     #[allow(clippy::too_many_arguments)]
     fn cut_receptacle_bayonet_grooves_and_keyway(
         &mut self,
@@ -738,42 +740,34 @@ impl BuildCtx {
         mate_protrusion: f64,
         r_barrel: f64,
         r_cavity: f64,
+        socket_recess_mm: Option<f64>,
     ) {
         let wall_t = (r_barrel - r_cavity).max(1.2);
-        let groove_d = (r_barrel * 0.17).clamp(1.8, 3.2).min(wall_t * 1.15);
-        // 홈 깊이가 내벽(r_cavity)을 관통하지 않도록 최소 0.55mm 잔벽 유지
-        let cut_depth = (wall_t - 0.55).clamp(0.6, 1.35);
+        let groove_d = (r_barrel * 0.155).clamp(1.7, 3.0).min(wall_t * 1.1);
+        // 홈 깊이가 내벽(r_cavity)을 관통하지 않도록 최소 0.65mm 잔벽 유지
+        let cut_depth = (wall_t - 0.65).clamp(0.55, 1.15);
         let r_path = r_barrel + groove_d * 0.5 - cut_depth;
         let s_front = flange_t + mate_protrusion;
-        let s_entry = s_front + 0.5;
-        let s_knee = (s_front - 2.2).max(flange_t + 3.5);
-        let s_end = (flange_t + 5.8).min(s_knee - 1.5);
+        let s_top = s_front + 0.6;
+        let s_bot = (flange_t + 6.0).min(s_front - 6.0);
 
-        if s_knee > s_end + 0.8 {
+        if s_top > s_bot + 1.5 {
             let sk_name = format!("VG_{cid}_GrooveSk");
             if let Ok(sk_res) = run_cmd("sketch.create3d", json!({ "name": sk_name })) {
                 let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_name));
                 let mut groove_curves: Vec<Vec<String>> = Vec::new();
                 for k in 0..3 {
-                    let a0 = (k as f64) * 2.0 * PI / 3.0 + PI / 6.0;
-                    let mut pts = Vec::with_capacity(7);
-                    let p_entry = vec_add(
-                        vec_add(origin, vec_scale(w, s_entry)),
-                        vec_add(vec_scale(u, r_path * a0.cos()), vec_scale(v, r_path * a0.sin())),
-                    );
-                    let p_knee = vec_add(
-                        vec_add(origin, vec_scale(w, s_knee)),
-                        vec_add(vec_scale(u, r_path * a0.cos()), vec_scale(v, r_path * a0.sin())),
-                    );
-                    pts.push(json!([p_entry[0], p_entry[1], p_entry[2]]));
-                    pts.push(json!([p_knee[0], p_knee[1], p_knee[2]]));
-                    for i in 1..=5 {
-                        let t = (i as f64) / 5.0;
-                        let a = a0 + 0.72 * t;
-                        let s = s_knee - (s_knee - s_end) * t;
+                    // 키홈(0°)을 피해 35°/155°/275°에서 시작, +48° 부드럽게 감김 (325°~35° = 70° 안전 여유)
+                    let a0_deg = 35.0 + 120.0 * (k as f64);
+                    let n_seg = 14usize;
+                    let mut pts = Vec::with_capacity(n_seg + 1);
+                    for i in 0..=n_seg {
+                        let t = (i as f64) / (n_seg as f64);
+                        let ang = (a0_deg + 48.0 * t).to_radians();
+                        let s = s_top - (s_top - s_bot) * t.powf(0.92);
                         let pt = vec_add(
                             vec_add(origin, vec_scale(w, s)),
-                            vec_add(vec_scale(u, r_path * a.cos()), vec_scale(v, r_path * a.sin())),
+                            vec_add(vec_scale(u, r_path * ang.cos()), vec_scale(v, r_path * ang.sin())),
                         );
                         pts.push(json!([pt[0], pt[1], pt[2]]));
                     }
@@ -822,9 +816,12 @@ impl BuildCtx {
             }
         }
 
-        // 전면 정렬 키홈 노치 (각도 0°, 플러그 내측 키 탭과 1:1 정합)
-        let kw_half = (r_barrel * 0.11).clamp(1.1, 2.2);
-        let kw_depth = (mate_protrusion * 0.17).clamp(2.2, 3.6);
+        // 전면 림 얕고 넓은 정렬 키홈 노치 (각도 0° — 소켓 인서트 면 위로 유지해 접점 노출 방지!)
+        let kw_half = (r_barrel * 0.14).clamp(1.6, 2.8);
+        let kw_depth = match socket_recess_mm {
+            Some(rec) => (rec - 0.1).clamp(0.9, 1.8),
+            None => (mate_protrusion * 0.10).clamp(1.4, 2.4),
+        };
         let kw_origin = vec_add(origin, vec_scale(w, s_front));
         let kw_sk_name = format!("VG_{cid}_KeywaySk");
         if let Ok(sk_res) = run_cmd(
@@ -839,10 +836,10 @@ impl BuildCtx {
                 "sketch.line",
                 json!({
                     "points": [
-                        [r_cavity - 0.6, -kw_half],
-                        [r_barrel + 0.6, -kw_half],
-                        [r_barrel + 0.6, kw_half],
-                        [r_cavity - 0.6, kw_half]
+                        [r_cavity - 0.5, -kw_half],
+                        [r_barrel + 0.5, -kw_half],
+                        [r_barrel + 0.5, kw_half],
+                        [r_cavity - 0.5, kw_half]
                     ],
                     "closed": true
                 }),
@@ -886,6 +883,72 @@ impl BuildCtx {
                 }
             }
         }
+
+        // 내벽 상단(180°) 축방향 가이드 키 리브 (참조 사진 상단 내측 키)
+        let rib_w = (r_barrel * 0.14).clamp(1.6, 2.6);
+        let rib_h = (r_barrel * 0.08).clamp(0.9, 1.5);
+        let rib_len = (mate_protrusion - 1.2).max(4.0);
+        let rib_orig = vec_add(origin, vec_scale(w, flange_t));
+        let rib_sk_name = format!("VG_{cid}_InnerKeySk");
+        if let Ok(sk_res) = run_cmd(
+            "sketch.create",
+            json!({
+                "plane": { "origin": rib_orig, "x_dir": u, "y_dir": v },
+                "name": rib_sk_name
+            }),
+        ) {
+            let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(rib_sk_name));
+            let draw_ok = run_cmd(
+                "sketch.line",
+                json!({
+                    "points": [
+                        [-r_cavity - 0.3, -rib_w * 0.5],
+                        [-r_cavity + rib_h, -rib_w * 0.5],
+                        [-r_cavity + rib_h, rib_w * 0.5],
+                        [-r_cavity - 0.3, rib_w * 0.5]
+                    ],
+                    "closed": true
+                }),
+            )
+            .is_ok();
+            let fin_res = run_cmd("sketch.finish", json!({}));
+            if sk_ref.is_string() {
+                if let Ok(fin_val) = fin_res {
+                    if let Some(id) = extract_scalar_sketch_ref(&fin_val).filter(|v| v.is_number()) {
+                        sk_ref = id;
+                    }
+                }
+            }
+            if let Some(sid) = sk_ref.as_u64() {
+                push_unique_u64(&mut self.owned_features, sid);
+            }
+            push_unique_val(&mut self.owned_sketches, &sk_ref);
+
+            if draw_ok {
+                match run_cmd(
+                    "solid.extrude",
+                    json!({
+                        "sketch": sk_ref,
+                        "profiles": [{ "point": [-r_cavity + rib_h * 0.35, 0.0] }],
+                        "exact_regions": true,
+                        "distance": mm_expr(rib_len),
+                        "direction": "positive",
+                        "operation": "join",
+                        "targets": [barrel_body],
+                        "name": format!("VG_{cid}_InnerKeyRib")
+                    }),
+                ) {
+                    Ok(res) => {
+                        if let Some(fid) = res.get("feature").and_then(|v| v.as_u64()) {
+                            push_unique_u64(&mut self.owned_features, fid);
+                        }
+                    }
+                    Err(e) => {
+                        log_msg(Level::Warn, &format!("[VG95234] 내측 키 리브 스킵 ({cid}): {e:?}"));
+                    }
+                }
+            }
+        }
     }
 
     /// 3개 바요넷 로킹 핀(플러그 내측) + 정렬 키 탭 + 접점 핀 배열을 단일 3D 스케치(`DetailsSk`)에 일괄 생성합니다.
@@ -907,8 +970,8 @@ impl BuildCtx {
             let pin_inward = (pin_d * 0.58).clamp(0.9, 1.8);
             let center_ax = vec_add(origin, vec_scale(w, s_ax));
             for k in 0..3 {
-                // plug 좌표계(v = -v_world)에서 리셉터클 바요넷 홈 입구 각도(+(k*2π/3 + π/6))와 정합
-                let ang = -((k as f64) * 2.0 * PI / 3.0 + PI / 6.0);
+                // plug 좌표계(v = -v_world)에서 리셉터클 바요넷 홈 입구 각도(35°/155°/275°)와 1:1 정합!
+                let ang = -(35.0 + 120.0 * (k as f64)).to_radians();
                 let rad_dir = vec_add(vec_scale(u, ang.cos()), vec_scale(v, ang.sin()));
                 let p0 = vec_add(center_ax, vec_scale(rad_dir, inner_r + 0.55));
                 let p1 = vec_add(center_ax, vec_scale(rad_dir, (inner_r - pin_inward).max(2.0)));
@@ -1242,6 +1305,11 @@ fn build_receptacle(
         Some(r_cavity),
         spec.mate_protrusion,
     )?;
+    let socket_recess = if !is_male_pins {
+        Some((spec.mate_protrusion * 0.075).clamp(1.1, 1.8))
+    } else {
+        None
+    };
     ctx.cut_receptacle_bayonet_grooves_and_keyway(
         cid,
         &barrel_body,
@@ -1253,6 +1321,7 @@ fn build_receptacle(
         spec.mate_protrusion,
         r_barrel,
         r_cavity,
+        socket_recess,
     );
     ctx.shell_bodies.push(barrel_body);
 
@@ -1337,13 +1406,20 @@ fn build_receptacle(
         (vec_sub(origin, vec_scale(w, rear_boss_len)), vec_scale(w, -1.0))
     };
 
-    // 4) 내부 네오프렌 절연 인서트 + 5) 실물 치수 수핀/암소켓 배열 (바요넷 홈/키홈은 전면 배럴에 절삭 완료!)
-    let ins_len = (spec.mate_protrusion * 0.58).clamp(7.0, 13.0);
-    let ins_orig = vec_add(origin, vec_scale(w, spec.flange_t - 1.5));
-    let ins_r = (r_cavity - 0.15).max(2.5);
-    let ins_face_s = spec.flange_t - 1.5 + ins_len;
+    // 4) 내부 네오프렌 절연 인서트 + 5) 실물 치수 수핀/암소켓 배열 (바요넷 홈/키홈/내측키는 전면 배럴 반영 완료)
+    //    - 암소켓(socket): 참조 사진처럼 전면 림에 거의 맞닿게(recess ≈ 1.4mm) 배치
+    //    - 수핀(pin): 돌출 핀 끝단이 배럴 림 안쪽에 보호되도록 깊이를 맞춤
     let pin_vis = (pin_count as usize).min(max_visual_pins);
     let cm = resolve_vg95234_contact_metrics(spec, pin_vis, r_cavity);
+    let s_front_recp = spec.flange_t + spec.mate_protrusion;
+    let ins_orig_s = spec.flange_t - 0.5;
+    let ins_face_s = match socket_recess {
+        Some(rec) => s_front_recp - rec,
+        None => (s_front_recp - cm.pin_protrude_mm - 1.4).max(spec.flange_t + 2.5),
+    };
+    let ins_len = (ins_face_s - ins_orig_s).max(3.5);
+    let ins_orig = vec_add(origin, vec_scale(w, ins_orig_s));
+    let ins_r = (r_cavity - 0.15).max(2.5);
     let layout = layout_contact_pins(pin_vis, (r_cavity - 0.4).max(1.8));
     let r_sock_out = cm.socket_outer_mm * 0.5;
     let r_sock_bore = cm.socket_bore_mm * 0.5;
@@ -1554,12 +1630,18 @@ fn build_plug(
     ctx.coupling_bodies.push(collar_body);
 
     // 3) 전면 절연 인서트 + 실물 치수 골드 수핀/암소켓 배열
-    let ins_len = (cpl_len * 0.55).clamp(7.0, 13.0);
-    let ins_orig = vec_sub(origin, vec_scale(w, cpl_len + 1.0));
-    let ins_r = (r_cavity - 0.15).max(2.5);
-    let ins_front_s = -cpl_len - 1.0 + ins_len;
     let pin_vis = (pin_count as usize).min(max_visual_pins);
     let cm = resolve_vg95234_contact_metrics(spec, pin_vis, r_cavity);
+    // 암소켓 플러그는 커플링 링 안쪽 전면 노즈에 가깝게 배치, 수핀 플러그는 핀 끝이 링 안쪽에 보호되도록 배치
+    let ins_orig_s = -cpl_len - 1.0;
+    let ins_front_s = if is_male_pins {
+        (-1.0 - cm.pin_protrude_mm).max(ins_orig_s + 4.0)
+    } else {
+        (-cpl_len * 0.34).max(ins_orig_s + 4.0)
+    };
+    let ins_len = (ins_front_s - ins_orig_s).max(3.5);
+    let ins_orig = vec_add(origin, vec_scale(w, ins_orig_s));
+    let ins_r = (r_cavity - 0.15).max(2.5);
     let layout = layout_contact_pins(pin_vis, (r_cavity - 0.4).max(1.8));
     let r_sock_out = cm.socket_outer_mm * 0.5;
     let r_sock_bore = cm.socket_bore_mm * 0.5;
