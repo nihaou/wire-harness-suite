@@ -12549,7 +12549,23 @@ fn extract_harness_end_pose(record: &Value, is_start: bool) -> Option<([f64; 3],
     } else {
         (pts[pts.len() - 1], pts[pts.len() - 2])
     };
-    let t_out = vec_norm(vec_sub(p_tip, p_adj)).unwrap_or([0.0, 0.0, 1.0]);
+    let nf_key = if is_start { "start_face_normal" } else { "end_face_normal" };
+    let exit_key = if is_start { "start_exit_dir" } else { "end_exit_dir" };
+    // resolve_terminal_axis 규약과 동일: face_normal / exit_dir 모두 전선 진출 방향(+nf)이므로 결합 방향 t_out = -nf
+    let t_out = record
+        .get(nf_key)
+        .and_then(parse_vec3)
+        .and_then(vec_norm)
+        .map(|nf| vec_scale(nf, -1.0))
+        .or_else(|| {
+            record
+                .get(exit_key)
+                .and_then(parse_vec3)
+                .and_then(vec_norm)
+                .map(|ed| vec_scale(ed, -1.0))
+        })
+        .or_else(|| vec_norm(vec_sub(p_tip, p_adj)))
+        .unwrap_or([0.0, 0.0, 1.0]);
     Some((p_tip, t_out))
 }
 
@@ -12572,6 +12588,7 @@ fn build_builtin_port_record(
     is_start: bool,
     finish: &str,
     raw_gender: &str,
+    term_angle_deg: f64,
     bodies: Vec<String>,
     p_tip: [f64; 3],
     t_out: [f64; 3],
@@ -12581,6 +12598,7 @@ fn build_builtin_port_record(
     let eff_gender = crate::strip_engine::effective_conn_gender(finish, raw_gender);
     let mate_xyz = vec_add(p_tip, vec_scale(t_out, front_mm));
     let port_dir = vec_scale(t_out, -1.0);
+    let x_axis = crate::strip_engine::xt_wide_axis_deg(t_out, term_angle_deg);
     let primary_body = bodies
         .iter()
         .find(|b| b.contains("_Body") || b.contains("_Shell") || b.contains("_Hsg") || b.contains("_Hood"))
@@ -12597,10 +12615,12 @@ fn build_builtin_port_record(
         "shell_size": finish,
         "style": "harness_builtin",
         "gender": eff_gender,
+        "term_angle_deg": term_angle_deg,
+        "x_axis": x_axis,
         "mate_anchor": { "xyz_mm": mate_xyz, "dir_xyz": t_out },
         "cable_port": { "xyz_mm": p_tip, "dir_xyz": port_dir },
         "default_stub_mm": 20.0,
-        "insert_depth_mm": (front_mm * 0.6).clamp(2.0, 10.0),
+        "insert_depth_mm": crate::specs::builtin_connector_insert_depth_mm(finish),
         "mated_to": prev_mated_to
     })
 }
@@ -12619,12 +12639,14 @@ fn build_builtin_connector_ports_patch(
     }
     let s_gender = record.get("start_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
     let e_gender = record.get("end_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
+    let s_ang = record.get("start_term_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let e_ang = record.get("end_term_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let existing = crate::vg95234_mod::load_ports_pub();
 
     let mut c_patch = serde_json::Map::new();
-    for (is_start, suffix, fin, raw_g) in [
-        (true, "S", s_fin, s_gender),
-        (false, "E", e_fin, e_gender),
+    for (is_start, suffix, fin, raw_g, ang) in [
+        (true, "S", s_fin, s_gender, s_ang),
+        (false, "E", e_fin, e_gender, e_ang),
     ] {
         let port_id = format!("{harness_id}_{suffix}");
         if crate::specs::is_builtin_connector_finish(fin) {
@@ -12637,7 +12659,7 @@ fn build_builtin_connector_ports_patch(
                         .cloned()
                         .unwrap_or(Value::Null);
                     let port_rec = build_builtin_port_record(
-                        &port_id, harness_id, is_start, fin, raw_g, bodies, p_tip, t_out, prev_mated,
+                        &port_id, harness_id, is_start, fin, raw_g, ang, bodies, p_tip, t_out, prev_mated,
                     );
                     c_patch.insert(port_id, port_rec);
                     continue;
@@ -12679,6 +12701,11 @@ pub(crate) fn resolve_legacy_harness_port_from_body(body_name: &str) -> Option<(
     } else {
         rec.get("end_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto")
     };
+    let ang = if is_start {
+        rec.get("start_term_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0)
+    } else {
+        rec.get("end_term_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0)
+    };
     let bodies = collect_builtin_end_bodies(rec, is_start);
     if bodies.is_empty() {
         return None;
@@ -12686,21 +12713,18 @@ pub(crate) fn resolve_legacy_harness_port_from_body(body_name: &str) -> Option<(
     let (p_tip, t_out) = extract_harness_end_pose(rec, is_start)?;
     let port_id = format!("{hid}_{}", if is_start { "S" } else { "E" });
     let port_rec = build_builtin_port_record(
-        &port_id, &hid, is_start, fin, raw_g, bodies, p_tip, t_out, Value::Null,
+        &port_id, &hid, is_start, fin, raw_g, ang, bodies, p_tip, t_out, Value::Null,
     );
     Some((port_id, port_rec))
 }
 
-/// 커넥터 결합(Mate) / 분리(Unmate) 시 이동된 끝단 커넥터와 연결된 하네스를 `delta`만큼 이동·재스윕합니다.
-pub(crate) fn resweep_harness_endpoint_by_delta(
+/// 하네스의 반대쪽(이동하지 않는) 끝단 좌표·방향·권장 굽힘 반경(`req_r_mm`)·커넥터 후단 길이(`rear_mm`)·원본 경유점을 반환합니다.
+pub(crate) fn get_harness_bend_context(
     harness_id: &str,
-    is_start: bool,
-    delta: [f64; 3],
-) -> Result<(), PluginError> {
+    moving_is_start: bool,
+) -> Option<([f64; 3], [f64; 3], f64, f64, Vec<[f64; 3]>)> {
     let hmap = load_harness_records();
-    let old_rec = hmap
-        .get(harness_id)
-        .ok_or_else(|| invalid_input("harness_id", format!("하네스 레코드를 찾을 수 없습니다: {harness_id}")))?;
+    let rec = hmap.get(harness_id)?;
     let mut pts: Vec<[f64; 3]> = Vec::new();
     for key in [
         "base_waypoints",
@@ -12711,7 +12735,7 @@ pub(crate) fn resweep_harness_endpoint_by_delta(
         "waypoints",
         "points",
     ] {
-        if let Some(arr) = old_rec.get(key).and_then(|v| v.as_array()) {
+        if let Some(arr) = rec.get(key).and_then(|v| v.as_array()) {
             for item in arr {
                 if let Some(p) = parse_vec3(item).or_else(|| item.get("point").and_then(parse_vec3)) {
                     pts.push(p);
@@ -12724,19 +12748,109 @@ pub(crate) fn resweep_harness_endpoint_by_delta(
         }
     }
     if pts.len() < 2 {
+        return None;
+    }
+    let other_is_start = !moving_is_start;
+    let (other_pt, other_dir) = extract_harness_end_pose(rec, other_is_start)
+        .unwrap_or_else(|| (if other_is_start { pts[0] } else { *pts.last().unwrap() }, [0.0, 0.0, 1.0]));
+    let req_r = rec
+        .get("req_r_mm")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 1.0)
+        .unwrap_or(10.0);
+    let s_fin = rec.get("terminal_finish").and_then(|v| v.as_str()).unwrap_or("none");
+    let e_fin_raw = rec.get("terminal_end_finish").and_then(|v| v.as_str()).unwrap_or("same");
+    let mov_fin = if moving_is_start {
+        s_fin
+    } else if e_fin_raw == "same" {
+        s_fin
+    } else {
+        e_fin_raw
+    };
+    let (_, rear_mm) = crate::specs::builtin_connector_profile_mm(mov_fin);
+    Some((other_pt, other_dir, req_r, rear_mm, pts))
+}
+
+/// 커넥터 결합(Mate) 시 이동된 끝단 커넥터의 정확한 위치·결합 방향(`t_out`)·극성 회전각(`angle_deg`)으로
+/// 연결된 하네스를 원본 속성 100% 보존 상태로 재스윕합니다.
+pub(crate) fn resweep_harness_endpoint_to_pose(
+    harness_id: &str,
+    is_start: bool,
+    new_p_tip: [f64; 3],
+    new_t_out: [f64; 3],
+    new_angle_deg: Option<f64>,
+    override_waypoints: Option<Vec<[f64; 3]>>,
+) -> Result<(), PluginError> {
+    let hmap = load_harness_records();
+    let old_rec = hmap
+        .get(harness_id)
+        .ok_or_else(|| invalid_input("harness_id", format!("하네스 레코드를 찾을 수 없습니다: {harness_id}")))?;
+    let mut pts: Vec<[f64; 3]> = if let Some(ov) = override_waypoints {
+        ov
+    } else {
+        let mut loaded: Vec<[f64; 3]> = Vec::new();
+        for key in [
+            "base_waypoints",
+            "raw_guide_waypoints",
+            "spline_points",
+            "cable_points",
+            "centerline_pts",
+            "waypoints",
+            "points",
+        ] {
+            if let Some(arr) = old_rec.get(key).and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(p) = parse_vec3(item).or_else(|| item.get("point").and_then(parse_vec3)) {
+                        loaded.push(p);
+                    }
+                }
+                if loaded.len() >= 2 {
+                    break;
+                }
+                loaded.clear();
+            }
+        }
+        loaded
+    };
+    if pts.len() < 2 {
         return Err(invalid_input("harness_id", format!("재스윕할 경로 좌표가 부족합니다: {harness_id}")));
     }
     let idx = if is_start { 0 } else { pts.len() - 1 };
-    pts[idx] = vec_add(pts[idx], delta);
-    let rkind = old_rec
-        .get("route_kind")
-        .and_then(|v| v.as_str())
-        .unwrap_or("spline");
+    pts[idx] = new_p_tip;
+
+    let mut patched_old = old_rec.clone();
+    let u_t = vec_norm(new_t_out).unwrap_or([0.0, 0.0, -1.0]);
+    // resolve_terminal_axis 규약: face_normal / exit_dir = -t_out (전선이 빠져나오는 방향)
+    let exit_dir = vec_scale(u_t, -1.0);
+    if is_start {
+        patched_old["start_exit_dir"] = json!(exit_dir);
+        patched_old["start_face_normal"] = json!(exit_dir);
+        patched_old["start_mount_point"] = json!(new_p_tip);
+        if let Some(ang) = new_angle_deg {
+            patched_old["start_term_angle_deg"] = json!(ang);
+        }
+    } else {
+        patched_old["end_exit_dir"] = json!(exit_dir);
+        patched_old["end_face_normal"] = json!(exit_dir);
+        patched_old["end_mount_point"] = json!(new_p_tip);
+        if let Some(ang) = new_angle_deg {
+            patched_old["end_term_angle_deg"] = json!(ang);
+        }
+    }
+
+    let rkind = if pts.len() >= 3 {
+        "control_spline_3d"
+    } else {
+        patched_old
+            .get("route_kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("spline")
+    };
     let run_id = next_harness_run_id();
     let doc_snap = run_cmd("document.inspect", json!({ "timeline": "summary", "bodies": "names" })).ok();
-    let rebuilt = crate::route_edit_mod::rebuild_single_harness_route(
+    let rebuilt = crate::route_edit_mod::rebuild_single_harness_route_for_mate(
         harness_id,
-        old_rec,
+        &patched_old,
         &pts,
         rkind,
         &hmap,
@@ -12746,6 +12860,21 @@ pub(crate) fn resweep_harness_endpoint_by_delta(
     )?;
     save_harness_record_checked(harness_id, rebuilt.new_rec, false)?;
     Ok(())
+}
+
+/// 커넥터 분리(Unmate) 시 기존 방향·회전각을 유지한 채 `delta`만큼 이동·재스윕합니다.
+pub(crate) fn resweep_harness_endpoint_by_delta(
+    harness_id: &str,
+    is_start: bool,
+    delta: [f64; 3],
+) -> Result<(), PluginError> {
+    let hmap = load_harness_records();
+    let old_rec = hmap
+        .get(harness_id)
+        .ok_or_else(|| invalid_input("harness_id", format!("하네스 레코드를 찾을 수 없습니다: {harness_id}")))?;
+    let (p_tip, t_out) = extract_harness_end_pose(old_rec, is_start)
+        .ok_or_else(|| invalid_input("harness_id", format!("재스윕할 경로 좌표가 부족합니다: {harness_id}")))?;
+    resweep_harness_endpoint_to_pose(harness_id, is_start, vec_add(p_tip, delta), t_out, None, None)
 }
 
 fn extract_harness_run_id_from_body_name(body_name: &str) -> Option<String> {

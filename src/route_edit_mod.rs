@@ -2953,6 +2953,37 @@ pub(crate) fn rebuild_single_harness_route(
     )
 }
 
+/// 커넥터 결합(Mate)·분리(Unmate) 전용 재스윕:
+/// 중간 경로 장애물 재우회/아치 상승을 건너뛰고, 기존 배선 속성(무외피 2선, 암수, 회전각, 색상, 슬리브, 반대쪽 단자)을 100% 보존합니다.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rebuild_single_harness_route_for_mate(
+    hid: &str,
+    old_rec: &Value,
+    raw_pts: &[[f64; 3]],
+    desired_route_kind: &str,
+    map: &serde_json::Map<String, Value>,
+    run_id: u64,
+    doc_snap: Option<&Value>,
+    in_preview: bool,
+) -> Result<RebuildResult, PluginError> {
+    let my_layer = get_cross_layer(old_rec);
+    let higher_excl = collect_higher_layer_body_exclusions(hid, my_layer, map);
+    rebuild_single_harness_route_ex_inner(
+        hid,
+        old_rec,
+        raw_pts,
+        desired_route_kind,
+        map,
+        run_id,
+        doc_snap,
+        in_preview,
+        &higher_excl,
+        &[],
+        false,
+        true,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rebuild_single_harness_route_for_drag(
     hid: &str,
@@ -2978,6 +3009,7 @@ fn rebuild_single_harness_route_for_drag(
         &higher_excl,
         &[],
         true,
+        false,
     )
 }
 
@@ -3006,6 +3038,7 @@ fn rebuild_single_harness_route_ex(
         extra_excl,
         force_lift_bodies,
         false,
+        false,
     )
 }
 
@@ -3022,6 +3055,7 @@ fn rebuild_single_harness_route_ex_inner(
     extra_excl: &HashSet<String>,
     force_lift_bodies: &[String],
     drag_preserve_xy: bool,
+    skip_obs_reroute: bool,
 ) -> Result<RebuildResult, PluginError> {
     let mut est_calls = 4usize;
     let _core_color_guard = crate::strip_engine::CoreColorGuard::enter(old_rec.get("core_assignments"));
@@ -3199,7 +3233,10 @@ fn rebuild_single_harness_route_ex_inner(
         .get("twin_polarized_no_jacket")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    let re_twin_bare_active = re_twin_pref_jacket && !re_has_mil_jacket;
+    let re_twin_bare_active = re_twin_pref_jacket
+        && !re_has_mil_jacket
+        && (crate::specs::is_twin_power_connector_finish(&terminal_finish)
+            || crate::specs::is_twin_power_connector_finish(eff_end_fin_re));
     let re_vg_shell_size = old_rec
         .get("vg_shell_size")
         .and_then(|v| v.as_str())
@@ -3286,7 +3323,8 @@ fn rebuild_single_harness_route_ex_inner(
 
     let (s_exit_opt, s_stem) = resolve_saved_end_exit_and_stem(old_rec, true, &terminal_finish);
     let (e_exit_opt, e_stem) = resolve_saved_end_exit_and_stem(old_rec, false, eff_end_fin_re);
-    let should_run_obs = !is_polyline_route
+    let should_run_obs = !skip_obs_reroute
+        && !is_polyline_route
         && saved_obs_mode != "ignore_gravity"
         && (drag_preserve_xy || saved_avoid_flag || !saved_obs_bodies.is_empty())
         && pts.len() >= 2
@@ -3643,7 +3681,10 @@ fn rebuild_single_harness_route_ex_inner(
     if end_is_vg || is_single_core_branch {
         eff_strip_e = 0.0;
     }
-    let do_strip = strip_jacket && !is_single_core_branch && (eff_strip_s > 0.2 || eff_strip_e > 0.2);
+    let do_strip = !re_twin_bare_active
+        && strip_jacket
+        && !is_single_core_branch
+        && (eff_strip_s > 0.2 || eff_strip_e > 0.2);
 
     let span = dist3(pts[0], *pts.last().unwrap());
     let measured_len = estimate_path_length_for_kind(&pts, eff_route_kind);
@@ -3705,6 +3746,20 @@ fn rebuild_single_harness_route_ex_inner(
 
     let mut path_sketch: Value = json!(null);
     let mut final_route_kind = eff_route_kind;
+
+    // 모든 분기(do_strip / polyline / spline)에서 암수·회전각·무외피 2선·심수 상태를 일관 보존
+    let re_s_gender = old_rec.get("start_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
+    let re_e_gender = old_rec.get("end_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
+    let re_s_ang = old_rec.get("start_term_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let re_e_ang = old_rec.get("end_term_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let _re_state_guard = crate::harness_mod::ActiveBuildStateGuard::enter(
+        re_s_gender,
+        re_e_gender,
+        re_s_ang,
+        re_e_ang,
+        re_twin_bare_active,
+    );
+    crate::strip_engine::set_active_core_count(wire_count as usize);
 
     let mut built = if do_strip {
         est_calls += 18;
@@ -3800,20 +3855,6 @@ fn rebuild_single_harness_route_ex_inner(
         } else {
             format!("Harness_R{run_id}_{tag}_Sk{sk_label}")
         };
-        let re_s_gender = old_rec.get("start_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
-        let re_e_gender = old_rec.get("end_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
-        let re_s_ang = old_rec.get("start_term_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let re_e_ang = old_rec.get("end_term_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let re_twin_pref = old_rec.get("twin_polarized_no_jacket").and_then(|v| v.as_bool()).unwrap_or(true);
-        let re_has_mil = crate::specs::is_military_connector_finish(&terminal_finish)
-            || crate::specs::is_military_connector_finish(crate::specs::resolve_effective_end_finish(&terminal_finish, &terminal_end_finish));
-        let _re_state_guard = crate::harness_mod::ActiveBuildStateGuard::enter(
-            re_s_gender,
-            re_e_gender,
-            re_s_ang,
-            re_e_ang,
-            re_twin_pref && !re_has_mil,
-        );
         let pipe_try = build_nonstripped_cable_with_terminals(
             Some(PipePath::Sketch {
                 sketch: &sk_ref,

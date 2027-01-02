@@ -1489,6 +1489,26 @@ pub fn builtin_connector_profile_mm(finish: &str) -> (f64, f64) {
     }
 }
 
+/// 실물 완전 체결 시 커넥터 삽입 깊이(mm) — `mate_gap_mm = 0`에서 이 깊이만큼 물리적으로 삽입됩니다.
+pub fn builtin_connector_insert_depth_mm(finish: &str) -> f64 {
+    match finish {
+        "conn_xt30" => 5.1,
+        "conn_xt60" => 6.6,
+        "conn_xt90" => 8.6,
+        "conn_m12" => 5.8,
+        "conn_molex" => 4.2,
+        "conn_jst" => 3.8,
+        "conn_dsub" => 4.2,
+        "conn_anderson" => 7.0,
+        "conn_superseal" => 4.2,
+        "conn_mil38999" => 7.0,
+        "conn_mil26482" => 5.8,
+        "conn_mil5015" => 8.2,
+        "conn_microd" => 4.2,
+        _ => 0.0,
+    }
+}
+
 /// 케이블 외경(mm)에 맞춰 적당한 DIN VG95234 쉘 사이즈 코드를 자동 선택합니다.
 pub fn auto_vg95234_shell_for_od(bundle_od_mm: f64) -> &'static str {
     if bundle_od_mm <= 6.5 {

@@ -88,6 +88,22 @@ pub(crate) fn xt_wide_axis_deg(t_c: [f64; 3], angle_deg: f64) -> [f64; 3] {
     vec_norm(rotate_around_unit_axis(base, t_c, angle_deg)).unwrap_or(base)
 }
 
+/// 단위 축 `t_c`에 수직인 목표 극성/넓이축 `target_x`와 `xt_wide_axis_deg(t_c, angle_deg)`가 일치하도록 회전각(도)을 역산합니다.
+pub(crate) fn solve_xt_wide_angle_deg(t_c: [f64; 3], target_x: [f64; 3]) -> f64 {
+    let Some(u_t) = vec_norm(t_c) else {
+        return 0.0;
+    };
+    let proj = vec_sub(target_x, vec_scale(u_t, vec_dot(target_x, u_t)));
+    let Some(u_tgt) = vec_norm(proj) else {
+        return 0.0;
+    };
+    let base = xt_wide_axis_deg(u_t, 0.0);
+    let sin_a = vec_dot(vec_cross(base, u_tgt), u_t);
+    let cos_a = vec_dot(base, u_tgt).clamp(-1.0, 1.0);
+    let deg = sin_a.atan2(cos_a).to_degrees();
+    if deg.is_finite() { deg } else { 0.0 }
+}
+
 /// v1.15.0: XT30/XT60/XT90 커넥터 하우징과 극성 2선(+빨강/-검정)이 0.0mm 오차로 공유하는 넓이축(±X) 계산
 #[allow(dead_code)]
 pub(crate) fn xt_wide_axis(t_c: [f64; 3]) -> [f64; 3] {
@@ -2733,7 +2749,7 @@ fn plan_jeono_terminal_at_tip(
                         "conn_xt90" => "XT90",
                         _ => "XT60",
                     };
-                    let gender = active_conn_gender(is_start);
+                    let gender = effective_conn_gender(finish, &active_conn_gender(is_start));
                     // 후단 개별 검정 열수축 튜브 2개 + 상면 평탄부 안쪽 빨강(+)/검정(-) 극성 식별 점 (모따기/모서리 돌출 방지)
                     for (sgn, psuf, mark_hex) in [(-1.0_f64, "BootP", "#dc2626"), (1.0_f64, "BootN", "#111827")] {
                         let c_off = vec_scale(x_ax, sgn * hp);
@@ -2815,9 +2831,10 @@ fn plan_jeono_terminal_at_tip(
                             });
                         }
                     } else {
-                        // 암소켓(Female / XT*-F, 기본 auto 포함): 노란 D형 본체 + 듀얼 배럴 노즈 + 금색 소켓 슬리브 + 어두운 내경 구멍
+                        // 암소켓(Female / XT*-F, 기본 auto 포함): 노란 D형 본체 + 수 슈라우드 내벽 안에 간섭 없이 삽입되는 듀얼 배럴 노즈 + 금색 소켓 슬리브 + 어두운 내경 구멍
                         push_ext!(&format!("{pfx}_Body"), body_back, front_mm * 0.12, make_xt60_d(bw, bh), "#eab308");
-                        let nose_od = (bh * 0.86).min(pitch + 0.25);
+                        let wt = (bh * 0.14).clamp(0.80, 1.55);
+                        let nose_od = (bh - 2.0 * wt - 0.22).max(bullet_d + 0.8).min(pitch - 0.25);
                         for (sgn, nsuf, psuf) in [(-1.0_f64, "NoseP", "P"), (1.0_f64, "NoseN", "N")] {
                             let c_off = vec_scale(x_ax, sgn * hp);
                             let p0 = vec_add(vec_add(p_tip, c_off), vec_scale(t_c, front_mm * 0.05));

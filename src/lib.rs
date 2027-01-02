@@ -169,7 +169,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.39.6");
+        assert_eq!(manifest["version"], "1.39.7");
         assert_eq!(manifest["min_host_version"], "0.80.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -17970,7 +17970,157 @@ mod tests {
                 );
                 assert!(self_err.is_err(), "self-mate must fail");
 
-                // Mate H2_S (D-Sub) onto H1_S (XT60) -> auto-resolves registered ports!
+                // Mismatched connector family (D-Sub <-> XT60) must be rejected!
+                let fam_err = execute_entry(
+                    "mate-connectors",
+                    &json!({
+                        "plug_id": format!("{h2}_S"),
+                        "receptacle_id": format!("{h1}_S"),
+                        "mate_gap_mm": 0.0
+                    })
+                    .to_string(),
+                );
+                assert!(fam_err.is_err(), "mismatched family must fail");
+                let fam_msg = format!("{:?}", fam_err.unwrap_err());
+                assert!(fam_msg.contains("서로 다른 커넥터 규격"), "unexpected error: {fam_msg}");
+
+                Ok::<(String, String), PluginError>((h1, h2))
+            },
+        );
+        let (h1, h2) = res.expect("builtin auto-port & family-check test must succeed");
+        let conns = &store.borrow()["document"]["connectors"];
+        assert!(conns.get(format!("{h1}_S")).is_some(), "H1_S port must be auto-registered");
+        assert!(conns.get(format!("{h1}_E")).is_some(), "H1_E port must be auto-registered");
+        assert!(conns.get(format!("{h2}_S")).is_some(), "H2_S port must be auto-registered");
+        assert!(conns.get(format!("{h2}_E")).is_some(), "H2_E port must be auto-registered");
+        let bodies = created.borrow();
+        assert!(bodies.iter().any(|b| b.contains("M12_Barrel")), "M12 hollow barrel missing: {bodies:?}");
+        assert!(bodies.iter().any(|b| b.contains("DSub_Shell")), "DSub hollow shell missing: {bodies:?}");
+        assert!(bodies.iter().any(|b| b.contains("Molex_Shroud")), "Molex hollow shroud missing: {bodies:?}");
+    }
+
+    #[test]
+    fn test_v1397_mate_orientation_polarity_and_twin_preserve() {
+        // 1) Round-trip check for solve_xt_wide_angle_deg across opposing 3D axes
+        for t_c in [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            let recp_x = crate::strip_engine::xt_wide_axis_deg(t_c, 35.0);
+            let opp = [-t_c[0], -t_c[1], -t_c[2]];
+            let solved_deg = crate::strip_engine::solve_xt_wide_angle_deg(opp, recp_x);
+            let plug_x = crate::strip_engine::xt_wide_axis_deg(opp, solved_deg);
+            let dot = plug_x[0] * recp_x[0] + plug_x[1] * recp_x[1] + plug_x[2] * recp_x[2];
+            assert!((dot - 1.0).abs() < 1e-6, "polarity axis mismatch for t_c={t_c:?}: dot={dot}");
+        }
+
+        // 2) Full twin XT60 harness mate test: gender validation + 180° axis + polarity + no-jacket preserved + unmoved end preserved
+        let store: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({ "document": { "harnesses": {}, "connectors": {} } })));
+        let created: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let seq = Rc::new(RefCell::new(100u64));
+        let st_c = store.clone();
+        let cb_c = created.clone();
+        let sq_c = seq.clone();
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or_else(|_| json!({}));
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "document.inspect" => {
+                        let bnames: Vec<String> = cb_c.borrow().clone();
+                        Ok(json!({ "bodies": bnames, "timeline": [], "sketches": [] }).to_string())
+                    }
+                    "storage.get" => Ok(st_c.borrow().to_string()),
+                    "storage.patch" => {
+                        let mut d = st_c.borrow_mut();
+                        if let Some(patch) = v.get("patch").and_then(|x| x.as_object()) {
+                            for (section, val) in patch {
+                                if let Some(obj) = val.as_object() {
+                                    if d["document"].get(section).is_none() {
+                                        d["document"][section] = json!({});
+                                    }
+                                    for (k, entry) in obj {
+                                        if entry.is_null() {
+                                            if let Some(m) = d["document"][section].as_object_mut() { m.remove(k); }
+                                        } else {
+                                            d["document"][section][k] = entry.clone();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "sketch.create" | "sketch.create3d" => {
+                        let id = { let mut n = sq_c.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" => {
+                        Ok(json!({ "curves": ["w1"] }).to_string())
+                    }
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" => {
+                        let id = { let mut n = sq_c.borrow_mut(); *n += 1; *n };
+                        let bn = v["body_name"].as_str().unwrap_or("Body").to_string();
+                        cb_c.borrow_mut().push(bn.clone());
+                        Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
+                    }
+                    "solid.remove" | "timeline.delete" => Ok(json!({ "ok": true }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                // H1: XT60 male(S) <-> female(E) with strip_jacket=true (twin bare mode!)
+                let r1 = execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "kind": "point", "point": [0.0, 0.0, 10.0] },
+                            { "kind": "point", "point": [100.0, 0.0, 10.0] }
+                        ],
+                        "terminal_finish": "conn_xt60",
+                        "terminal_end_finish": "conn_xt60",
+                        "start_conn_gender": "male",
+                        "end_conn_gender": "female",
+                        "strip_jacket": true,
+                        "twin_polarized_no_jacket": true,
+                        "obstacle_mode": "ignore_gravity",
+                        "wire_count": 2
+                    })
+                    .to_string(),
+                )?;
+                // H2: XT60 female(S) <-> male(E) with strip_jacket=true (twin bare mode!)
+                let r2 = execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [
+                            { "kind": "point", "point": [40.0, 80.0, 10.0] },
+                            { "kind": "point", "point": [140.0, 80.0, 10.0] }
+                        ],
+                        "terminal_finish": "conn_xt60",
+                        "terminal_end_finish": "conn_xt60",
+                        "start_conn_gender": "female",
+                        "end_conn_gender": "male",
+                        "strip_jacket": true,
+                        "twin_polarized_no_jacket": true,
+                        "obstacle_mode": "ignore_gravity",
+                        "wire_count": 2
+                    })
+                    .to_string(),
+                )?;
+                let h1 = serde_json::from_str::<Value>(&r1).unwrap()["harness_id"].as_str().unwrap().to_string();
+                let h2 = serde_json::from_str::<Value>(&r2).unwrap()["harness_id"].as_str().unwrap().to_string();
+
+                // Same gender (female <-> female) must fail!
+                let g_err = execute_entry(
+                    "mate-connectors",
+                    &json!({
+                        "plug_id": format!("{h2}_S"),
+                        "receptacle_id": format!("{h1}_E")
+                    })
+                    .to_string(),
+                );
+                assert!(g_err.is_err(), "same gender must fail");
+                assert!(format!("{:?}", g_err.unwrap_err()).contains("같은 암수"));
+
+                // Valid mate: H2_S (female) -> H1_S (male)
                 let mate_r = execute_entry(
                     "mate-connectors",
                     &json!({
@@ -17983,19 +18133,159 @@ mod tests {
                 Ok::<(String, String, String), PluginError>((h1, h2, mate_r))
             },
         );
-        let (h1, h2, mate_str) = res.expect("builtin auto-port & mate test must succeed");
-        let conns = &store.borrow()["document"]["connectors"];
-        assert!(conns.get(format!("{h1}_S")).is_some(), "H1_S port must be auto-registered");
-        assert!(conns.get(format!("{h1}_E")).is_some(), "H1_E port must be auto-registered");
-        assert!(conns.get(format!("{h2}_S")).is_some(), "H2_S port must be auto-registered");
-        assert!(conns.get(format!("{h2}_E")).is_some(), "H2_E port must be auto-registered");
+        let (h1, h2, mate_str) = res.expect("twin XT60 mate must succeed");
         let mate_out: Value = serde_json::from_str(&mate_str).unwrap();
         assert_eq!(mate_out["status"], "ok");
-        assert_eq!(conns[format!("{h2}_S")]["mated_to"], format!("{h1}_S"));
-        let bodies = created.borrow();
-        assert!(bodies.iter().any(|b| b.contains("M12_Barrel")), "M12 hollow barrel missing: {bodies:?}");
-        assert!(bodies.iter().any(|b| b.contains("DSub_Shell")), "DSub hollow shell missing: {bodies:?}");
-        assert!(bodies.iter().any(|b| b.contains("Molex_Shroud")), "Molex hollow shroud missing: {bodies:?}");
+        assert_eq!(mate_out["reswept"], true, "harness endpoint must resweep");
+
+        let d = store.borrow();
+        let h1_s = &d["document"]["connectors"][format!("{h1}_S")];
+        let h2_s = &d["document"]["connectors"][format!("{h2}_S")];
+        let h2_rec = &d["document"]["harnesses"][&h2];
+
+        // 1) Twin bare mode MUST remain active (no black jacket reset!)
+        assert_eq!(h2_rec["twin_polarized_built"], true, "twin_polarized_built lost on mate resweep!");
+        assert!(h2_rec["jacket_body"].is_null(), "unexpected outer jacket created on mate resweep!");
+        let h2_bodies: Vec<&str> = h2_rec["all_bodies"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert!(h2_bodies.iter().any(|b| b.contains("_Pos_Red")), "red twin wire missing: {h2_bodies:?}");
+        assert!(h2_bodies.iter().any(|b| b.contains("_Neg_Blk")), "black twin wire missing: {h2_bodies:?}");
+        assert!(h2_bodies.iter().any(|b| b.contains("_S_") && b.contains("XT60_Body")), "moved XT60 body missing: {h2_bodies:?}");
+        assert!(h2_bodies.iter().any(|b| b.contains("_E_") && b.contains("XT60_Body")), "unmoved XT60 body missing: {h2_bodies:?}");
+
+        // 2) Exact 180° opposing mating direction
+        let rdir = h1_s["mate_anchor"]["dir_xyz"].as_array().unwrap();
+        let pdir = h2_s["mate_anchor"]["dir_xyz"].as_array().unwrap();
+        let dot_dir = rdir[0].as_f64().unwrap() * pdir[0].as_f64().unwrap()
+            + rdir[1].as_f64().unwrap() * pdir[1].as_f64().unwrap()
+            + rdir[2].as_f64().unwrap() * pdir[2].as_f64().unwrap();
+        assert!((dot_dir + 1.0).abs() < 1e-4, "expected 180° opposing dirs, dot={dot_dir}");
+
+        // 3) Exact polarity x_axis alignment
+        let rx = h1_s["x_axis"].as_array().unwrap();
+        let px = h2_s["x_axis"].as_array().unwrap();
+        let dot_x = rx[0].as_f64().unwrap() * px[0].as_f64().unwrap()
+            + rx[1].as_f64().unwrap() * px[1].as_f64().unwrap()
+            + rx[2].as_f64().unwrap() * px[2].as_f64().unwrap();
+        assert!((dot_x - 1.0).abs() < 1e-4, "expected aligned polarity x_axis, dot={dot_x}");
+
+        // 4) Full physical seating contact (XT60 insert_depth_mm = 6.6 mm into 8.0 mm shroud!)
+        let seat_depth = mate_out["seat_depth_mm"].as_f64().unwrap();
+        assert!((seat_depth - 6.6).abs() < 0.05, "expected XT60 seat depth 6.6 mm, got {seat_depth}");
+        let rm = h1_s["mate_anchor"]["xyz_mm"].as_array().unwrap();
+        let pm = h2_s["mate_anchor"]["xyz_mm"].as_array().unwrap();
+        let overlap = ((rm[0].as_f64().unwrap() - pm[0].as_f64().unwrap()).powi(2)
+            + (rm[1].as_f64().unwrap() - pm[1].as_f64().unwrap()).powi(2)
+            + (rm[2].as_f64().unwrap() - pm[2].as_f64().unwrap()).powi(2))
+        .sqrt();
+        assert!((overlap - seat_depth).abs() < 0.05, "expected physical seat overlap {seat_depth} mm, got {overlap} mm");
+
+        // 5) Default auto_extend inserted a smooth R_min loop
+        assert_eq!(mate_out["bend_fix_mode"], "auto_extend");
+        assert_eq!(mate_out["bend_adjusted"], true, "auto_extend must inject smooth loop on hairpin bend");
+        assert!(h2_rec["base_waypoints"].as_array().unwrap().len() >= 4, "loop control points missing");
+    }
+
+    #[test]
+    fn test_v1397_move_receptacle_and_keep_fixed() {
+        let store: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({ "document": { "harnesses": {}, "connectors": {} } })));
+        let created: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let seq = Rc::new(RefCell::new(200u64));
+        let st_c = store.clone();
+        let cb_c = created.clone();
+        let sq_c = seq.clone();
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or_else(|_| json!({}));
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": cb_c.borrow().clone(), "timeline": [], "sketches": [] }).to_string()),
+                    "storage.get" => Ok(st_c.borrow().to_string()),
+                    "storage.patch" => {
+                        let mut d = st_c.borrow_mut();
+                        if let Some(patch) = v.get("patch").and_then(|x| x.as_object()) {
+                            for (section, val) in patch {
+                                if let Some(obj) = val.as_object() {
+                                    if d["document"].get(section).is_none() {
+                                        d["document"][section] = json!({});
+                                    }
+                                    for (k, entry) in obj {
+                                        if entry.is_null() {
+                                            if let Some(m) = d["document"][section].as_object_mut() { m.remove(k); }
+                                        } else {
+                                            d["document"][section][k] = entry.clone();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "sketch.create" | "sketch.create3d" => {
+                        let id = { let mut n = sq_c.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" => Ok(json!({ "curves": ["w1"] }).to_string()),
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" => {
+                        let id = { let mut n = sq_c.borrow_mut(); *n += 1; *n };
+                        let bn = v["body_name"].as_str().unwrap_or("Body").to_string();
+                        cb_c.borrow_mut().push(bn.clone());
+                        Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                let r1 = execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [{ "kind": "point", "point": [-35.0, 0.0, 12.0] }, { "kind": "point", "point": [35.0, 0.0, 12.0] }],
+                        "terminal_finish": "conn_xt60",
+                        "terminal_end_finish": "conn_xt60",
+                        "start_conn_gender": "male",
+                        "end_conn_gender": "female",
+                        "strip_jacket": true,
+                        "twin_polarized_no_jacket": true,
+                        "obstacle_mode": "ignore_gravity",
+                        "wire_count": 2
+                    })
+                    .to_string(),
+                )?;
+                let r2 = execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [{ "kind": "point", "point": [-35.0, 48.0, 12.0] }, { "kind": "point", "point": [35.0, 48.0, 12.0] }],
+                        "terminal_finish": "conn_xt60",
+                        "terminal_end_finish": "conn_xt60",
+                        "start_conn_gender": "female",
+                        "end_conn_gender": "male",
+                        "strip_jacket": true,
+                        "twin_polarized_no_jacket": true,
+                        "obstacle_mode": "ignore_gravity",
+                        "wire_count": 2
+                    })
+                    .to_string(),
+                )?;
+                let h1 = serde_json::from_str::<Value>(&r1).unwrap()["harness_id"].as_str().unwrap().to_string();
+                let h2 = serde_json::from_str::<Value>(&r2).unwrap()["harness_id"].as_str().unwrap().to_string();
+                let mr = execute_entry(
+                    "mate-connectors",
+                    &json!({
+                        "plug_id": format!("{h2}_S"),
+                        "receptacle_id": format!("{h1}_S"),
+                        "mate_gap_mm": 0.0,
+                        "bend_fix_mode": "move_receptacle"
+                    })
+                    .to_string(),
+                )?;
+                Ok::<String, PluginError>(mr)
+            },
+        );
+        let mate_out: Value = serde_json::from_str(&res.expect("move_receptacle mate must succeed")).unwrap();
+        assert_eq!(mate_out["bend_fix_mode"], "move_receptacle");
+        assert_eq!(mate_out["bend_adjusted"], true);
+        assert!(mate_out["receptacle_rotated_deg"].as_f64().unwrap() > 10.0, "expected receptacle rotation: {mate_out}");
+        assert!(mate_out["receptacle_moved_mm"].as_f64().unwrap() <= 30.0, "exceeded 30mm max shift: {mate_out}");
     }
 }
 #[cfg(test)]
