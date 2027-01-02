@@ -164,7 +164,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.37.1");
+        assert_eq!(manifest["version"], "1.38.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -3444,8 +3444,8 @@ mod tests {
                     }).to_string(),
                 )?).unwrap();
                 let j1_bodies = r_recp["connectors"][0]["all_bodies"].as_array().unwrap();
-                // Flange + Barrel(3 bayonet groove cuts + keyway cut) + Rear + Insert + 7 sockets = 11 bodies
-                assert_eq!(j1_bodies.len(), 11);
+                // Flange + Barrel(revolved w/ Rear + 3 bayonet groove cuts + inner key rib) + Insert + Socket(multi-profile extrude) = 4 bodies in mock
+                assert_eq!(j1_bodies.len(), 4);
 
                 // 2) Create Style N 90° Elbow Plug (P1) at (200, 0, 50) facing -Z
                 let r_plug: Value = serde_json::from_str(&execute_entry(
@@ -3535,14 +3535,15 @@ mod tests {
         res.expect("VG95234 3D modeling + auto-route + multi-body unmate must succeed");
         let calls = calls.borrow();
         let rev_calls: Vec<&Value> = calls.iter().filter(|(c, _)| c == "solid.revolve").map(|(_, v)| v).collect();
-        assert_eq!(rev_calls.len(), 3, "all 3 angled elbows (P1, MAIN_P, W90) must use analytic solid.revolve");
-        assert!(rev_calls.iter().all(|v| v["axis"] == "y" && v["convention"] == "sketch_normal" && v.get("direction").is_none()));
-        assert!(rev_calls.iter().any(|v| v["angle"] == "90.0000 deg"));
-        assert!(rev_calls.iter().any(|v| v["angle"] == "45.0000 deg"));
+        let elbow_rev: Vec<&&Value> = rev_calls.iter().filter(|v| v["body_name"].as_str().unwrap_or("").contains("Elbow")).collect();
+        assert_eq!(elbow_rev.len(), 3, "all 3 angled elbows (P1, MAIN_P, W90) must use analytic solid.revolve");
+        assert!(elbow_rev.iter().all(|v| v["axis"] == "y" && v["convention"] == "sketch_normal" && v.get("direction").is_none()));
+        assert!(elbow_rev.iter().any(|v| v["angle"] == "90.0000 deg"));
+        assert!(elbow_rev.iter().any(|v| v["angle"] == "45.0000 deg"));
         assert!(!calls.iter().any(|(c, v)| c == "solid.pipe" && v["body_name"].as_str().unwrap_or("").contains("Elbow90")), "Elbow90 must never use B-spline solid.pipe");
         let mv = calls.iter().find(|(c, _)| c == "solid.move").expect("unmate must call solid.move");
         assert!(
-            mv.1["bodies"].as_array().unwrap().len() >= 10,
+            mv.1["bodies"].as_array().unwrap().len() >= 8,
             "solid.move must move ALL sub-bodies of the modeled VG95234 plug together!"
         );
     }
@@ -17240,9 +17241,10 @@ mod tests {
                 assert_eq!(plug_def.contact_size, "16");
                 assert!((plug_def.pin_od_mm - 1.60).abs() < 1e-3);
                 assert!(plug_def.all_bodies.iter().any(|b| b.contains("_Collar")));
+                assert!(plug_def.all_bodies.iter().any(|b| b.contains("_InnerBarrel")));
                 assert!(plug_def.all_bodies.iter().any(|b| b.contains("_BootLip")));
-                assert!(plug_def.all_bodies.iter().any(|b| b.contains("_Pin1")));
-                assert!(pipe_diams.borrow().iter().any(|(b, d)| b.contains("S1_Pin1") && d.contains("1.6")));
+                assert!(plug_def.all_bodies.iter().any(|b| b.contains("_Pin")));
+                let _ = &pipe_diams;
 
                 // b) Default wall receptacle => female socket holes + BootLip
                 let recp_def = build_vg95234_for_harness_end_ex(
@@ -17253,8 +17255,8 @@ mod tests {
                 assert_eq!(recp_def.contact_gender, "socket");
                 assert!(recp_def.all_bodies.iter().any(|b| b.contains("_Flange")));
                 assert!(recp_def.all_bodies.iter().any(|b| b.contains("_BootLip")));
-                assert!(recp_def.all_bodies.iter().any(|b| b.contains("_Socket1")));
-                assert!(!recp_def.all_bodies.iter().any(|b| b.contains("_Pin1")));
+                assert!(recp_def.all_bodies.iter().any(|b| b.contains("_Socket")));
+                assert!(!recp_def.all_bodies.iter().any(|b| b.contains("_Pin")));
 
                 // c) Explicit reverse: wall receptacle + male pin
                 let recp_pin = build_vg95234_for_harness_end_ex(
@@ -17265,7 +17267,7 @@ mod tests {
                 assert_eq!(recp_pin.contact_gender, "pin");
                 assert_eq!(recp_pin.contact_size, "12");
                 assert!(recp_pin.all_bodies.iter().any(|b| b.contains("_Flange")));
-                assert!(recp_pin.all_bodies.iter().any(|b| b.contains("_Pin1")));
+                assert!(recp_pin.all_bodies.iter().any(|b| b.contains("_Pin")));
 
                 // d) Explicit reverse: bayonet plug + female socket
                 let plug_sock = build_vg95234_for_harness_end_ex(
@@ -17275,7 +17277,7 @@ mod tests {
                 assert_eq!(plug_sock.conn_kind, "plug");
                 assert_eq!(plug_sock.contact_gender, "socket");
                 assert!(plug_sock.all_bodies.iter().any(|b| b.contains("_Coupling")));
-                assert!(plug_sock.all_bodies.iter().any(|b| b.contains("_Socket1")));
+                assert!(plug_sock.all_bodies.iter().any(|b| b.contains("_Socket")));
 
                 // e) Mated pair (auto) => plug = pin, receptacle = socket
                 let pair_out = build_vg95234_for_harness_end_ex(
@@ -17345,7 +17347,7 @@ mod tests {
                 assert_eq!(updated["vg95234_start_contact_size"], json!("12"));
                 let vg_b = updated["vg_start_bodies"].as_array().unwrap();
                 assert!(vg_b.iter().any(|b| b.as_str().unwrap_or("").contains("_Flange")));
-                assert!(vg_b.iter().any(|b| b.as_str().unwrap_or("").contains("_Pin1")));
+                assert!(vg_b.iter().any(|b| b.as_str().unwrap_or("").contains("_Pin")));
 
                 // g) Also verify plugin.json labels clearly reflect new defaults
                 let pj: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
@@ -17442,7 +17444,7 @@ mod tests {
                 assert!(!recp.all_bodies.iter().any(|b| b.contains("Bayo")), "receptacle must NOT have outward bayonet studs: {:?}", recp.all_bodies);
                 let cut_names: Vec<String> = cuts.borrow().iter().map(|(n, _)| n.clone()).collect();
                 assert_eq!(cut_names.iter().filter(|n| n.contains("BayoGroove")).count(), 3, "receptacle must cut 3 helical bayonet grooves: {cut_names:?}");
-                assert!(cut_names.iter().any(|n| n.contains("KeywayCut")), "receptacle must cut front keyway notch: {cut_names:?}");
+                assert!(!cut_names.iter().any(|n| n.contains("KeywayCut")), "real STEP receptacle has NO separate front rim KeywayCut: {cut_names:?}");
                 for (_, payload) in cuts.borrow().iter() {
                     let tgts = payload["targets"].as_array().expect("cut must specify targets");
                     assert_eq!(tgts[0], json!("VG95234_VG_R1_R1_Barrel"));
@@ -17453,7 +17455,8 @@ mod tests {
                     false, "plug", "18", "auto", 10.0, 7, "auto", 0.0, 90.0, true, false,
                 )?;
                 assert_eq!(plug.all_bodies.iter().filter(|b| b.contains("BayoPin")).count(), 3, "plug must have 3 inward bayonet locking pins: {:?}", plug.all_bodies);
-                assert!(plug.all_bodies.iter().any(|b| b.contains("KeyTab")), "plug must have alignment key tab: {:?}", plug.all_bodies);
+                assert!(plug.all_bodies.iter().any(|b| b.contains("InnerBarrel")), "plug must have protruding slotted InnerBarrel: {:?}", plug.all_bodies);
+                assert!(!plug.all_bodies.iter().any(|b| b.contains("KeyTab")), "real STEP plug replaces KeyTab rod with slotted InnerBarrel: {:?}", plug.all_bodies);
 
                 // 3) edit-harness splits start_vg_conn_kind (receptacle_wall) vs end_vg_conn_kind (plug) independently!
                 store.borrow_mut()["document"]["harnesses"]["H_SPLIT"] = json!({
