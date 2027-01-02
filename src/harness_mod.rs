@@ -5109,7 +5109,7 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
             .min(total_len * 0.35);
             let s_lo = s_trim;
             let s_hi = (total_len - e_trim).max(s_lo + 2.0);
-            let n_steps = ((s_hi - s_lo) / 6.0).ceil().clamp(6.0, 28.0) as usize;
+            let n_steps = ((s_hi - s_lo) / 6.0).ceil().clamp(8.0, 36.0) as usize;
             let s_is_xt_sz = matches!(s_fin, "conn_xt30" | "conn_xt60" | "conn_xt90");
             let e_is_xt_sz = matches!(e_fin, "conn_xt30" | "conn_xt60" | "conn_xt90");
             let wire_od = if let Some(xf) = xt_ref {
@@ -5234,7 +5234,8 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                         + (half_sep_e - snug_half) * flare_fn(d_e);
                     wpts.push(vec_add(pm, vec_scale(sample_us[k], sgn * cur_sep)));
                 }
-                sanitize_control_points_for_smlib_pipe(&mut wpts, wire_od * 0.5, 1, 1);
+                let prot_w = if wpts.len() >= 10 { 3 } else if wpts.len() >= 6 { 2 } else { 1 };
+                sanitize_control_points_for_smlib_pipe(&mut wpts, wire_od * 0.5, prot_w, prot_w);
                 let sk_nm = format!("Harness3D_R{run_id}_{tag}_{suf}_Sk");
                 let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_nm }))?;
                 let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_nm));
@@ -5275,15 +5276,20 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                             let _ = run_cmd("timeline.delete", json!({ "features": [old_id] }));
                         }
                         let nw = wpts.len();
-                        for _ in 0..4 {
-                            let prev = wpts.clone();
-                            for i in 1..(nw - 1) {
-                                for c in 0..3 {
-                                    wpts[i][c] = prev[i][c] * 0.50 + (prev[i - 1][c] + prev[i + 1][c]) * 0.25;
+                        let prot_r = if nw >= 10 { 3 } else if nw >= 6 { 2 } else { 1 };
+                        if nw > prot_r * 2 {
+                            for _ in 0..4 {
+                                let prev = wpts.clone();
+                                // 양단 부트 내부·직후 제어점(0..prot_r, nw-prot_r..nw)을 고정해
+                                // 한쪽 선만 부트 옆면으로 꺾이는 현상을 원천 차단!
+                                for i in prot_r..(nw - prot_r) {
+                                    for c in 0..3 {
+                                        wpts[i][c] = prev[i][c] * 0.50 + (prev[i - 1][c] + prev[i + 1][c]) * 0.25;
+                                    }
                                 }
                             }
                         }
-                        sanitize_control_points_for_smlib_pipe(&mut wpts, wire_od * 0.5, 1, 1);
+                        sanitize_control_points_for_smlib_pipe(&mut wpts, wire_od * 0.5, prot_r, prot_r);
                         let sk_nm2 = format!("Harness3D_R{run_id}_{tag}_{suf}_FixSk");
                         let sk_res2 = run_cmd("sketch.create3d", json!({ "name": sk_nm2 }))?;
                         let mut sk_ref2 = extract_scalar_sketch_ref(&sk_res2).unwrap_or_else(|| json!(sk_nm2));

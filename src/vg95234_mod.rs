@@ -1078,21 +1078,22 @@ fn plan_smooth_mate_loop(
         ];
         vec_norm(c)
     };
-    let r = req_r_mm.max(8.0);
+    // 2선 평행 배선 시 내측 선(핀 간격 절반 ≈3.6~4.5mm)까지 곡률반경(req_r_mm) 이상을 유지하도록 반경 여유 추가
+    let r = req_r_mm.max(12.0) + 4.5;
     let lead_out = (rear_mm + 3.0).max(10.0);
     let f_lead_out = (fixed_rear_mm + 3.0).max(10.0);
     let p_mid = v_add(new_p_tip, v_scale(u_exit, lead_out * 0.55));
     let p1 = v_add(new_p_tip, v_scale(u_exit, lead_out));
-    let p2 = v_add(p1, v_add(v_scale(u_exit, r * 1.05), v_scale(side_dir, r * 0.75)));
-    let p3 = v_add(p1, v_add(v_scale(u_exit, r * 1.15), v_scale(side_dir, r * 2.25)));
+    let p2 = v_add(p1, v_add(v_scale(u_exit, r * 1.15), v_scale(side_dir, r * 0.85)));
+    let p3 = v_add(p1, v_add(v_scale(u_exit, r * 1.25), v_scale(side_dir, r * 2.40)));
 
-    // 반대쪽(고정단) 부트 끝 직선 탈출 + 완만한 진입 아치점 보장 (부트 옆면 관통 원천 차단!)
+    // 반대쪽(고정단) 부트 끝 직선 탈출 + 내측 선까지 꺾임 없는 넓은 진입 아치점 보장
     let pf_mid = v_add(fixed_end_pt, v_scale(u_fexit, f_lead_out * 0.55));
     let pf1 = v_add(fixed_end_pt, v_scale(u_fexit, f_lead_out));
     let to_loop_from_f = v_sub(p3, pf1);
     let f_perp = v_sub(to_loop_from_f, v_scale(u_fexit, v_dot(to_loop_from_f, u_fexit)));
     let f_side = if v_len(f_perp) > 1.0 { vec_norm(f_perp) } else { v_scale(side_dir, -1.0) };
-    let pf_arc = v_add(pf1, v_add(v_scale(u_fexit, r * 0.85), v_scale(f_side, r * 0.85)));
+    let pf_arc = v_add(pf1, v_add(v_scale(u_fexit, r * 1.05), v_scale(f_side, r * 1.05)));
 
     let mut seq = vec![new_p_tip, p_mid, p1, p2, p3, pf_arc, pf1, pf_mid, fixed_end_pt];
     if !is_start {
