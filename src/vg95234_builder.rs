@@ -44,21 +44,25 @@ pub(crate) struct Vg95234ShellSpec {
     pub plug_total_len: f64,
     /// 후면 백쉘/케이블 글랜드 외경 (mm)
     pub backshell_od: f64,
+    /// Style A/B 리셉터클 후면 배럴 외경 D1 (05_VG95234 Style.pdf p.8, mm)
+    pub recp_rear_od: f64,
+    /// Style M/YHB08SBT 부트 어댑터 립/그루브 외경 D5 (05_VG95234 Style.pdf p.14/16, mm)
+    pub endbell_lip_od: f64,
 }
 
 pub(crate) const VG95234_SHELLS: &[Vg95234ShellSpec] = &[
-    Vg95234ShellSpec { size: "10SL", barrel_od: 18.2, coupling_od: 22.8, flange_w: 25.4, hole_pitch: 18.2, hole_d: 3.2, flange_t: 2.8, mate_protrusion: 14.2, recp_total_len: 24.7, plug_total_len: 50.0, backshell_od: 14.5 },
-    Vg95234ShellSpec { size: "12S",  barrel_od: 21.4, coupling_od: 26.0, flange_w: 28.0, hole_pitch: 20.6, hole_d: 3.2, flange_t: 3.2, mate_protrusion: 14.2, recp_total_len: 24.7, plug_total_len: 50.0, backshell_od: 17.0 },
-    Vg95234ShellSpec { size: "14S",  barrel_od: 24.6, coupling_od: 29.2, flange_w: 30.0, hole_pitch: 23.0, hole_d: 3.2, flange_t: 3.2, mate_protrusion: 14.2, recp_total_len: 24.7, plug_total_len: 52.0, backshell_od: 19.5 },
-    Vg95234ShellSpec { size: "16S",  barrel_od: 27.4, coupling_od: 32.0, flange_w: 32.5, hole_pitch: 24.6, hole_d: 3.2, flange_t: 3.2, mate_protrusion: 14.2, recp_total_len: 24.7, plug_total_len: 52.0, backshell_od: 22.0 },
-    Vg95234ShellSpec { size: "16",   barrel_od: 27.4, coupling_od: 32.0, flange_w: 32.5, hole_pitch: 24.6, hole_d: 3.2, flange_t: 3.2, mate_protrusion: 19.0, recp_total_len: 33.8, plug_total_len: 60.0, backshell_od: 22.0 },
-    Vg95234ShellSpec { size: "18",   barrel_od: 30.8, coupling_od: 36.5, flange_w: 35.0, hole_pitch: 27.0, hole_d: 3.2, flange_t: 4.0, mate_protrusion: 19.0, recp_total_len: 33.8, plug_total_len: 62.0, backshell_od: 25.0 },
-    Vg95234ShellSpec { size: "20",   barrel_od: 34.2, coupling_od: 39.9, flange_w: 38.0, hole_pitch: 29.4, hole_d: 3.2, flange_t: 4.0, mate_protrusion: 19.0, recp_total_len: 33.8, plug_total_len: 64.0, backshell_od: 28.5 },
-    Vg95234ShellSpec { size: "22",   barrel_od: 37.4, coupling_od: 43.1, flange_w: 41.0, hole_pitch: 31.8, hole_d: 3.2, flange_t: 4.0, mate_protrusion: 19.0, recp_total_len: 33.8, plug_total_len: 64.0, backshell_od: 31.5 },
-    Vg95234ShellSpec { size: "24",   barrel_od: 40.9, coupling_od: 46.6, flange_w: 44.5, hole_pitch: 34.9, hole_d: 3.7, flange_t: 4.0, mate_protrusion: 20.6, recp_total_len: 33.8, plug_total_len: 68.0, backshell_od: 35.0 },
-    Vg95234ShellSpec { size: "28",   barrel_od: 46.7, coupling_od: 53.4, flange_w: 50.8, hole_pitch: 39.7, hole_d: 3.7, flange_t: 4.0, mate_protrusion: 20.6, recp_total_len: 33.8, plug_total_len: 70.0, backshell_od: 40.5 },
-    Vg95234ShellSpec { size: "32",   barrel_od: 53.4, coupling_od: 60.1, flange_w: 57.0, hole_pitch: 44.5, hole_d: 4.3, flange_t: 4.0, mate_protrusion: 22.2, recp_total_len: 33.8, plug_total_len: 74.0, backshell_od: 46.5 },
-    Vg95234ShellSpec { size: "36",   barrel_od: 59.6, coupling_od: 66.3, flange_w: 63.5, hole_pitch: 49.2, hole_d: 4.3, flange_t: 4.0, mate_protrusion: 22.2, recp_total_len: 33.8, plug_total_len: 76.0, backshell_od: 52.5 },
+    Vg95234ShellSpec { size: "10SL", barrel_od: 18.2, coupling_od: 22.8, flange_w: 25.4, hole_pitch: 18.2, hole_d: 3.2, flange_t: 2.8, mate_protrusion: 14.2, recp_total_len: 24.7, plug_total_len: 50.0, backshell_od: 14.5, recp_rear_od: 16.2, endbell_lip_od: 16.3 },
+    Vg95234ShellSpec { size: "12S",  barrel_od: 21.4, coupling_od: 26.0, flange_w: 28.0, hole_pitch: 20.6, hole_d: 3.2, flange_t: 3.2, mate_protrusion: 14.2, recp_total_len: 24.7, plug_total_len: 50.0, backshell_od: 17.0, recp_rear_od: 16.2, endbell_lip_od: 18.0 },
+    Vg95234ShellSpec { size: "14S",  barrel_od: 24.6, coupling_od: 29.2, flange_w: 30.0, hole_pitch: 23.0, hole_d: 3.2, flange_t: 3.2, mate_protrusion: 14.2, recp_total_len: 24.7, plug_total_len: 52.0, backshell_od: 19.5, recp_rear_od: 19.2, endbell_lip_od: 20.0 },
+    Vg95234ShellSpec { size: "16S",  barrel_od: 27.4, coupling_od: 32.0, flange_w: 32.5, hole_pitch: 24.6, hole_d: 3.2, flange_t: 3.2, mate_protrusion: 14.2, recp_total_len: 24.7, plug_total_len: 52.0, backshell_od: 22.0, recp_rear_od: 22.4, endbell_lip_od: 23.0 },
+    Vg95234ShellSpec { size: "16",   barrel_od: 27.4, coupling_od: 32.0, flange_w: 32.5, hole_pitch: 24.6, hole_d: 3.2, flange_t: 3.2, mate_protrusion: 19.0, recp_total_len: 33.8, plug_total_len: 60.0, backshell_od: 22.0, recp_rear_od: 22.4, endbell_lip_od: 23.0 },
+    Vg95234ShellSpec { size: "18",   barrel_od: 30.8, coupling_od: 36.5, flange_w: 35.0, hole_pitch: 27.0, hole_d: 3.2, flange_t: 4.0, mate_protrusion: 19.0, recp_total_len: 33.8, plug_total_len: 62.0, backshell_od: 25.0, recp_rear_od: 25.6, endbell_lip_od: 24.5 },
+    Vg95234ShellSpec { size: "20",   barrel_od: 34.2, coupling_od: 39.9, flange_w: 38.4, hole_pitch: 29.4, hole_d: 3.2, flange_t: 4.0, mate_protrusion: 19.0, recp_total_len: 33.8, plug_total_len: 64.0, backshell_od: 28.5, recp_rear_od: 29.0, endbell_lip_od: 28.5 },
+    Vg95234ShellSpec { size: "22",   barrel_od: 37.4, coupling_od: 43.1, flange_w: 41.0, hole_pitch: 31.8, hole_d: 3.2, flange_t: 4.0, mate_protrusion: 19.0, recp_total_len: 33.8, plug_total_len: 64.0, backshell_od: 31.5, recp_rear_od: 32.0, endbell_lip_od: 30.5 },
+    Vg95234ShellSpec { size: "24",   barrel_od: 40.9, coupling_od: 46.6, flange_w: 44.5, hole_pitch: 34.9, hole_d: 3.7, flange_t: 4.0, mate_protrusion: 20.6, recp_total_len: 33.8, plug_total_len: 68.0, backshell_od: 35.0, recp_rear_od: 35.3, endbell_lip_od: 34.5 },
+    Vg95234ShellSpec { size: "28",   barrel_od: 46.7, coupling_od: 53.4, flange_w: 50.8, hole_pitch: 39.7, hole_d: 3.7, flange_t: 4.0, mate_protrusion: 20.6, recp_total_len: 33.8, plug_total_len: 70.0, backshell_od: 40.5, recp_rear_od: 41.4, endbell_lip_od: 37.5 },
+    Vg95234ShellSpec { size: "32",   barrel_od: 53.4, coupling_od: 60.1, flange_w: 57.0, hole_pitch: 44.5, hole_d: 4.3, flange_t: 4.0, mate_protrusion: 22.2, recp_total_len: 33.8, plug_total_len: 74.0, backshell_od: 46.5, recp_rear_od: 47.8, endbell_lip_od: 44.0 },
+    Vg95234ShellSpec { size: "36",   barrel_od: 59.6, coupling_od: 66.3, flange_w: 63.5, hole_pitch: 49.2, hole_d: 4.3, flange_t: 4.0, mate_protrusion: 22.2, recp_total_len: 33.8, plug_total_len: 76.0, backshell_od: 52.5, recp_rear_od: 52.6, endbell_lip_od: 48.5 },
 ];
 
 pub(crate) fn find_vg95234_shell(size: &str) -> Vg95234ShellSpec {
@@ -206,14 +210,14 @@ pub(crate) struct Vg95234ContactMetrics {
     pub pin_protrude_mm: f64,
 }
 
-const VG_CONTACT_TABLE: &[(&str, f64, f64)] = &[
-    // (contact_size, pin_od_mm, bore_clearance_mm)
-    ("0", 9.07, 0.16),
-    ("4", 5.72, 0.15),
-    ("8", 3.61, 0.14),
-    ("12", 2.39, 0.12),
-    ("16", 1.59, 0.10),
-    ("20", 1.02, 0.08),
+const VG_CONTACT_TABLE: &[(&str, f64, f64, f64)] = &[
+    // (contact_size, pin_od_mm, socket_bore_mm, socket_outer_mm) — 05_VG95234 Style.pdf p.18 실측
+    ("0", 9.10, 9.15, 13.20),
+    ("4", 5.75, 5.80, 8.60),
+    ("8", 3.60, 3.65, 6.50),
+    ("12", 2.40, 2.45, 4.80),
+    ("16", 1.60, 1.65, 3.20),
+    ("20", 1.02, 1.10, 1.80),
 ];
 
 fn preferred_vg_contact_size(shell_size: &str, pin_count: usize) -> &'static str {
@@ -284,12 +288,10 @@ pub(crate) fn resolve_vg95234_contact_metrics(
     let pref = preferred_vg_contact_size(spec.size, n);
     let start_idx = VG_CONTACT_TABLE
         .iter()
-        .position(|(sz, _, _)| *sz == pref)
+        .position(|(sz, _, _, _)| *sz == pref)
         .unwrap_or(4);
 
-    for &(sz, pin_od, clearance) in &VG_CONTACT_TABLE[start_idx..] {
-        let bore = pin_od + clearance;
-        let sock_out = (pin_od * 1.48).max(bore + 0.55).min(pin_od + 2.4);
+    for &(sz, pin_od, bore, sock_out) in &VG_CONTACT_TABLE[start_idx..] {
         if sock_out <= max_outer_allowed + 0.05 || sz == "20" {
             let eff_sock_out = sock_out.min(max_outer_allowed).max(bore + 0.25);
             let pin_protrude = (pin_od * 1.9 + 3.2).clamp(5.0, 8.8);
@@ -867,7 +869,8 @@ impl BuildCtx {
         let e_dir = vec_norm(vec_add(vec_scale(u, phi.cos()), vec_scale(v, phi.sin())))
             .unwrap_or(u);
         // 회전 반경 bend_r > bs_r + 3.0mm 보장 → 단면 링이 회전축(Y)과 절대 교차하지 않음
-        let bend_r = (spec.backshell_od * 0.80).max(bs_r + 3.5).clamp(13.0, 38.0);
+        // 05_VG95234 Style.pdf p.16 (YHB08SBT) 비율을 참조해 컴팩트한 90° 엘보 곡률 적용
+        let bend_r = (spec.backshell_od * 0.72).max(bs_r + 3.2).clamp(12.0, 34.0);
         let center_arc = vec_add(elbow_start, vec_scale(e_dir, bend_r));
         let elbow_end = vec_add(
             center_arc,
@@ -951,14 +954,30 @@ impl BuildCtx {
         self.all_bodies.push(actual_e.clone());
         self.shell_bodies.push(actual_e);
 
-        // 엘보 출구 고무 케이블 부트
+        // 엘보 출구 스텝 클램프/부트 리텐션 칼라 (YHB08SBT p.16 특징 형상)
         let (eu, ev, _) = make_frame(boot_dir);
-        let boot_len = (spec.backshell_od * 0.55).clamp(10.0, 20.0);
-        let boot_r = (bs_r * 0.78).max(3.5);
+        let lip_len = 3.2;
+        let lip_r = (spec.endbell_lip_od * 0.5).max(bs_r * 1.06);
+        let lip_body = self.extrude_cylinder(
+            &format!("VG_{cid}_ElbowLipSk"),
+            &format!("VG95234_{cid}_ElbowLip"),
+            elbow_end,
+            eu,
+            ev,
+            lip_r,
+            Some((bs_r * 0.58).max(2.0)),
+            lip_len,
+        )?;
+        self.coupling_bodies.push(lip_body);
+
+        // 엘보 출구 고무 케이블 부트
+        let boot_len = (spec.backshell_od * 0.50).clamp(9.0, 18.0);
+        let boot_r = (bs_r * 0.76).max(3.5);
+        let boot_start = vec_add(elbow_end, vec_scale(boot_dir, lip_len));
         let boot_body = self.extrude_cylinder(
             &format!("VG_{cid}_BootSk"),
             &format!("VG95234_{cid}_Boot"),
-            elbow_end,
+            boot_start,
             eu,
             ev,
             boot_r,
@@ -967,7 +986,7 @@ impl BuildCtx {
         )?;
         self.dark_bodies.push(boot_body);
 
-        Ok((vec_add(elbow_end, vec_scale(boot_dir, boot_len)), boot_dir))
+        Ok((vec_add(boot_start, vec_scale(boot_dir, boot_len)), boot_dir))
     }
 }
 
@@ -1051,9 +1070,9 @@ fn build_receptacle(
     )?;
     ctx.shell_bodies.push(barrel_body);
 
-    // 3) 후면 보스 (+ Style B 벽면 마운트 백쉘·부트)
+    // 3) 후면 보스 (05_VG95234 Style.pdf p.8 D1 실측 외경 반영 + Style B 백쉘·리텐션 립·부트)
     let rear_boss_len = (spec.recp_total_len - spec.mate_protrusion - spec.flange_t).max(6.5);
-    let rear_r = (r_barrel * 0.88).max(r_cavity + 1.0);
+    let rear_r = (spec.recp_rear_od * 0.5).max(r_cavity + 0.8);
     let rear_origin = vec_sub(origin, vec_scale(w, rear_boss_len));
     let rear_body = ctx.extrude_cylinder(
         &format!("VG_{cid}_RearSk"),
@@ -1081,7 +1100,8 @@ fn build_receptacle(
         )?
     } else if with_backshell {
         let bs_len = (spec.backshell_od * 0.72).clamp(12.0, 26.0);
-        let boot_len = (spec.backshell_od * 0.55).clamp(10.0, 20.0);
+        let lip_len = 2.6;
+        let boot_len = (spec.backshell_od * 0.50).clamp(9.0, 18.0);
         let bs_r = spec.backshell_od * 0.5;
         let bs_orig = vec_sub(origin, vec_scale(w, rear_boss_len + bs_len));
         let bs_body = ctx.extrude_cylinder(
@@ -1096,8 +1116,22 @@ fn build_receptacle(
         )?;
         ctx.shell_bodies.push(bs_body);
 
+        let lip_r = (spec.endbell_lip_od * 0.5).max(bs_r * 1.06);
+        let lip_orig = vec_sub(origin, vec_scale(w, rear_boss_len + bs_len + lip_len));
+        let lip_body = ctx.extrude_cylinder(
+            &format!("VG_{cid}_BootLipSk"),
+            &format!("VG95234_{cid}_BootLip"),
+            lip_orig,
+            u,
+            v,
+            lip_r,
+            Some((bs_r * 0.60).max(2.5)),
+            lip_len,
+        )?;
+        ctx.coupling_bodies.push(lip_body);
+
         let boot_r = (bs_r * 0.76).max(3.5);
-        let boot_orig = vec_sub(origin, vec_scale(w, rear_boss_len + bs_len + boot_len));
+        let boot_orig = vec_sub(origin, vec_scale(w, rear_boss_len + bs_len + lip_len + boot_len));
         let boot_body = ctx.extrude_cylinder(
             &format!("VG_{cid}_BootSk"),
             &format!("VG95234_{cid}_Boot"),
@@ -1110,7 +1144,7 @@ fn build_receptacle(
         )?;
         ctx.dark_bodies.push(boot_body);
         (
-            vec_sub(origin, vec_scale(w, rear_boss_len + bs_len + boot_len)),
+            vec_sub(origin, vec_scale(w, rear_boss_len + bs_len + lip_len + boot_len)),
             vec_scale(w, -1.0),
         )
     } else {
@@ -1122,7 +1156,7 @@ fn build_receptacle(
     let ins_orig = vec_add(origin, vec_scale(w, spec.flange_t - 1.5));
     let ins_r = (r_cavity - 0.15).max(2.5);
     let ins_face_s = spec.flange_t - 1.5 + ins_len;
-    let stud_s = spec.flange_t + spec.mate_protrusion * 0.58;
+    let stud_s = spec.flange_t + spec.mate_protrusion * 0.72;
     let stud_d = (spec.barrel_od * 0.085).clamp(1.8, 3.2);
     let pin_vis = (pin_count as usize).min(max_visual_pins);
     let cm = resolve_vg95234_contact_metrics(spec, pin_vis, r_cavity);
@@ -1287,13 +1321,13 @@ fn build_plug(
 ) -> Result<BuiltConnector, PluginError> {
     let mut ctx = BuildCtx::new();
     let r_cpl = spec.coupling_od * 0.5;
-    let r_cpl_valley = (r_cpl - 1.15).max(r_cpl * 0.90);
+    let r_cpl_valley = (r_cpl - 0.85).max(r_cpl * 0.92);
     let r_barrel = spec.barrel_od * 0.5;
     let r_inner_cpl = (r_barrel + 0.15).min(r_cpl_valley - 1.2);
     let r_cavity = (r_barrel - 2.2).max(3.5);
     let cpl_len = (spec.mate_protrusion * 1.05).clamp(15.0, 24.0);
 
-    // 1) 전면 12-리브 널링 바요넷 커플링 너트 (origin에서 -w 방향으로 cpl_len 연장)
+    // 1) 전면 18-리브 미세 널링 바요넷 커플링 너트 (05_VG95234 Style.pdf p.14/16 형상 반영)
     let cpl_orig = vec_sub(origin, vec_scale(w, cpl_len));
     let cpl_seed = [0.5 * (r_inner_cpl + r_cpl_valley), 0.0];
     let cpl_body = ctx.extrude_2d_profile(
@@ -1305,7 +1339,7 @@ fn build_plug(
         cpl_len,
         cpl_seed,
         || {
-            let poly = knurled_coupling_polygon(r_cpl, r_cpl_valley, 12);
+            let poly = knurled_coupling_polygon(r_cpl, r_cpl_valley, 18);
             run_cmd("sketch.line", json!({ "points": poly, "closed": true }))?;
             run_cmd("sketch.circle.center", json!({ "center": [0.0, 0.0], "radius": r_inner_cpl }))?;
             Ok(())
@@ -1313,7 +1347,7 @@ fn build_plug(
     )?;
     ctx.coupling_bodies.push(cpl_body.clone());
 
-    // 2) 플러그 메인 바디 하우징
+    // 2) 플러그 메인 바디 하우징 + 후면 스위블/렌치 칼라 단차 (p.14/16 특징 부위)
     let body_len = (spec.plug_total_len * 0.28).clamp(12.0, 22.0);
     let body_orig = vec_sub(origin, vec_scale(w, cpl_len + body_len));
     let main_r = (r_barrel * 0.96).max(r_cavity + 1.2);
@@ -1328,6 +1362,21 @@ fn build_plug(
         body_len + 2.0,
     )?;
     ctx.shell_bodies.push(main_body);
+
+    let collar_len = 3.2;
+    let collar_r = (r_barrel * 1.02).min(r_cpl * 0.96).max(main_r + 0.5);
+    let collar_orig = vec_sub(origin, vec_scale(w, cpl_len + body_len + 0.8));
+    let collar_body = ctx.extrude_cylinder(
+        &format!("VG_{cid}_CollarSk"),
+        &format!("VG95234_{cid}_Collar"),
+        collar_orig,
+        u,
+        v,
+        collar_r,
+        Some((r_cavity * 0.78).max(2.5)),
+        collar_len,
+    )?;
+    ctx.coupling_bodies.push(collar_body);
 
     // 3) 전면 절연 인서트 + 실물 치수 골드 수핀/암소켓 배열
     let ins_len = (cpl_len * 0.55).clamp(7.0, 13.0);
@@ -1400,8 +1449,9 @@ fn build_plug(
         )?
     } else {
         let rem = (spec.plug_total_len - cpl_len - body_len).max(16.0);
-        let bs_len = rem * 0.55;
-        let boot_len = rem - bs_len;
+        let lip_len = 2.8;
+        let bs_len = (rem - lip_len).max(8.0) * 0.56;
+        let boot_len = (rem - lip_len - bs_len).max(7.0);
 
         let bs_orig = vec_sub(origin, vec_scale(w, cpl_len + body_len + bs_len));
         let bs_body = ctx.extrude_cylinder(
@@ -1416,8 +1466,23 @@ fn build_plug(
         )?;
         ctx.shell_bodies.push(bs_body);
 
+        // Style M 부트 어댑터 리텐션 립 (05_VG95234 Style.pdf p.14 D5 단차)
+        let lip_r = (spec.endbell_lip_od * 0.5).max(bs_r * 1.06);
+        let lip_orig = vec_sub(origin, vec_scale(w, cpl_len + body_len + bs_len + lip_len));
+        let lip_body = ctx.extrude_cylinder(
+            &format!("VG_{cid}_BootLipSk"),
+            &format!("VG95234_{cid}_BootLip"),
+            lip_orig,
+            u,
+            v,
+            lip_r,
+            Some((bs_r * 0.58).max(2.5)),
+            lip_len + 0.4,
+        )?;
+        ctx.coupling_bodies.push(lip_body);
+
         let boot_r = (bs_r * 0.74).max(3.5);
-        let boot_orig = vec_sub(origin, vec_scale(w, cpl_len + body_len + bs_len + boot_len));
+        let boot_orig = vec_sub(origin, vec_scale(w, cpl_len + body_len + bs_len + lip_len + boot_len));
         let boot_body = ctx.extrude_cylinder(
             &format!("VG_{cid}_BootSk"),
             &format!("VG95234_{cid}_Boot"),
@@ -1431,7 +1496,7 @@ fn build_plug(
         ctx.dark_bodies.push(boot_body);
 
         (
-            vec_sub(origin, vec_scale(w, cpl_len + body_len + bs_len + boot_len)),
+            vec_sub(origin, vec_scale(w, cpl_len + body_len + bs_len + lip_len + boot_len)),
             vec_scale(w, -1.0),
         )
     };

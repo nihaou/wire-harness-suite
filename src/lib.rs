@@ -164,7 +164,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.36.0");
+        assert_eq!(manifest["version"], "1.36.1");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -17118,30 +17118,35 @@ mod tests {
         assert!(resolve_vg95234_is_male_pins("receptacle_wall", "male"));
         assert!(resolve_vg95234_is_male_pins("receptacle_wall", "pin"));
 
-        // 2) Real-world MIL-DTL-5015 / VG95234 contact diameters
+        // 2) Real-world Yeonhab VG95234 catalog contact diameters (05_VG95234 Style.pdf p.18)
         let s18 = find_vg95234_shell("18");
         let r18 = s18.barrel_od * 0.5 - (s18.barrel_od * 0.085).clamp(1.5, 3.0);
         let cm_18_7 = resolve_vg95234_contact_metrics(s18, 7, r18);
         assert_eq!(cm_18_7.contact_size, "16");
-        assert!((cm_18_7.pin_od_mm - 1.59).abs() < 1e-3);
-        assert!(cm_18_7.socket_bore_mm > cm_18_7.pin_od_mm);
+        assert!((cm_18_7.pin_od_mm - 1.60).abs() < 1e-3);
+        assert!((cm_18_7.socket_bore_mm - 1.65).abs() < 1e-3);
         assert!(cm_18_7.socket_outer_mm > cm_18_7.socket_bore_mm);
 
         let cm_18_4 = resolve_vg95234_contact_metrics(s18, 4, r18);
         assert_eq!(cm_18_4.contact_size, "12");
-        assert!((cm_18_4.pin_od_mm - 2.39).abs() < 1e-3);
+        assert!((cm_18_4.pin_od_mm - 2.40).abs() < 1e-3);
+        assert!((cm_18_4.socket_bore_mm - 2.45).abs() < 1e-3);
 
         let s20 = find_vg95234_shell("20");
+        assert!((s20.flange_w - 38.4).abs() < 1e-3);
         let r20 = s20.barrel_od * 0.5 - (s20.barrel_od * 0.085).clamp(1.5, 3.0);
         let cm_20_2 = resolve_vg95234_contact_metrics(s20, 2, r20);
         assert_eq!(cm_20_2.contact_size, "8");
-        assert!((cm_20_2.pin_od_mm - 3.61).abs() < 1e-3);
+        assert!((cm_20_2.pin_od_mm - 3.60).abs() < 1e-3);
+        assert!((cm_20_2.socket_bore_mm - 3.65).abs() < 1e-3);
 
         let s28 = find_vg95234_shell("28");
         let r28 = s28.barrel_od * 0.5 - (s28.barrel_od * 0.085).clamp(1.5, 3.0);
         let cm_28_1 = resolve_vg95234_contact_metrics(s28, 1, r28);
         assert_eq!(cm_28_1.contact_size, "0");
-        assert!((cm_28_1.pin_od_mm - 9.07).abs() < 1e-3);
+        assert!((cm_28_1.pin_od_mm - 9.10).abs() < 1e-3);
+        assert!((cm_28_1.socket_bore_mm - 9.15).abs() < 1e-3);
+        assert!((cm_28_1.socket_outer_mm - 13.20).abs() < 1e-3);
 
         let s10 = find_vg95234_shell("10SL");
         let r10 = s10.barrel_od * 0.5 - (s10.barrel_od * 0.085).clamp(1.5, 3.0);
@@ -17225,7 +17230,7 @@ mod tests {
                 }
             },
             || {
-                // a) Default plug => male pins (#16, 1.59mm)
+                // a) Default plug => male pins (#16, 1.60mm) + Collar + BootLip
                 let plug_def = build_vg95234_for_harness_end_ex(
                     "S1", 1, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 200.0],
                     false, "plug", "18", "auto", 10.0, 7, "auto", 0.0, 90.0, true, false,
@@ -17233,11 +17238,13 @@ mod tests {
                 assert_eq!(plug_def.conn_kind, "plug");
                 assert_eq!(plug_def.contact_gender, "pin");
                 assert_eq!(plug_def.contact_size, "16");
-                assert!((plug_def.pin_od_mm - 1.59).abs() < 1e-3);
+                assert!((plug_def.pin_od_mm - 1.60).abs() < 1e-3);
+                assert!(plug_def.all_bodies.iter().any(|b| b.contains("_Collar")));
+                assert!(plug_def.all_bodies.iter().any(|b| b.contains("_BootLip")));
                 assert!(plug_def.all_bodies.iter().any(|b| b.contains("_Pin1")));
-                assert!(pipe_diams.borrow().iter().any(|(b, d)| b.contains("S1_Pin1") && d.contains("1.59")));
+                assert!(pipe_diams.borrow().iter().any(|(b, d)| b.contains("S1_Pin1") && d.contains("1.6")));
 
-                // b) Default wall receptacle => female socket holes
+                // b) Default wall receptacle => female socket holes + BootLip
                 let recp_def = build_vg95234_for_harness_end_ex(
                     "S2", 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 200.0],
                     false, "receptacle_wall", "18", "auto", 10.0, 7, "auto", 0.0, 90.0, true, false,
@@ -17245,6 +17252,7 @@ mod tests {
                 assert_eq!(recp_def.conn_kind, "receptacle_wall");
                 assert_eq!(recp_def.contact_gender, "socket");
                 assert!(recp_def.all_bodies.iter().any(|b| b.contains("_Flange")));
+                assert!(recp_def.all_bodies.iter().any(|b| b.contains("_BootLip")));
                 assert!(recp_def.all_bodies.iter().any(|b| b.contains("_Socket1")));
                 assert!(!recp_def.all_bodies.iter().any(|b| b.contains("_Pin1")));
 
