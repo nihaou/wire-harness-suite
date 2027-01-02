@@ -169,7 +169,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.39.10");
+        assert_eq!(manifest["version"], "1.39.11");
         assert_eq!(manifest["min_host_version"], "0.80.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -18120,13 +18120,14 @@ mod tests {
                 assert!(g_err.is_err(), "same gender must fail");
                 assert!(format!("{:?}", g_err.unwrap_err()).contains("같은 암수"));
 
-                // Valid mate: H2_S (female) -> H1_S (male)
+                // Valid mate: H2_S (female) -> H1_S (male) with explicit auto_extend
                 let mate_r = execute_entry(
                     "mate-connectors",
                     &json!({
                         "plug_id": format!("{h2}_S"),
                         "receptacle_id": format!("{h1}_S"),
-                        "mate_gap_mm": 0.0
+                        "mate_gap_mm": 0.0,
+                        "bend_fix_mode": "auto_extend"
                     })
                     .to_string(),
                 )?;
@@ -18526,6 +18527,167 @@ mod tests {
         let sps = rec["spline_points"].as_array().unwrap();
         let max_z = sps.iter().map(|p| p[2].as_f64().unwrap_or(0.0)).fold(f64::NEG_INFINITY, f64::max);
         assert!(max_z > 15.0, "expected arch lift above colliding wire (start z=10.0), max_z={max_z}");
+    }
+
+    #[test]
+    fn test_v13911_ask_mode_and_move_whole_harness() {
+        let store: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({ "document": { "harnesses": {}, "connectors": {} } })));
+        let created: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let move_calls: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
+        let seq = Rc::new(RefCell::new(500u64));
+        let st_c = store.clone();
+        let cb_c = created.clone();
+        let mv_c = move_calls.clone();
+        let sq_c = seq.clone();
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or_else(|_| json!({}));
+                match cmd {
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    "document.inspect" => Ok(json!({ "bodies": cb_c.borrow().clone(), "timeline": [], "sketches": [] }).to_string()),
+                    "storage.get" => Ok(st_c.borrow().to_string()),
+                    "storage.patch" => {
+                        let mut d = st_c.borrow_mut();
+                        if let Some(patch) = v.get("patch").and_then(|x| x.as_object()) {
+                            for (section, val) in patch {
+                                if let Some(obj) = val.as_object() {
+                                    if d["document"].get(section).is_none() {
+                                        d["document"][section] = json!({});
+                                    }
+                                    for (k, entry) in obj {
+                                        if entry.is_null() {
+                                            if let Some(m) = d["document"][section].as_object_mut() { m.remove(k); }
+                                        } else {
+                                            d["document"][section][k] = entry.clone();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    "sketch.create" | "sketch.create3d" => {
+                        let id = { let mut n = sq_c.borrow_mut(); *n += 1; *n };
+                        Ok(json!({ "sketch": id, "name": v["name"] }).to_string())
+                    }
+                    "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.line3d" => Ok(json!({ "curves": ["w1"] }).to_string()),
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" => {
+                        let id = { let mut n = sq_c.borrow_mut(); *n += 1; *n };
+                        let bn = v["body_name"].as_str().unwrap_or("Body").to_string();
+                        cb_c.borrow_mut().push(bn.clone());
+                        Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
+                    }
+                    "solid.move" => {
+                        mv_c.borrow_mut().push(v.clone());
+                        Ok(json!({ "ok": true }).to_string())
+                    }
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                let r1 = execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [{ "kind": "point", "point": [-40.0, 0.0, 10.0] }, { "kind": "point", "point": [40.0, 0.0, 10.0] }],
+                        "terminal_finish": "conn_xt60",
+                        "terminal_end_finish": "conn_xt60",
+                        "start_conn_gender": "male",
+                        "end_conn_gender": "female",
+                        "strip_jacket": true,
+                        "twin_polarized_no_jacket": true,
+                        "obstacle_mode": "ignore_gravity",
+                        "wire_count": 2
+                    })
+                    .to_string(),
+                )?;
+                let r2 = execute_entry(
+                    "auto-spline-harness",
+                    &json!({
+                        "waypoints": [{ "kind": "point", "point": [-40.0, 50.0, 10.0] }, { "kind": "point", "point": [40.0, 50.0, 10.0] }],
+                        "terminal_finish": "conn_xt60",
+                        "terminal_end_finish": "conn_xt60",
+                        "start_conn_gender": "female",
+                        "end_conn_gender": "male",
+                        "strip_jacket": true,
+                        "twin_polarized_no_jacket": true,
+                        "obstacle_mode": "ignore_gravity",
+                        "wire_count": 2
+                    })
+                    .to_string(),
+                )?;
+                let h1 = serde_json::from_str::<Value>(&r1).unwrap()["harness_id"].as_str().unwrap().to_string();
+                let h2 = serde_json::from_str::<Value>(&r2).unwrap()["harness_id"].as_str().unwrap().to_string();
+
+                // 1) Default "ask" must pause when kink/stretch is predicted
+                let ask_err = execute_entry(
+                    "mate-connectors",
+                    &json!({
+                        "plug_id": format!("{h2}_S"),
+                        "receptacle_id": format!("{h1}_S"),
+                        "mate_gap_mm": 0.0
+                    })
+                    .to_string(),
+                );
+                assert!(ask_err.is_err(), "default ask mode must pause for confirmation on kink");
+                let msg = format!("{:?}", ask_err.unwrap_err());
+                assert!(msg.contains("결합 전 확인 필요"), "unexpected ask prompt: {msg}");
+
+                // 2) Opposite-end mated must block move_whole_harness
+                {
+                    let mut d = store.borrow_mut();
+                    d["document"]["connectors"][format!("{h2}_E")]["mated_to"] = json!("SOME_OTHER_PORT");
+                }
+                let blk_err = execute_entry(
+                    "mate-connectors",
+                    &json!({
+                        "plug_id": format!("{h2}_S"),
+                        "receptacle_id": format!("{h1}_S"),
+                        "bend_fix_mode": "move_whole_harness"
+                    })
+                    .to_string(),
+                );
+                assert!(blk_err.is_err(), "must block whole-harness move when other end is mated");
+                assert!(format!("{:?}", blk_err.unwrap_err()).contains("반대쪽 끝단"));
+                {
+                    let mut d = store.borrow_mut();
+                    d["document"]["connectors"][format!("{h2}_E")]["mated_to"] = Value::Null;
+                }
+
+                // 3) Valid move_whole_harness rigidly moves entire cable with 1 solid.move matrix call
+                let orig_len = store.borrow()["document"]["harnesses"][&h2]["measured_length_mm"].as_f64().unwrap();
+                let mr = execute_entry(
+                    "mate-connectors",
+                    &json!({
+                        "plug_id": format!("{h2}_S"),
+                        "receptacle_id": format!("{h1}_S"),
+                        "mate_gap_mm": 0.0,
+                        "bend_fix_mode": "move_whole_harness"
+                    })
+                    .to_string(),
+                )?;
+                Ok::<(String, String, f64, String), PluginError>((h1, h2, orig_len, mr))
+            },
+        );
+        let (h1, h2, orig_len, mr) = res.expect("move_whole_harness must succeed");
+        let out: Value = serde_json::from_str(&mr).unwrap();
+        assert_eq!(out["bend_fix_mode"], "move_whole_harness");
+        assert_eq!(out["rigid_moved"], true);
+        assert_eq!(out["reswept"], false);
+        assert_eq!(move_calls.borrow().len(), 1, "expected exactly 1 rigid solid.move call");
+        assert!(move_calls.borrow()[0].get("matrix").is_some(), "must pass 4x4 matrix");
+
+        let d = store.borrow();
+        let new_len = d["document"]["harnesses"][&h2]["measured_length_mm"].as_f64().unwrap();
+        assert!((new_len - orig_len).abs() < 1e-6, "length must remain unchanged!");
+        let h1_s = &d["document"]["connectors"][format!("{h1}_S")];
+        let h2_s = &d["document"]["connectors"][format!("{h2}_S")];
+        let rdir = h1_s["mate_anchor"]["dir_xyz"].as_array().unwrap();
+        let pdir = h2_s["mate_anchor"]["dir_xyz"].as_array().unwrap();
+        let dot_dir = rdir[0].as_f64().unwrap() * pdir[0].as_f64().unwrap()
+            + rdir[1].as_f64().unwrap() * pdir[1].as_f64().unwrap()
+            + rdir[2].as_f64().unwrap() * pdir[2].as_f64().unwrap();
+        assert!((dot_dir + 1.0).abs() < 1e-4, "expected 180° opposing dirs, dot={dot_dir}");
     }
 }
 #[cfg(test)]

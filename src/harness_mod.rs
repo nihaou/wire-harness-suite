@@ -5237,12 +5237,44 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                 let prot_w = if wpts.len() >= 10 { 3 } else if wpts.len() >= 6 { 2 } else { 1 };
                 sanitize_control_points_for_smlib_pipe(&mut wpts, wire_od * 0.5, prot_w, prot_w);
                 let sk_nm = format!("Harness3D_R{run_id}_{tag}_{suf}_Sk");
-                let sk_res = run_cmd("sketch.create3d", json!({ "name": sk_nm }))?;
+                let rollback_twin = |extra_sk: Option<&Value>, feats: &[u64], bodies: &[String]| {
+                    let mut del_f: Vec<u64> = feats.to_vec();
+                    if let Some(sk) = extra_sk.and_then(|v| v.as_u64()) {
+                        if !del_f.contains(&sk) {
+                            del_f.push(sk);
+                        }
+                    }
+                    if !del_f.is_empty() {
+                        let _ = run_cmd("timeline.delete", json!({ "features": del_f }));
+                    }
+                    if !bodies.is_empty() {
+                        let _ = run_cmd("solid.remove", json!({ "bodies": bodies }));
+                    }
+                };
+                let sk_res = match run_cmd("sketch.create3d", json!({ "name": sk_nm })) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        rollback_twin(None, &owned_features, &all_bodies);
+                        return Err(e);
+                    }
+                };
                 let mut sk_ref = extract_scalar_sketch_ref(&sk_res).unwrap_or_else(|| json!(sk_nm));
                 let wpts_j: Vec<Value> = wpts.iter().map(|q| json!([q[0], q[1], q[2]])).collect();
-                let sp_res = run_cmd("sketch.spline3d.control_point", json!({ "points": wpts_j }))?;
+                let sp_res = match run_cmd("sketch.spline3d.control_point", json!({ "points": wpts_j })) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        rollback_twin(Some(&sk_ref), &owned_features, &all_bodies);
+                        return Err(e);
+                    }
+                };
                 let curves = extract_created_curves_3d(&sp_res);
-                let fin_res = run_cmd("sketch.finish", json!({}))?;
+                let fin_res = match run_cmd("sketch.finish", json!({})) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        rollback_twin(Some(&sk_ref), &owned_features, &all_bodies);
+                        return Err(e);
+                    }
+                };
                 if sk_ref.is_string() {
                     if let Some(fid) = extract_scalar_sketch_ref(&fin_res).filter(|v| v.is_number()) {
                         sk_ref = fid;
@@ -5291,22 +5323,36 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                         }
                         sanitize_control_points_for_smlib_pipe(&mut wpts, wire_od * 0.5, prot_r, prot_r);
                         let sk_nm2 = format!("Harness3D_R{run_id}_{tag}_{suf}_FixSk");
-                        let sk_res2 = run_cmd("sketch.create3d", json!({ "name": sk_nm2 }))?;
+                        let sk_res2 = match run_cmd("sketch.create3d", json!({ "name": sk_nm2 })) {
+                            Ok(v) => v,
+                            Err(e2) => {
+                                rollback_twin(None, &owned_features, &all_bodies);
+                                return Err(e2);
+                            }
+                        };
                         let mut sk_ref2 = extract_scalar_sketch_ref(&sk_res2).unwrap_or_else(|| json!(sk_nm2));
                         let wpts_j2: Vec<Value> = wpts.iter().map(|q| json!([q[0], q[1], q[2]])).collect();
-                        let sp_res2 = run_cmd("sketch.spline3d.control_point", json!({ "points": wpts_j2 }))?;
+                        let sp_res2 = match run_cmd("sketch.spline3d.control_point", json!({ "points": wpts_j2 })) {
+                            Ok(v) => v,
+                            Err(e2) => {
+                                rollback_twin(Some(&sk_ref2), &owned_features, &all_bodies);
+                                return Err(e2);
+                            }
+                        };
                         let curves2 = extract_created_curves_3d(&sp_res2);
-                        let fin_res2 = run_cmd("sketch.finish", json!({}))?;
+                        let fin_res2 = match run_cmd("sketch.finish", json!({})) {
+                            Ok(v) => v,
+                            Err(e2) => {
+                                rollback_twin(Some(&sk_ref2), &owned_features, &all_bodies);
+                                return Err(e2);
+                            }
+                        };
                         if sk_ref2.is_string() {
                             if let Some(fid) = extract_scalar_sketch_ref(&fin_res2).filter(|v| v.is_number()) {
                                 sk_ref2 = fid;
                             }
                         }
-                        if let Some(sk_id) = sk_ref2.as_u64() {
-                            push_unique_u64(&mut owned_features, sk_id);
-                        }
-                        push_unique_val(&mut owned_sketches, &sk_ref2);
-                        run_cmd(
+                        let pipe2 = run_cmd(
                             "solid.pipe",
                             json!({
                                 "path_sketch": sk_ref2,
@@ -5316,9 +5362,25 @@ pub(crate) fn build_nonstripped_cable_with_terminals_kind(
                                 "body_name": bname,
                                 "name": format!("{bname} Pipe")
                             }),
-                        )?
+                        );
+                        match pipe2 {
+                            Ok(ok) => {
+                                if let Some(sk_id) = sk_ref2.as_u64() {
+                                    push_unique_u64(&mut owned_features, sk_id);
+                                }
+                                push_unique_val(&mut owned_sketches, &sk_ref2);
+                                ok
+                            }
+                            Err(e2) => {
+                                rollback_twin(Some(&sk_ref2), &owned_features, &all_bodies);
+                                return Err(e2);
+                            }
+                        }
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        rollback_twin(Some(&sk_ref), &owned_features, &all_bodies);
+                        return Err(e);
+                    }
                 };
                 if let Some(fid) = p_res.get("feature").and_then(|v| v.as_u64()) {
                     push_unique_u64(&mut owned_features, fid);
@@ -12722,6 +12784,117 @@ pub(crate) fn resolve_legacy_harness_port_from_body(body_name: &str) -> Option<(
         &port_id, &hid, is_start, fin, raw_g, ang, bodies, p_tip, t_out, Value::Null,
     );
     Some((port_id, port_rec))
+}
+
+/// 하네스의 저장된 실측 길이(mm)를 반환합니다.
+pub(crate) fn get_harness_measured_length(harness_id: &str) -> Option<f64> {
+    let hmap = load_harness_records();
+    hmap.get(harness_id)
+        .and_then(|r| r.get("measured_length_mm"))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.1)
+}
+
+/// 하네스 전체(본선·2선·슬리브·양단 커넥터·클램프)를 원본 형상·길이 변형 없이 강체 변환(`p' = target + R*(p - pivot)`)합니다.
+pub(crate) fn rigid_transform_harness(
+    harness_id: &str,
+    r: [[f64; 3]; 3],
+    pivot: [f64; 3],
+    target: [f64; 3],
+) -> Result<usize, PluginError> {
+    let hmap = load_harness_records();
+    let old_rec = hmap
+        .get(harness_id)
+        .ok_or_else(|| invalid_input("harness_id", format!("하네스 레코드를 찾을 수 없습니다: {harness_id}")))?;
+    let bodies: Vec<String> = old_rec
+        .get("all_bodies")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    if bodies.is_empty() {
+        return Err(invalid_input("harness_id", format!("이동할 하네스 바디가 없습니다: {harness_id}")));
+    }
+
+    let mut mat = Vec::with_capacity(16);
+    for row in 0..3 {
+        let rp = r[row][0] * pivot[0] + r[row][1] * pivot[1] + r[row][2] * pivot[2];
+        mat.push(r[row][0]);
+        mat.push(r[row][1]);
+        mat.push(r[row][2]);
+        mat.push(target[row] - rp);
+    }
+    mat.extend_from_slice(&[0.0, 0.0, 0.0, 1.0]);
+    run_cmd("solid.move", json!({ "bodies": bodies, "matrix": mat }))?;
+
+    let xf_pt = |p: [f64; 3]| -> [f64; 3] {
+        let d = [p[0] - pivot[0], p[1] - pivot[1], p[2] - pivot[2]];
+        [
+            target[0] + r[0][0] * d[0] + r[0][1] * d[1] + r[0][2] * d[2],
+            target[1] + r[1][0] * d[0] + r[1][1] * d[1] + r[1][2] * d[2],
+            target[2] + r[2][0] * d[0] + r[2][1] * d[1] + r[2][2] * d[2],
+        ]
+    };
+    let xf_dir = |v: [f64; 3]| -> [f64; 3] {
+        vec_norm([
+            r[0][0] * v[0] + r[0][1] * v[1] + r[0][2] * v[2],
+            r[1][0] * v[0] + r[1][1] * v[1] + r[1][2] * v[2],
+            r[2][0] * v[0] + r[2][1] * v[1] + r[2][2] * v[2],
+        ])
+        .unwrap_or(v)
+    };
+
+    let mut rec = old_rec.clone();
+    for key in [
+        "base_waypoints",
+        "raw_guide_waypoints",
+        "spline_points",
+        "cable_points",
+        "centerline_pts",
+        "waypoints",
+        "points",
+    ] {
+        if let Some(arr) = rec.get(key).and_then(|v| v.as_array()).cloned() {
+            let new_arr: Vec<Value> = arr
+                .into_iter()
+                .map(|item| {
+                    if let Some(p) = parse_vec3(&item) {
+                        json!(xf_pt(p))
+                    } else if let Some(p) = item.get("point").and_then(parse_vec3) {
+                        let mut obj = item.clone();
+                        obj["point"] = json!(xf_pt(p));
+                        obj
+                    } else {
+                        item
+                    }
+                })
+                .collect();
+            rec[key] = json!(new_arr);
+        }
+    }
+    for pk in ["start_mount_point", "end_mount_point"] {
+        if let Some(p) = rec.get(pk).and_then(parse_vec3) {
+            rec[pk] = json!(xf_pt(p));
+        }
+    }
+    for dk in ["start_exit_dir", "end_exit_dir", "start_face_normal", "end_face_normal"] {
+        if let Some(v) = rec.get(dk).and_then(parse_vec3) {
+            rec[dk] = json!(xf_dir(v));
+        }
+    }
+    // 양단 극성/넓이축(x_axis)도 회전 행렬 R을 통과시켜 회전각 동기화
+    for (is_s, ang_key) in [(true, "start_term_angle_deg"), (false, "end_term_angle_deg")] {
+        if let Some((_, old_t_out)) = extract_harness_end_pose(old_rec, is_s) {
+            let old_ang = old_rec.get(ang_key).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let old_x = crate::strip_engine::xt_wide_axis_deg(old_t_out, old_ang);
+            let new_t_out = xf_dir(old_t_out);
+            let new_x = xf_dir(old_x);
+            let new_ang = crate::strip_engine::solve_xt_wide_angle_deg(new_t_out, new_x);
+            rec[ang_key] = json!(new_ang);
+        }
+    }
+
+    save_harness_record_checked(harness_id, rec, false)?;
+    Ok(bodies.len())
 }
 
 /// 하네스의 반대쪽(이동하지 않는) 끝단 좌표·방향·권장 굽힘 반경(`req_r_mm`)·이동단/고정단 후단 길이(`rear_mm`, `fixed_rear_mm`)·원본 경유점을 반환합니다.

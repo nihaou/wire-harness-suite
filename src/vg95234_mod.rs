@@ -76,7 +76,7 @@ struct MateParams {
 }
 
 fn default_bend_fix_mode() -> String {
-    "auto_extend".to_string()
+    "ask".to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -497,8 +497,32 @@ pub(crate) fn update_vg95234_dialog_fields(
             }
             let mut ids: Vec<String> = ports.keys().cloned().collect();
             ids.sort();
-            let summary = match (p_id, r_id) {
-                (Some(p), Some(r)) => format!("결합 준비: {p} → {r}"),
+            let summary = match (p_id.as_deref(), r_id.as_deref()) {
+                (Some(pid), Some(rid)) => {
+                    if pid == rid {
+                        "✕ 같은 커넥터끼리는 결합할 수 없습니다.".to_string()
+                    } else if let (Some(prec), Some(rrec)) = (ports.get(pid), ports.get(rid)) {
+                        let pf = normalize_conn_family(prec);
+                        let rf = normalize_conn_family(rrec);
+                        let pg = normalize_conn_gender(prec, &pf);
+                        let rg = normalize_conn_gender(rrec, &rf);
+                        if !pf.is_empty() && !rf.is_empty() && pf != rf {
+                            format!("✕ 규격 불일치: {pf} ↔ {rf}")
+                        } else if pg != "hermaphroditic" && rg != "hermaphroditic" && pg == rg {
+                            format!("✕ 같은 암수({})끼리 결합 불가", gender_label_kr(pg))
+                        } else {
+                            let mate_gap = vals.get("mate_gap_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                            let diag = diagnose_mate_adjustment(prec, rrec, mate_gap);
+                            if diag.needs_action {
+                                format!("⚠ {pid}→{rid}: {} | [변형/연장 처리 방식]을 선택하세요", diag.reason)
+                            } else {
+                                format!("✓ 결합 준비: {pid} → {rid} (원본 유지 바로 결합 가능)")
+                            }
+                        }
+                    } else {
+                        format!("결합 준비: {pid} → {rid}")
+                    }
+                }
                 _ if ids.is_empty() => "등록된 커넥터 포트가 없습니다. 먼저 '커넥터 포트 등록'을 실행해 주세요.".to_string(),
                 _ => format!("뷰포트에서 플러그·리셉터클을 클릭하세요 | 등록됨 ({}개): {}", ids.len(), ids.join(", ")),
             };
@@ -1038,6 +1062,38 @@ fn v_len(a: [f64; 3]) -> f64 {
     v_dot(a, a).sqrt()
 }
 
+/// 이동·회전 후 새 끝단(`new_p_tip`, `exit_dir`)과 고정 끝단(`fixed_end_pt`, `fixed_exit_dir`) 사이에
+/// 이전 위치 잔여 경유점(고스트 포인트) 없이 매끄러운 직접 브리지 제어점을 생성합니다 (`move_receptacle`, `keep_fixed` 공용).
+fn build_clean_smooth_bridge_waypoints(
+    is_start: bool,
+    new_p_tip: [f64; 3],
+    exit_dir: [f64; 3],
+    fixed_end_pt: [f64; 3],
+    fixed_exit_dir: [f64; 3],
+    rear_mm: f64,
+    fixed_rear_mm: f64,
+    req_r_mm: f64,
+) -> Vec<[f64; 3]> {
+    let u_exit = vec_norm(exit_dir);
+    let u_fexit = vec_norm(fixed_exit_dir);
+    let r = req_r_mm.max(10.0) + 3.0;
+    let lead_out = (rear_mm + 3.0).max(10.0);
+    let f_lead_out = (fixed_rear_mm + 3.0).max(10.0);
+    let p_mid = v_add(new_p_tip, v_scale(u_exit, lead_out * 0.55));
+    let p1 = v_add(new_p_tip, v_scale(u_exit, lead_out));
+    let pf_mid = v_add(fixed_end_pt, v_scale(u_fexit, f_lead_out * 0.55));
+    let pf1 = v_add(fixed_end_pt, v_scale(u_fexit, f_lead_out));
+    let d = v_len(v_sub(pf1, p1));
+    let arm = (d * 0.28).clamp(r * 0.70, 26.0);
+    let c1 = v_add(p1, v_scale(u_exit, arm));
+    let c2 = v_add(pf1, v_scale(u_fexit, arm));
+    let mut seq = vec![new_p_tip, p_mid, p1, c1, c2, pf1, pf_mid, fixed_end_pt];
+    if !is_start {
+        seq.reverse();
+    }
+    seq
+}
+
 /// 결합 시 배선이 급꺾이거나 곡률반경(`req_r_mm`)을 위반하는지 평가하고,
 /// 위반 시 **양쪽 커넥터 부트 끝 직선 탈출(`rear_mm + 3mm`)**과 자연스러운 `R_min` 루프 제어점을 생성합니다.
 fn plan_smooth_mate_loop(
@@ -1100,6 +1156,67 @@ fn plan_smooth_mate_loop(
         seq.reverse();
     }
     (turn_deg, true, Some(seq))
+}
+
+struct MateDiagnosis {
+    needs_action: bool,
+    stretch: bool,
+    reason: String,
+}
+
+fn diagnose_mate_adjustment(plug: &Value, recp: &Value, mate_gap_mm: f64) -> MateDiagnosis {
+    let plug_family = normalize_conn_family(plug);
+    let (plug_front_mm, plug_rear_mm) = crate::specs::builtin_connector_profile_mm(&plug_family);
+    let recp_mate = parse_vec3(recp.get("mate_anchor").and_then(|a| a.get("xyz_mm"))).unwrap_or([0.0, 0.0, 0.0]);
+    let recp_dir = vec_norm(parse_vec3(recp.get("mate_anchor").and_then(|a| a.get("dir_xyz"))).unwrap_or([0.0, 0.0, 1.0]));
+    let plug_ins = plug.get("insert_depth_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let recp_ins = recp.get("insert_depth_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let seat_depth = plug_ins.min(recp_ins).max(0.0);
+    let eff_gap = mate_gap_mm - seat_depth;
+    let init_plug_dir = v_scale(recp_dir, -1.0);
+    let init_target = v_add(recp_mate, v_scale(recp_dir, eff_gap));
+    let init_p_tip = v_sub(init_target, v_scale(init_plug_dir, plug_front_mm));
+
+    let harness_ref = plug
+        .get("harness_id")
+        .and_then(|v| v.as_str())
+        .zip(plug.get("harness_end").and_then(|v| v.as_str()));
+    let Some((hid, hend)) = harness_ref else {
+        return MateDiagnosis { needs_action: false, stretch: false, reason: String::new() };
+    };
+    let is_s = hend == "start";
+    let Some((plug_fixed, plug_fixed_t_out, req_r, rear_mm, fixed_rear_mm, _)) =
+        crate::harness_mod::get_harness_bend_context(hid, is_s)
+    else {
+        return MateDiagnosis { needs_action: false, stretch: false, reason: String::new() };
+    };
+    let fixed_exit = v_scale(plug_fixed_t_out, -1.0);
+    let (turn_deg, kink, _) = plan_smooth_mate_loop(
+        is_s,
+        init_p_tip,
+        recp_dir,
+        plug_fixed,
+        fixed_exit,
+        rear_mm.max(plug_rear_mm),
+        fixed_rear_mm,
+        req_r,
+    );
+    let dist_to_fixed = v_len(v_sub(plug_fixed, init_p_tip));
+    let orig_len = crate::harness_mod::get_harness_measured_length(hid).unwrap_or(0.0);
+    let stretch = orig_len > 1.0 && dist_to_fixed > orig_len * 1.02;
+
+    let mut parts: Vec<String> = Vec::new();
+    if stretch {
+        parts.push(format!("선 길이 부족(필요 {dist_to_fixed:.0}mm > 현재 {orig_len:.0}mm)"));
+    }
+    if kink {
+        parts.push(format!("급꺾임·R_min 위반 예상({turn_deg:.0}°)"));
+    }
+    MateDiagnosis {
+        needs_action: stretch || kink,
+        stretch,
+        reason: parts.join(", "),
+    }
 }
 
 fn mate_connectors(p: &MateParams) -> Result<String, PluginError> {
@@ -1195,9 +1312,96 @@ fn mate_connectors(p: &MateParams) -> Result<String, PluginError> {
     };
 
     let bend_mode = match p.bend_fix_mode.trim() {
-        "move_receptacle" | "keep_fixed" => p.bend_fix_mode.trim(),
-        _ => "auto_extend",
+        "move_whole_harness" | "auto_extend" | "move_receptacle" | "keep_fixed" => p.bend_fix_mode.trim(),
+        _ => "ask",
     };
+
+    // 사전 확인(ask) 모드: 선 길이 부족 또는 급꺾임 예상 시 실행을 잠시 보류하고 사용자가 직접 방향을 고르게 안내!
+    let diag = diagnose_mate_adjustment(&plug, &recp, p.mate_gap_mm);
+    if bend_mode == "ask" && diag.needs_action {
+        return Err(invalid_input(
+            "bend_fix_mode",
+            format!(
+                "결합 전 확인 필요: {}.\n아래 [변형/연장 처리 방식]에서 원하는 방향을 선택한 뒤 다시 '커넥터 결합'을 눌러 주세요.\n① 이동하는 케이블 전체 이동·회전 (형상·길이 보존)\n② 선 길이 자동 연장 (R_min 루프)\n③ 고정 커넥터 최소 이동·회전 (최대 30mm)\n④ 위치 고정 유지 (경고만 표시)",
+                diag.reason
+            ),
+        ));
+    }
+
+    // ① 이동하는 케이블 전체 강체 이동·회전 (원본 길이·곡선 형상 0.0mm 변형!)
+    if bend_mode == "move_whole_harness" {
+        let new_plug_dir = v_scale(recp_dir, -1.0);
+        let target = v_add(recp_mate, v_scale(recp_dir, eff_gap));
+        let delta = v_sub(target, plug_mate);
+        let plug_angle = plug.get("term_angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let plug_x = parse_vec3(plug.get("x_axis"))
+            .unwrap_or_else(|| crate::strip_engine::xt_wide_axis_deg(plug_dir, plug_angle));
+        let aligned_angle_deg = crate::strip_engine::solve_xt_wide_angle_deg(new_plug_dir, recp_x);
+        let target_x = crate::strip_engine::xt_wide_axis_deg(new_plug_dir, aligned_angle_deg);
+        let r = align_frame_matrix_3x3(plug_dir, plug_x, new_plug_dir, target_x);
+
+        let mut rigid_moved = false;
+        let mut moved_count = 0usize;
+        if let Some((hid, hend)) = harness_ref {
+            // 반대쪽 끝단이 이미 다른 커넥터에 결합되어 있으면 안전하게 차단!
+            let other_id = format!("{hid}_{}", if hend == "start" { "E" } else { "S" });
+            if let Some(other_mate) = ports.get(&other_id).and_then(|o| o.get("mated_to")).and_then(|v| v.as_str()) {
+                return Err(invalid_input(
+                    "bend_fix_mode",
+                    format!(
+                        "반대쪽 끝단({other_id})이 이미 {other_mate}에 결합되어 있어 케이블 전체를 이동할 수 없습니다. 다른 방식을 선택하거나 먼저 반대쪽을 분리해 주세요."
+                    ),
+                ));
+            }
+            if !is_preview_mode() {
+                moved_count = crate::harness_mod::rigid_transform_harness(hid, r, plug_mate, target)?;
+                rigid_moved = true;
+            }
+        }
+        if !rigid_moved {
+            let m = rigid_matrix_4x4(r, plug_mate, target);
+            run_cmd("solid.move", json!({ "bodies": plug_bodies, "matrix": m }))?;
+            moved_count = plug_bodies.len();
+            rigid_moved = true;
+        }
+        if !is_preview_mode() {
+            let mut updated = load_ports().get(&plug_id).cloned().unwrap_or_else(|| plug.clone());
+            if harness_ref.is_none() {
+                updated["mate_anchor"]["xyz_mm"] = json!(target);
+                updated["mate_anchor"]["dir_xyz"] = json!(new_plug_dir);
+                updated["cable_port"]["dir_xyz"] = json!(recp_dir);
+                updated["x_axis"] = json!(target_x);
+                updated["term_angle_deg"] = json!(aligned_angle_deg);
+            }
+            updated["mated_to"] = json!(recp_id);
+            save_port(&plug_id, updated);
+
+            let mut updated_recp = recp.clone();
+            updated_recp["mated_to"] = json!(plug_id);
+            save_port(&recp_id, updated_recp);
+        }
+        log_msg(
+            Level::Info,
+            &format!(
+                "[VG95234] 전체 강체 결합 완료: {plug_id} -> {recp_id} (바디={moved_count}개, 삽입={seat_depth:.1}mm, 회전={aligned_angle_deg:.1}°)"
+            ),
+        );
+        return Ok(json!({
+            "status": "ok",
+            "plug_id": plug_id,
+            "receptacle_id": recp_id,
+            "delta_mm": delta,
+            "seat_depth_mm": seat_depth,
+            "aligned_dir": new_plug_dir,
+            "aligned_angle_deg": aligned_angle_deg,
+            "bend_fix_mode": "move_whole_harness",
+            "bend_adjusted": true,
+            "rigid_moved": rigid_moved,
+            "moved_bodies_count": moved_count,
+            "reswept": false
+        })
+        .to_string());
+    }
 
     // ② 고정 커넥터 최소 이동·회전 (1차: 제자리 회전만 시도, 부족할 때만 최대 30mm 직선 이동)
     let mut recp_moved_mm = 0.0_f64;
@@ -1205,12 +1409,19 @@ fn mate_connectors(p: &MateParams) -> Result<String, PluginError> {
     let mut bend_adjusted = false;
     if bend_mode == "move_receptacle" && init_turn.1 {
         if let Some((plug_fixed, _, req_r, _, _, _)) = plug_ctx.as_ref() {
-            let mut desired_dir = vec_norm(v_sub(*plug_fixed, recp_mate));
+            let v_p = vec_norm(v_sub(*plug_fixed, recp_mate));
+            let mut desired_dir = v_p;
             if let Some((recp_fixed, _, _, _, _, _)) = recp_ctx.as_ref() {
-                // 두 하네스 반대쪽 끝단 사이 축으로 정렬해 양쪽 모두 급꺾임 최소화
-                let bridge = v_sub(*plug_fixed, *recp_fixed);
-                if v_len(bridge) > 1e-3 {
-                    desired_dir = vec_norm(bridge);
+                // 두 고정단 방향의 이등분선으로 정렬해 양쪽 하네스 모두 최대 꺾임각을 최소화!
+                let v_r = vec_norm(v_sub(recp_mate, *recp_fixed));
+                let bis = v_add(v_p, v_r);
+                if v_len(bis) > 0.15 {
+                    desired_dir = vec_norm(bis);
+                } else {
+                    let bridge = v_sub(*plug_fixed, *recp_fixed);
+                    if v_len(bridge) > 1e-3 {
+                        desired_dir = vec_norm(bridge);
+                    }
                 }
             }
             let cos_rot = v_dot(recp_dir, desired_dir).clamp(-1.0, 1.0);
@@ -1235,18 +1446,30 @@ fn mate_connectors(p: &MateParams) -> Result<String, PluginError> {
             let mut recp_reswept = false;
             if !is_preview_mode() {
                 if let Some((rhid, rhend)) = recp_harness_ref.as_ref() {
-                    if crate::harness_mod::resweep_harness_endpoint_to_pose(
+                    let r_is_s = rhend.as_str() == "start";
+                    let r_bridge = recp_ctx.as_ref().map(|(rfixed, rfixed_t_out, r_req_r, r_rear, r_fixed_rear, _)| {
+                        let r_exit = v_scale(desired_dir, -1.0);
+                        let r_fixed_exit = v_scale(*rfixed_t_out, -1.0);
+                        build_clean_smooth_bridge_waypoints(
+                            r_is_s,
+                            new_recp_p_tip,
+                            r_exit,
+                            *rfixed,
+                            r_fixed_exit,
+                            *r_rear,
+                            *r_fixed_rear,
+                            *r_req_r,
+                        )
+                    });
+                    crate::harness_mod::resweep_harness_endpoint_to_pose(
                         rhid.as_str(),
-                        rhend.as_str() == "start",
+                        r_is_s,
                         new_recp_p_tip,
                         desired_dir,
                         Some(new_recp_ang),
-                        None,
-                    )
-                    .is_ok()
-                    {
-                        recp_reswept = true;
-                    }
+                        r_bridge,
+                    )?;
+                    recp_reswept = true;
                 }
             }
             if !recp_reswept && !is_preview_mode() {
@@ -1297,21 +1520,50 @@ fn mate_connectors(p: &MateParams) -> Result<String, PluginError> {
             *fixed_rear_mm,
             *req_r,
         );
-        if needs_fix {
+        if needs_fix || diag.stretch || bend_mode == "move_receptacle" || bend_mode == "keep_fixed" {
             match bend_mode {
-                "auto_extend" => {
-                    override_loop = loop_opt;
-                    bend_adjusted = override_loop.is_some();
-                    log_msg(
-                        Level::Info,
-                        &format!("[Mate] 급꺾임({turn_deg:.0}°) 감지 → 곡률반경(R≈{req_r:.1}mm) 유지 루프로 선 길이를 자동 연장했습니다."),
-                    );
+                "auto_extend" | "ask" => {
+                    if needs_fix || diag.stretch {
+                        override_loop = loop_opt;
+                        bend_adjusted = override_loop.is_some();
+                        log_msg(
+                            Level::Info,
+                            &format!("[Mate] 급꺾임({turn_deg:.0}°) 감지 → 곡률반경(R≈{req_r:.1}mm) 유지 루프로 선 길이를 자동 연장했습니다."),
+                        );
+                    }
+                }
+                "move_receptacle" => {
+                    // 회전·이동된 리셉터클과 플러그 고정단 사이에 이전 위치 잔여 경유점 없이 매끄러운 직접 브리지 생성!
+                    override_loop = Some(build_clean_smooth_bridge_waypoints(
+                        is_s,
+                        new_p_tip,
+                        recp_dir,
+                        *plug_fixed,
+                        fixed_exit,
+                        rear_mm.max(plug_rear_mm),
+                        *fixed_rear_mm,
+                        *req_r,
+                    ));
+                    bend_adjusted = true;
                 }
                 "keep_fixed" => {
-                    log_msg(
-                        Level::Warn,
-                        &format!("[Mate] 주의: 결합 후 부트 끝 꺾임({turn_deg:.0}°)이 큽니다(권장 R≥{req_r:.1}mm). '선 길이 자동 연장' 또는 '고정 커넥터 최소 이동·회전'을 권장합니다."),
-                    );
+                    // 이전 위치 잔여 경유점(고스트 포인트) 제거 후 양단 부트 축을 지키는 직접 브리지 생성!
+                    override_loop = Some(build_clean_smooth_bridge_waypoints(
+                        is_s,
+                        new_p_tip,
+                        recp_dir,
+                        *plug_fixed,
+                        fixed_exit,
+                        rear_mm.max(plug_rear_mm),
+                        *fixed_rear_mm,
+                        *req_r,
+                    ));
+                    if needs_fix {
+                        log_msg(
+                            Level::Warn,
+                            &format!("[Mate] 주의: 결합 후 부트 끝 꺾임({turn_deg:.0}°)이 큽니다(권장 R≥{req_r:.1}mm). '선 길이 자동 연장' 또는 '고정 커넥터 최소 이동·회전'을 권장합니다."),
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -1321,18 +1573,15 @@ fn mate_connectors(p: &MateParams) -> Result<String, PluginError> {
     let mut reswept = false;
     if !is_preview_mode() {
         if let Some((hid, hend)) = harness_ref {
-            if crate::harness_mod::resweep_harness_endpoint_to_pose(
+            crate::harness_mod::resweep_harness_endpoint_to_pose(
                 hid,
                 hend == "start",
                 new_p_tip,
                 new_plug_dir,
                 Some(aligned_angle_deg),
                 override_loop,
-            )
-            .is_ok()
-            {
-                reswept = true;
-            }
+            )?;
+            reswept = true;
         }
     }
     if !reswept {
