@@ -354,6 +354,10 @@ struct AutoSplineParams {
     end_term_offset_mm: f64,
     #[serde(default = "default_vg_plug")]
     vg_conn_kind: String,
+    #[serde(default)]
+    start_vg_conn_kind: String,
+    #[serde(default)]
+    end_vg_conn_kind: String,
     #[serde(default = "default_auto")]
     vg_shell_size: String,
     #[serde(default = "default_per_core")]
@@ -560,6 +564,10 @@ struct EditHarnessParams {
     auto_bend_radius: bool,
     #[serde(default = "default_auto")]
     vg_conn_kind: String,
+    #[serde(default = "default_auto")]
+    start_vg_conn_kind: String,
+    #[serde(default = "default_auto")]
+    end_vg_conn_kind: String,
     #[serde(default = "default_auto")]
     vg_shell_size: String,
 }
@@ -8925,9 +8933,14 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
     } else {
         p.end_term_angle_deg
     };
-    // v1.36.0: 하우징 구성(`vg_conn_kind`)과 내부 접점(`start_conn_gender`/`end_conn_gender`) 완전 분리!
-    let eff_vg_kind_s = p.vg_conn_kind.as_str();
-    let eff_vg_kind_e = p.vg_conn_kind.as_str();
+    // v1.36.0 / v1.37.0: 시작/끝 하우징 구성(`start_vg_conn_kind`/`end_vg_conn_kind`, 구 `vg_conn_kind` 폴백)과
+    // 내부 접점(`start_conn_gender`/`end_conn_gender`) 완전 분리!
+    let eff_vg_kind_s = normalize_vg_kind(&p.start_vg_conn_kind)
+        .or_else(|| normalize_vg_kind(&p.vg_conn_kind))
+        .unwrap_or("plug");
+    let eff_vg_kind_e = normalize_vg_kind(&p.end_vg_conn_kind)
+        .or_else(|| normalize_vg_kind(&p.vg_conn_kind))
+        .unwrap_or("plug");
     let start_mount = if start_fanout_targets.is_empty() {
         resolve_end_termination_mount(
             "S",
@@ -10336,7 +10349,9 @@ fn auto_spline_harness(p: &AutoSplineParams) -> Result<String, PluginError> {
             "vg95234_end_contact": end_mount.vg_out.as_ref().map(|v| v.contact_gender),
             "vg95234_start_contact_size": start_mount.vg_out.as_ref().map(|v| v.contact_size),
             "vg95234_end_contact_size": end_mount.vg_out.as_ref().map(|v| v.contact_size),
-            "vg_conn_kind": p.vg_conn_kind,
+            "vg_conn_kind": eff_vg_kind_s,
+            "start_vg_conn_kind": eff_vg_kind_s,
+            "end_vg_conn_kind": eff_vg_kind_e,
             "vg_shell_size": p.vg_shell_size,
             "mil_start_part": mil_s_part_auto,
             "mil_end_part": mil_e_part_auto,
@@ -12757,6 +12772,15 @@ pub(crate) fn sanitize_dialog_text(s: &str, max_chars: usize) -> String {
     }
 }
 
+pub(crate) fn normalize_vg_kind(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "plug" => Some("plug"),
+        "receptacle_wall" | "receptacle" => Some("receptacle_wall"),
+        "mated_pair" => Some("mated_pair"),
+        _ => None,
+    }
+}
+
 pub(crate) fn infer_saved_vg_conn_kind(rec: &Value) -> &'static str {
     if let Some(k) = rec
         .get("vg_conn_kind")
@@ -13247,30 +13271,51 @@ pub(crate) fn update_harness_dialog_fields(
                 e_gender_hk,
             );
             let vg_desc_hk = if is_vg95234_finish(s_fin_hk) || is_vg95234_finish(eff_e_fin_hk) {
-                let kind_hk = vals.get("vg_conn_kind").and_then(|v| v.as_str()).unwrap_or("plug");
-                let kind_lbl = match kind_hk {
+                let fallback_k = vals.get("vg_conn_kind").and_then(|v| v.as_str()).unwrap_or("plug");
+                let sk_hk = vals
+                    .get("start_vg_conn_kind")
+                    .and_then(|v| v.as_str())
+                    .and_then(normalize_vg_kind)
+                    .unwrap_or_else(|| normalize_vg_kind(fallback_k).unwrap_or("plug"));
+                let ek_hk = vals
+                    .get("end_vg_conn_kind")
+                    .and_then(|v| v.as_str())
+                    .and_then(normalize_vg_kind)
+                    .unwrap_or_else(|| normalize_vg_kind(fallback_k).unwrap_or("plug"));
+                let kind_lbl = |k: &str| match k {
                     "receptacle_wall" | "receptacle" => "리셉터클",
                     "mated_pair" => "결합세트",
                     _ => "플러그",
                 };
-                let cg_lbl = |g: &str| {
-                    if kind_hk == "mated_pair" {
+                let cg_lbl = |k: &str, g: &str| {
+                    if k == "mated_pair" {
                         if resolve_vg95234_is_male_pins("plug", g) {
                             "P수핀/J암소켓"
                         } else {
                             "P암소켓/J수핀"
                         }
-                    } else if resolve_vg95234_is_male_pins(kind_hk, g) {
+                    } else if resolve_vg95234_is_male_pins(k, g) {
                         "수핀P"
                     } else {
                         "암소켓S"
                     }
                 };
-                if is_vg95234_finish(s_fin_hk) && is_vg95234_finish(eff_e_fin_hk) && s_gender_hk != e_gender_hk {
-                    format!(" | VG {kind_lbl}(S:{} / E:{})", cg_lbl(s_gender_hk), cg_lbl(e_gender_hk))
+                if is_vg95234_finish(s_fin_hk) && is_vg95234_finish(eff_e_fin_hk) {
+                    if sk_hk == ek_hk && s_gender_hk == e_gender_hk {
+                        format!(" | VG {}({})", kind_lbl(sk_hk), cg_lbl(sk_hk, s_gender_hk))
+                    } else {
+                        format!(
+                            " | VG S:{}({}) / E:{}({})",
+                            kind_lbl(sk_hk),
+                            cg_lbl(sk_hk, s_gender_hk),
+                            kind_lbl(ek_hk),
+                            cg_lbl(ek_hk, e_gender_hk)
+                        )
+                    }
+                } else if is_vg95234_finish(s_fin_hk) {
+                    format!(" | VG {}({})", kind_lbl(sk_hk), cg_lbl(sk_hk, s_gender_hk))
                 } else {
-                    let g = if is_vg95234_finish(s_fin_hk) { s_gender_hk } else { e_gender_hk };
-                    format!(" | VG {kind_lbl}({})", cg_lbl(g))
+                    format!(" | VG {}({})", kind_lbl(ek_hk), cg_lbl(ek_hk, e_gender_hk))
                 }
             } else {
                 String::new()
@@ -13598,7 +13643,20 @@ pub(crate) fn update_harness_dialog_fields(
                 set_saved(&mut patch, "custom_name", json!(dn));
             }
             let saved_vg_kind = infer_saved_vg_conn_kind(&rec);
-            set_saved(&mut patch, "vg_conn_kind", json!(saved_vg_kind));
+            let saved_s_vg_kind = rec
+                .get("start_vg_conn_kind")
+                .or_else(|| rec.get("vg95234_start_kind"))
+                .and_then(|v| v.as_str())
+                .and_then(normalize_vg_kind)
+                .unwrap_or(saved_vg_kind);
+            let saved_e_vg_kind = rec
+                .get("end_vg_conn_kind")
+                .or_else(|| rec.get("vg95234_end_kind"))
+                .and_then(|v| v.as_str())
+                .and_then(normalize_vg_kind)
+                .unwrap_or(saved_vg_kind);
+            set_saved(&mut patch, "start_vg_conn_kind", json!(saved_s_vg_kind));
+            set_saved(&mut patch, "end_vg_conn_kind", json!(saved_e_vg_kind));
             if let Some(sh) = rec
                 .get("vg_shell_size")
                 .or_else(|| rec.get("vg95234_start_shell"))
@@ -15034,14 +15092,25 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     let old_s_gender = old_rec.get("start_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
     let old_e_gender = old_rec.get("end_conn_gender").and_then(|v| v.as_str()).unwrap_or("auto");
     let old_vg_kind = infer_saved_vg_conn_kind(&old_rec);
-    let old_s_kind = old_rec.get("vg95234_start_kind").and_then(|v| v.as_str()).unwrap_or(old_vg_kind);
-    let old_e_kind = old_rec.get("vg95234_end_kind").and_then(|v| v.as_str()).unwrap_or(old_vg_kind);
-    let eff_vg_kind_edit = match p.vg_conn_kind.trim() {
-        "plug" => "plug",
-        "receptacle_wall" | "receptacle" => "receptacle_wall",
-        "mated_pair" => "mated_pair",
-        _ => old_vg_kind,
-    };
+    let old_s_kind = old_rec
+        .get("vg95234_start_kind")
+        .or_else(|| old_rec.get("start_vg_conn_kind"))
+        .and_then(|v| v.as_str())
+        .and_then(normalize_vg_kind)
+        .unwrap_or(old_vg_kind);
+    let old_e_kind = old_rec
+        .get("vg95234_end_kind")
+        .or_else(|| old_rec.get("end_vg_conn_kind"))
+        .and_then(|v| v.as_str())
+        .and_then(normalize_vg_kind)
+        .unwrap_or(old_vg_kind);
+    let eff_vg_kind_fallback = normalize_vg_kind(&p.vg_conn_kind).unwrap_or(old_vg_kind);
+    let eff_vg_kind_s_edit = normalize_vg_kind(&p.start_vg_conn_kind)
+        .or_else(|| normalize_vg_kind(&p.vg_conn_kind))
+        .unwrap_or(old_s_kind);
+    let eff_vg_kind_e_edit = normalize_vg_kind(&p.end_vg_conn_kind)
+        .or_else(|| normalize_vg_kind(&p.vg_conn_kind))
+        .unwrap_or(old_e_kind);
     let old_vg_shell_cfg = old_rec.get("vg_shell_size").and_then(|v| v.as_str()).unwrap_or("auto");
     let old_s_shell = old_rec.get("vg95234_start_shell").and_then(|v| v.as_str()).unwrap_or("auto");
     let old_e_shell = old_rec.get("vg95234_end_shell").and_then(|v| v.as_str()).unwrap_or("auto");
@@ -15067,7 +15136,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         && (old_s_fin_raw != p.terminal_finish
             || old_s_orient != p.start_term_orient
             || old_s_gender != p.start_conn_gender
-            || old_s_kind != eff_vg_kind_edit
+            || old_s_kind != eff_vg_kind_s_edit
             || shell_changed_s
             || (eff_s_angle_deg - old_s_angle_deg).abs() > 0.1
             || rel_s_deg.abs() > 0.1
@@ -15076,7 +15145,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         && (old_e_fin_eff != new_e_fin_eff
             || old_e_orient != p.end_term_orient
             || old_e_gender != p.end_conn_gender
-            || old_e_kind != eff_vg_kind_edit
+            || old_e_kind != eff_vg_kind_e_edit
             || shell_changed_e
             || (eff_e_angle_deg - old_e_angle_deg).abs() > 0.1
             || rel_e_deg.abs() > 0.1
@@ -15098,7 +15167,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                 nf,
                 base_pts[last_bp_idx],
                 p.terminal_finish == "vg95234_angle90",
-                eff_vg_kind_edit,
+                eff_vg_kind_s_edit,
                 s_shell,
                 &p.start_conn_gender,
                 bundle_od,
@@ -15115,7 +15184,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
             log_msg(
                 Level::Info,
                 &format!(
-                    "[Harness-Edit] 시작단 VG95234 재생성: 하우징={eff_vg_kind_edit}, 접점={}, 쉘={s_shell}, orient={}, angle={:+.0}°",
+                    "[Harness-Edit] 시작단 VG95234 재생성: 하우징={eff_vg_kind_s_edit}, 접점={}, 쉘={s_shell}, orient={}, angle={:+.0}°",
                     p.start_conn_gender, eff_s_orient_vg, eff_s_angle_deg
                 ),
             );
@@ -15131,7 +15200,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
                 nf,
                 base_pts[0],
                 new_e_fin_eff == "vg95234_angle90",
-                eff_vg_kind_edit,
+                eff_vg_kind_e_edit,
                 e_shell,
                 &p.end_conn_gender,
                 bundle_od,
@@ -15148,7 +15217,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
             log_msg(
                 Level::Info,
                 &format!(
-                    "[Harness-Edit] 끝단 VG95234 재생성: 하우징={eff_vg_kind_edit}, 접점={}, 쉘={e_shell}, orient={}, angle={:+.0}°",
+                    "[Harness-Edit] 끝단 VG95234 재생성: 하우징={eff_vg_kind_e_edit}, 접점={}, 쉘={e_shell}, orient={}, angle={:+.0}°",
                     p.end_conn_gender, eff_e_orient_vg, eff_e_angle_deg
                 ),
             );
@@ -16290,13 +16359,15 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
         "end_flip_face": p.end_flip_face,
         "vg95234_start_shell": final_vg_s_shell,
         "vg95234_end_shell": final_vg_e_shell,
-        "vg95234_start_kind": rebuilt_vg_s.as_ref().map(|v| json!(v.conn_kind)).unwrap_or_else(|| if is_vg95234_finish(&p.terminal_finish) { old_rec.get("vg95234_start_kind").cloned().unwrap_or_else(|| json!(eff_vg_kind_edit)) } else { Value::Null }),
-        "vg95234_end_kind": rebuilt_vg_e.as_ref().map(|v| json!(v.conn_kind)).unwrap_or_else(|| if is_vg95234_finish(new_e_fin_eff) { old_rec.get("vg95234_end_kind").cloned().unwrap_or_else(|| json!(eff_vg_kind_edit)) } else { Value::Null }),
-        "vg95234_start_contact": rebuilt_vg_s.as_ref().map(|v| json!(v.contact_gender)).unwrap_or_else(|| if is_vg95234_finish(&p.terminal_finish) { old_rec.get("vg95234_start_contact").cloned().unwrap_or_else(|| json!(if resolve_vg95234_is_male_pins(eff_vg_kind_edit, &p.start_conn_gender) { "pin" } else { "socket" })) } else { Value::Null }),
-        "vg95234_end_contact": rebuilt_vg_e.as_ref().map(|v| json!(v.contact_gender)).unwrap_or_else(|| if is_vg95234_finish(new_e_fin_eff) { old_rec.get("vg95234_end_contact").cloned().unwrap_or_else(|| json!(if resolve_vg95234_is_male_pins(eff_vg_kind_edit, &p.end_conn_gender) { "pin" } else { "socket" })) } else { Value::Null }),
+        "vg95234_start_kind": rebuilt_vg_s.as_ref().map(|v| json!(v.conn_kind)).unwrap_or_else(|| if is_vg95234_finish(&p.terminal_finish) { old_rec.get("vg95234_start_kind").cloned().unwrap_or_else(|| json!(eff_vg_kind_s_edit)) } else { Value::Null }),
+        "vg95234_end_kind": rebuilt_vg_e.as_ref().map(|v| json!(v.conn_kind)).unwrap_or_else(|| if is_vg95234_finish(new_e_fin_eff) { old_rec.get("vg95234_end_kind").cloned().unwrap_or_else(|| json!(eff_vg_kind_e_edit)) } else { Value::Null }),
+        "vg95234_start_contact": rebuilt_vg_s.as_ref().map(|v| json!(v.contact_gender)).unwrap_or_else(|| if is_vg95234_finish(&p.terminal_finish) { old_rec.get("vg95234_start_contact").cloned().unwrap_or_else(|| json!(if resolve_vg95234_is_male_pins(eff_vg_kind_s_edit, &p.start_conn_gender) { "pin" } else { "socket" })) } else { Value::Null }),
+        "vg95234_end_contact": rebuilt_vg_e.as_ref().map(|v| json!(v.contact_gender)).unwrap_or_else(|| if is_vg95234_finish(new_e_fin_eff) { old_rec.get("vg95234_end_contact").cloned().unwrap_or_else(|| json!(if resolve_vg95234_is_male_pins(eff_vg_kind_e_edit, &p.end_conn_gender) { "pin" } else { "socket" })) } else { Value::Null }),
         "vg95234_start_contact_size": rebuilt_vg_s.as_ref().map(|v| json!(v.contact_size)).unwrap_or_else(|| if is_vg95234_finish(&p.terminal_finish) { old_rec.get("vg95234_start_contact_size").cloned().unwrap_or(Value::Null) } else { Value::Null }),
         "vg95234_end_contact_size": rebuilt_vg_e.as_ref().map(|v| json!(v.contact_size)).unwrap_or_else(|| if is_vg95234_finish(new_e_fin_eff) { old_rec.get("vg95234_end_contact_size").cloned().unwrap_or(Value::Null) } else { Value::Null }),
-        "vg_conn_kind": eff_vg_kind_edit,
+        "vg_conn_kind": eff_vg_kind_fallback,
+        "start_vg_conn_kind": eff_vg_kind_s_edit,
+        "end_vg_conn_kind": eff_vg_kind_e_edit,
         "vg_shell_size": p.vg_shell_size,
         "vg_start_bodies": final_vg_s_bodies,
         "vg_start_features": final_vg_s_feats,

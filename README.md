@@ -3,8 +3,8 @@
 SolidCraft(`0.77.0+`)용 3D 와이어 하네스 설계·라우팅·DRC·전개도·BOM 통합 플러그인입니다.
 
 - **플러그인 ID**: `wire-harness-suite`
-- **최신 버전**: `v1.36.1` ([Releases](https://github.com/nihaou/wire-harness-suite/releases/latest))
-- **지원 호스트**: SolidCraft `0.77.0+` (31/32 엔트리 한도 준수, `0.79.0` 호환)
+- **최신 버전**: `v1.37.0` ([Releases](https://github.com/nihaou/wire-harness-suite/releases/latest))
+- **지원 호스트**: SolidCraft `0.77.0+` (31/32 엔트리 한도 준수, `0.80.0` `plugin check` 검증 완료)
 - **변경 이력**: [CHANGES.md](./CHANGES.md)
 
 ---
@@ -13,7 +13,7 @@ SolidCraft(`0.77.0+`)용 3D 와이어 하네스 설계·라우팅·DRC·전개�
 
 ### 1. SolidCraft 데스크톱 앱에서 설치 (권장)
 
-1. [최신 릴리즈 페이지](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 **`wire-harness-suite-v1.36.1-install.zip`** (또는 `wire-harness-suite-1.36.1.zip`)을 다운로드합니다.
+1. [최신 릴리즈 페이지](https://github.com/nihaou/wire-harness-suite/releases/latest)에서 **`wire-harness-suite-v1.37.0-install.zip`** (또는 `wire-harness-suite-1.37.0.zip`)을 다운로드합니다.
 2. SolidCraft를 실행한 뒤 플러그인 설정 화면을 엽니다.
    - **Windows / Linux**: `File` → `Settings` → `Plugins` (또는 `Preferences` → `Plugins`)
    - **macOS**: `SolidCraft` → `Preferences...` → `Plugins`
@@ -27,23 +27,23 @@ SolidCraft(`0.77.0+`)용 3D 와이어 하네스 설계·라우팅·DRC·전개�
 1. 먼저 **드라이런(`dry_run: true`)** 으로 매니페스트·권한·승인 토큰을 확인합니다.
 
 ```bash
-solidcraft-cli exec plugin.install '{"path":"wire-harness-suite-v1.36.1-install.zip","dry_run":true}'
+solidcraft-cli exec plugin.install '{"path":"wire-harness-suite-v1.37.0-install.zip","dry_run":true}'
 ```
 
 **Windows PowerShell**에서는 따옴표 이스케이프를 아래처럼 사용하세요.
 
 ```powershell
-solidcraft-cli exec plugin.install '{\"path\":\"wire-harness-suite-v1.36.1-install.zip\",\"dry_run\":true}'
+solidcraft-cli exec plugin.install '{\"path\":\"wire-harness-suite-v1.37.0-install.zip\",\"dry_run\":true}'
 ```
 
 2. 위 명령 결과에 포함된 승인 값(`approval`, `archive`, `approve`)을 넣어 실제로 설치합니다.
 
 ```bash
-solidcraft-cli --keep-plugin-approvals exec plugin.install '{"path":"wire-harness-suite-v1.36.1-install.zip","approval":"<DRY_RUN_APPROVAL>","archive":"<DRY_RUN_ARCHIVE>","approve":{...}}'
+solidcraft-cli --keep-plugin-approvals exec plugin.install '{"path":"wire-harness-suite-v1.37.0-install.zip","approval":"<DRY_RUN_APPROVAL>","archive":"<DRY_RUN_ARCHIVE>","approve":{...}}'
 ```
 
 - 별도 플러그인 폴더를 지정하려면 `--plugins-dir <DIR>` 옵션을 추가합니다.
-- 이 플러그인은 `runtime.limits.host_calls`를 `768`로 요청합니다. 호스트 제한 파일(`--plugin-limits`)을 직접 관리하는 환경에서는 `max_host_calls`가 `768` 이상인지 확인하세요.
+- **SolidCraft 0.80.0 안내**: `0.80.0` 기본 호스트 호출 천장(`max_host_calls`)은 `256`입니다. 본 플러그인은 양단 VG95234·다심 탈피 배선을 위해 `runtime.limits.host_calls: 768`을 요청하므로, `Preferences` → `Plugins`에서 **`Max plugin host calls`를 `768` 이상**(예: `1024`)으로 설정한 뒤 설치·실행하세요. (`--plugin-limits` 파일 사용 시에도 동일하게 `max_host_calls >= 768` 필요)
 
 ---
 

@@ -164,7 +164,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.36.1");
+        assert_eq!(manifest["version"], "1.37.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -3444,8 +3444,8 @@ mod tests {
                     }).to_string(),
                 )?).unwrap();
                 let j1_bodies = r_recp["connectors"][0]["all_bodies"].as_array().unwrap();
-                // Flange + Barrel + Rear + Insert + 3 bayonet studs + 7 pins = 14 bodies
-                assert_eq!(j1_bodies.len(), 14);
+                // Flange + Barrel(3 bayonet groove cuts + keyway cut) + Rear + Insert + 7 sockets = 11 bodies
+                assert_eq!(j1_bodies.len(), 11);
 
                 // 2) Create Style N 90° Elbow Plug (P1) at (200, 0, 50) facing -Z
                 let r_plug: Value = serde_json::from_str(&execute_entry(
@@ -3574,7 +3574,7 @@ mod tests {
                         *c += 1;
                         Ok(json!({ "sketch": *c, "name": v["name"] }).to_string())
                     }
-                    "sketch.line" | "sketch.circle.center" | "sketch.line3d" => Ok(json!({ "curves": ["w1"] }).to_string()),
+                    "sketch.line" | "sketch.circle.center" | "sketch.line3d" | "sketch.spline3d" => Ok(json!({ "curves": ["w1"] }).to_string()),
                     "sketch.finish" => Ok(json!({ "profiles": 2 }).to_string()),
                     "solid.extrude" | "solid.pipe" | "solid.revolve" => Ok(json!({ "feature": 1600, "created_bodies": [v["body_name"]] }).to_string()),
                     "storage.patch" => {
@@ -17320,7 +17320,8 @@ mod tests {
                     "edit-harness",
                     &json!({ "harness_id": "H_VG" }).to_string(),
                 )?).unwrap();
-                assert_eq!(hook_patch["vg_conn_kind"]["value"], json!("plug"));
+                assert_eq!(hook_patch["start_vg_conn_kind"]["value"], json!("plug"));
+                assert_eq!(hook_patch["end_vg_conn_kind"]["value"], json!("plug"));
 
                 let edit_out: Value = serde_json::from_str(&execute_entry(
                     "edit-harness",
@@ -17349,11 +17350,171 @@ mod tests {
                 // g) Also verify plugin.json labels clearly reflect new defaults
                 let pj: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
                 let ao_txt = pj["$defs"]["aO"].to_string();
-                assert!(ao_txt.contains("수핀 P") && ao_txt.contains("암소켓 S"), "aO labels must reflect defaults: {ao_txt}");
+                assert!(ao_txt.contains("수핀P") && ao_txt.contains("암소켓S"), "aO labels must reflect defaults: {ao_txt}");
                 Ok::<(), PluginError>(())
             },
         );
         assert!(res.is_ok(), "v1.36.0 VG95234 test failed: {res:?}");
+    }
+
+    #[test]
+    fn test_v1370_reverse_bayonet_grooves_keyway_and_split_vg_housing() {
+        use crate::vg95234_builder::build_vg95234_for_harness_end_ex;
+
+        // 1) Check manifest split fields exist on both auto-spline-harness & edit-harness
+        let pj: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        for ename in ["auto-spline-harness", "edit-harness"] {
+            let entry = pj["runtime"]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["name"] == ename)
+                .unwrap();
+            let props = entry["input_schema"]["properties"].as_object().unwrap();
+            assert!(props.contains_key("start_vg_conn_kind"), "{ename} missing start_vg_conn_kind");
+            assert!(props.contains_key("end_vg_conn_kind"), "{ename} missing end_vg_conn_kind");
+            assert!(!props.contains_key("vg_conn_kind"), "{ename} should replace shared vg_conn_kind");
+        }
+
+        // 2) Reverse-bayonet geometry: receptacle has helical groove cuts + keyway cut (NO outer Bayo studs),
+        //    plug has inward BayoPin1..3 + KeyTab!
+        let cuts: Rc<RefCell<Vec<(String, Value)>>> = Rc::new(RefCell::new(Vec::new()));
+        let store: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({ "document": { "connectors": {}, "harnesses": {} } })));
+        let seq = Rc::new(RefCell::new(100u64));
+        let cuts_c = cuts.clone();
+        let st_c = store.clone();
+        let sq_c = seq.clone();
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                let id = {
+                    let mut s = sq_c.borrow_mut();
+                    *s += 1;
+                    *s
+                };
+                match cmd {
+                    "storage.get" => Ok(st_c.borrow().to_string()),
+                    "storage.patch" => {
+                        fn dm(dst: &mut Value, src: &Value) {
+                            if let (Some(a), Some(b)) = (dst.as_object_mut(), src.as_object()) {
+                                for (k, val) in b {
+                                    if val.is_null() {
+                                        a.remove(k);
+                                    } else if val.is_object() {
+                                        let e = a.entry(k.clone()).or_insert_with(|| json!({}));
+                                        if !e.is_object() { *e = json!({}); }
+                                        dm(e, val);
+                                    } else {
+                                        a.insert(k.clone(), val.clone());
+                                    }
+                                }
+                            } else {
+                                *dst = src.clone();
+                            }
+                        }
+                        if let Some(patch) = v.get("patch").or_else(|| v.get("set")) {
+                            dm(&mut st_c.borrow_mut()["document"], patch);
+                        }
+                        Ok("{}".to_string())
+                    }
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    "sketch.create" | "sketch.create3d" => Ok(json!({ "sketch": id }).to_string()),
+                    "sketch.line3d" | "sketch.spline3d" => Ok(json!({ "curves": [format!("w{id}")] }).to_string()),
+                    "sketch.finish" => Ok(json!({ "profiles": 1 }).to_string()),
+                    "solid.pipe" | "solid.extrude" | "solid.revolve" => {
+                        if v.get("operation").and_then(|x| x.as_str()) == Some("cut") {
+                            cuts_c.borrow_mut().push((v["name"].as_str().unwrap_or("").to_string(), v.clone()));
+                            Ok(json!({ "feature": id, "changed_bodies": v["targets"] }).to_string())
+                        } else {
+                            let bn = v["body_name"].as_str().unwrap_or("").to_string();
+                            Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
+                        }
+                    }
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                let recp = build_vg95234_for_harness_end_ex(
+                    "R1", 1, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 200.0],
+                    false, "receptacle_wall", "18", "auto", 10.0, 7, "auto", 0.0, 90.0, true, false,
+                )?;
+                assert!(!recp.all_bodies.iter().any(|b| b.contains("Bayo")), "receptacle must NOT have outward bayonet studs: {:?}", recp.all_bodies);
+                let cut_names: Vec<String> = cuts.borrow().iter().map(|(n, _)| n.clone()).collect();
+                assert_eq!(cut_names.iter().filter(|n| n.contains("BayoGroove")).count(), 3, "receptacle must cut 3 helical bayonet grooves: {cut_names:?}");
+                assert!(cut_names.iter().any(|n| n.contains("KeywayCut")), "receptacle must cut front keyway notch: {cut_names:?}");
+                for (_, payload) in cuts.borrow().iter() {
+                    let tgts = payload["targets"].as_array().expect("cut must specify targets");
+                    assert_eq!(tgts[0], json!("VG95234_VG_R1_R1_Barrel"));
+                }
+
+                let plug = build_vg95234_for_harness_end_ex(
+                    "P1", 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 200.0],
+                    false, "plug", "18", "auto", 10.0, 7, "auto", 0.0, 90.0, true, false,
+                )?;
+                assert_eq!(plug.all_bodies.iter().filter(|b| b.contains("BayoPin")).count(), 3, "plug must have 3 inward bayonet locking pins: {:?}", plug.all_bodies);
+                assert!(plug.all_bodies.iter().any(|b| b.contains("KeyTab")), "plug must have alignment key tab: {:?}", plug.all_bodies);
+
+                // 3) edit-harness splits start_vg_conn_kind (receptacle_wall) vs end_vg_conn_kind (plug) independently!
+                store.borrow_mut()["document"]["harnesses"]["H_SPLIT"] = json!({
+                    "harness_id": "H_SPLIT",
+                    "route_kind": "auto_spline_3d",
+                    "base_waypoints": [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [200.0, 0.0, 0.0]],
+                    "spline_points": [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [200.0, 0.0, 0.0]],
+                    "wire_spec": "kiv_1.5sq",
+                    "wire_count": 4,
+                    "bundle_od_mm": 8.0,
+                    "single_core_od_mm": 3.0,
+                    "terminal_finish": "vg95234_straight",
+                    "terminal_end_finish": "vg95234_angle90",
+                    "vg_conn_kind": "plug",
+                    "start_vg_conn_kind": "plug",
+                    "end_vg_conn_kind": "receptacle_wall",
+                    "vg_shell_size": "18",
+                    "vg95234_start_shell": "18",
+                    "vg95234_end_shell": "18",
+                    "vg95234_start_kind": "plug",
+                    "vg95234_end_kind": "receptacle_wall",
+                    "start_conn_gender": "auto",
+                    "end_conn_gender": "auto",
+                    "start_mount_point": [0.0, 0.0, 0.0],
+                    "start_face_normal": [1.0, 0.0, 0.0],
+                    "end_mount_point": [200.0, 0.0, 0.0],
+                    "end_face_normal": [-1.0, 0.0, 0.0],
+                    "all_bodies": ["H_SPLIT_Body"],
+                    "body": "H_SPLIT_Body"
+                });
+                let edit_res: Value = serde_json::from_str(&execute_entry(
+                    "edit-harness",
+                    &json!({
+                        "harness_id": "H_SPLIT",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 4,
+                        "terminal_finish": "vg95234_straight",
+                        "terminal_end_finish": "vg95234_angle90",
+                        "start_vg_conn_kind": "receptacle_wall",
+                        "end_vg_conn_kind": "plug",
+                        "vg_shell_size": "18",
+                        "start_conn_gender": "auto",
+                        "end_conn_gender": "auto"
+                    }).to_string(),
+                )?).unwrap();
+                assert_eq!(edit_res["status"], json!("ok"));
+                let updated = &store.borrow()["document"]["harnesses"]["H_SPLIT"];
+                assert_eq!(updated["start_vg_conn_kind"], json!("receptacle_wall"));
+                assert_eq!(updated["end_vg_conn_kind"], json!("plug"));
+                assert_eq!(updated["vg95234_start_kind"], json!("receptacle_wall"));
+                assert_eq!(updated["vg95234_end_kind"], json!("plug"));
+                assert_eq!(updated["vg95234_start_contact"], json!("socket"));
+                assert_eq!(updated["vg95234_end_contact"], json!("pin"));
+                let sb = updated["vg_start_bodies"].as_array().unwrap();
+                let eb = updated["vg_end_bodies"].as_array().unwrap();
+                assert!(sb.iter().any(|b| b.as_str().unwrap_or("").contains("_Flange")));
+                assert!(eb.iter().any(|b| b.as_str().unwrap_or("").contains("_Coupling")));
+                Ok::<(), PluginError>(())
+            },
+        );
+        assert!(res.is_ok(), "v1.37.0 reverse-bayonet + split housing test failed: {res:?}");
     }
 }
 #[cfg(test)]
