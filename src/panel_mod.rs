@@ -1532,6 +1532,7 @@ const QUICK_EDIT_PRESERVED_KEYS: &[&str] = &[
     "start_vg_conn_kind",
     "end_vg_conn_kind",
     "vg_shell_size",
+    "mil_pin_choice",
 ];
 
 #[cfg(test)]
@@ -1603,6 +1604,7 @@ fn build_inline_edit_payload(hid: &str, rec: &Value, field_path: &str, new_val: 
                 _ => 1,
             };
             payload["wire_count"] = json!(wc);
+            payload["mil_pin_choice"] = json!(wc.to_string());
         }
         "/quick/jacket_color" => {
             if let UiValue::Text(s) = new_val {

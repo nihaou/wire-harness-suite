@@ -164,7 +164,7 @@ mod tests {
         );
         let manifest: Value = serde_json::from_str(raw).expect("plugin.json must be valid JSON");
         assert_eq!(manifest["id"], "wire-harness-suite");
-        assert_eq!(manifest["version"], "1.38.0");
+        assert_eq!(manifest["version"], "1.39.0");
         assert_eq!(manifest["min_host_version"], "0.77.0");
         // v1.2.4: construct.plane.* 데이텀 평면 생성 명령은 권한 목록에서 완전 제거
         let cmds = manifest["runtime"]["commands"].as_array().unwrap();
@@ -17518,6 +17518,158 @@ mod tests {
             },
         );
         assert!(res.is_ok(), "v1.37.0 reverse-bayonet + split housing test failed: {res:?}");
+    }
+
+    #[test]
+    fn test_v1390_military_pin_dropdown_and_edit_rebuild() {
+        // 1) All 5 military families return valid choices; VG95234 Shell 20 filters strictly to Shell 20 arrangements
+        for fam in ["vg95234_straight", "conn_mil5015", "conn_mil38999", "conn_mil26482", "conn_microd"] {
+            let cs = crate::specs::military_pin_choices_for(fam, "auto");
+            assert!(!cs.is_empty(), "military family {fam} must return choices");
+        }
+        let sh20 = crate::specs::military_pin_choices_for("vg95234", "20");
+        let sh20_vals: Vec<&str> = sh20.iter().filter_map(|c| c["const"].as_str()).collect();
+        assert_eq!(sh20_vals, vec!["1", "4", "7", "8", "9", "14", "17"], "Shell 20 must list exact VG95234 counts");
+        let sh_auto = crate::specs::military_pin_choices_for("vg95234", "auto");
+        assert!(sh_auto.iter().any(|c| c["title"].as_str().unwrap_or("").contains("Shell 18")));
+        assert!(sh_auto.iter().any(|c| c["title"].as_str().unwrap_or("").contains("Shell 20")));
+        assert_eq!(crate::specs::parse_mil_pin_choice("18-1"), Some(10));
+        assert_eq!(crate::specs::parse_mil_pin_choice("14"), Some(14));
+
+        // 2) Visual pin layout extended to 26 pins
+        assert_eq!(crate::vg95234_builder::layout_contact_pins(24, 12.0).len(), 24);
+        assert_eq!(crate::vg95234_builder::layout_contact_pins(26, 12.0).len(), 26);
+
+        // 3) Dialog hooks + edit-harness wire_count change rebuilds VG95234 connector (fixes 1-pin stuck bug!)
+        let store: Rc<RefCell<Value>> = Rc::new(RefCell::new(json!({
+            "document": {
+                "connectors": {},
+                "harnesses": {
+                    "H_WC": {
+                        "harness_id": "H_WC",
+                        "route_kind": "auto_spline_3d",
+                        "base_waypoints": [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [200.0, 0.0, 0.0]],
+                        "spline_points": [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [200.0, 0.0, 0.0]],
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "bundle_od_mm": 3.0,
+                        "single_core_od_mm": 3.0,
+                        "terminal_finish": "vg95234_straight",
+                        "terminal_end_finish": "none",
+                        "start_vg_conn_kind": "plug",
+                        "vg_conn_kind": "plug",
+                        "vg_shell_size": "18",
+                        "vg95234_start_shell": "18",
+                        "vg95234_start_kind": "plug",
+                        "vg95234_start_contact": "pin",
+                        "start_conn_gender": "auto",
+                        "start_mount_point": [0.0, 0.0, 0.0],
+                        "start_face_normal": [0.0, 0.0, 1.0],
+                        "start_exit_dir": [0.0, 0.0, 1.0]
+                    }
+                }
+            }
+        })));
+        let st_c = store.clone();
+        let seq = Rc::new(RefCell::new(100u64));
+        let sq_c = seq.clone();
+        let pin_circles: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+        let pc_c = pin_circles.clone();
+        let in_pin_sk: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+        let ips_c = in_pin_sk.clone();
+
+        let (res, _) = host::with_mock_host(
+            move |cmd, args| {
+                let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                let id = { let mut s = sq_c.borrow_mut(); *s += 1; *s };
+                match cmd {
+                    "storage.get" => Ok(st_c.borrow().to_string()),
+                    "storage.patch" => {
+                        fn dm(dst: &mut Value, src: &Value) {
+                            if let (Some(a), Some(b)) = (dst.as_object_mut(), src.as_object()) {
+                                for (k, val) in b {
+                                    if val.is_null() { a.remove(k); }
+                                    else if val.is_object() {
+                                        let e = a.entry(k.clone()).or_insert_with(|| json!({}));
+                                        if !e.is_object() { *e = json!({}); }
+                                        dm(e, val);
+                                    } else { a.insert(k.clone(), val.clone()); }
+                                }
+                            } else { *dst = src.clone(); }
+                        }
+                        if let Some(patch) = v.get("patch").or_else(|| v.get("set")) {
+                            dm(&mut st_c.borrow_mut()["document"], patch);
+                        }
+                        Ok("{}".to_string())
+                    }
+                    "document.inspect" => Ok(json!({ "bodies": [], "timeline": [], "sketches": [] }).to_string()),
+                    "sketch.create" => {
+                        let nm = v["name"].as_str().unwrap_or("");
+                        *ips_c.borrow_mut() = nm.contains("_PinSk");
+                        if *ips_c.borrow() { *pc_c.borrow_mut() = 0; }
+                        Ok(json!({ "sketch": id }).to_string())
+                    }
+                    "sketch.circle.center" => {
+                        if *ips_c.borrow() { *pc_c.borrow_mut() += 1; }
+                        Ok(json!({ "curves": [format!("c{id}")] }).to_string())
+                    }
+                    "sketch.create3d" => { *ips_c.borrow_mut() = false; Ok(json!({ "sketch": id }).to_string()) }
+                    "sketch.line3d" | "sketch.spline3d" | "sketch.spline3d.control_point" => Ok(json!({ "curves": [format!("w{id}")] }).to_string()),
+                    "sketch.finish" => { *ips_c.borrow_mut() = false; Ok(json!({ "profiles": 1 }).to_string()) }
+                    "solid.pipe" | "solid.extrude" | "solid.revolve" => {
+                        let bn = v["body_name"].as_str().unwrap_or("").to_string();
+                        Ok(json!({ "feature": id, "created_bodies": [bn] }).to_string())
+                    }
+                    "plugin.preview" => Ok(json!({ "preview": false }).to_string()),
+                    _ => Ok(json!({ "ok": true }).to_string()),
+                }
+            },
+            || {
+                // create-vg95234 hook filters Shell 20 and syncs pin_count
+                let cvg: Value = serde_json::from_str(&update_dialog_fields(
+                    "create-vg95234",
+                    &json!({ "hardware_family": "vg95234", "shell_size": "20", "mil_pin_choice": "14" }).to_string(),
+                )?).unwrap();
+                assert_eq!(cvg["pin_count"]["value"], json!(14));
+                assert_eq!(cvg["mil_pin_choice"]["visible"], json!(true));
+                assert_eq!(cvg["mil_pin_choice"]["choices"].as_array().unwrap().len(), 7);
+
+                // auto-spline-harness hides mil_pin_choice for non-military, shows for military
+                let ash_off: Value = serde_json::from_str(&update_dialog_fields(
+                    "auto-spline-harness",
+                    &json!({ "terminal_finish": "ring_terminal", "terminal_end_finish": "same" }).to_string(),
+                )?).unwrap();
+                assert_eq!(ash_off["mil_pin_choice"]["visible"], json!(false));
+
+                let ash_on: Value = serde_json::from_str(&update_dialog_fields(
+                    "auto-spline-harness",
+                    &json!({ "terminal_finish": "vg95234_straight", "vg_shell_size": "18", "wire_count": 10 }).to_string(),
+                )?).unwrap();
+                assert_eq!(ash_on["mil_pin_choice"]["visible"], json!(true));
+                assert_eq!(ash_on["mil_pin_choice"]["value"], json!("10"));
+
+                // edit-harness changing wire_count 1 -> 10 MUST rebuild VG95234 with 10 pins!
+                let out: Value = serde_json::from_str(&execute_entry(
+                    "edit-harness",
+                    &json!({
+                        "harness_id": "H_WC",
+                        "wire_spec": "kiv_1.5sq",
+                        "wire_count": 1,
+                        "mil_pin_choice": "10",
+                        "terminal_finish": "vg95234_straight",
+                        "terminal_end_finish": "none",
+                        "start_vg_conn_kind": "plug",
+                        "vg_shell_size": "18"
+                    }).to_string(),
+                )?).unwrap();
+                assert_eq!(out["status"], json!("ok"));
+                let updated = &store.borrow()["document"]["harnesses"]["H_WC"];
+                assert_eq!(updated["wire_count"], json!(10));
+                assert_eq!(*pin_circles.borrow(), 10, "VG95234 plug must be rebuilt with 10 pin circles!");
+                Ok::<(), PluginError>(())
+            },
+        );
+        assert!(res.is_ok(), "v1.39.0 military pin dropdown + edit rebuild test failed: {res:?}");
     }
 }
 #[cfg(test)]

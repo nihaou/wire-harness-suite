@@ -106,6 +106,8 @@ struct CreateVg95234Params {
     boot_bend_deg: f64,
     #[serde(default = "default_pin_count")]
     pin_count: u32,
+    #[serde(default)]
+    mil_pin_choice: String,
     #[serde(default = "default_auto")]
     contact_gender: String,
     #[serde(default = "default_olive")]
@@ -326,9 +328,10 @@ pub(crate) fn resolve_vg95234_is_male_pins(conn_kind: &str, contact_gender: &str
 }
 
 /// 원형 인서트 내부에 MIL-DTL-5015 동심원 배열로 `n`개 핀의 2D 좌표 `(x, y)`를 배치합니다.
+/// v1.39.0: 멀티 프로파일 `solid.extrude` 최적화 덕분에 1~26핀까지 실형상 3D 배열로 지원!
 pub(crate) fn layout_contact_pins(pin_count: usize, cavity_r: f64) -> Vec<[f64; 2]> {
-    let n = pin_count.clamp(1, 19);
-    let r_max = (cavity_r * 0.68).max(1.5);
+    let n = pin_count.clamp(1, 26);
+    let r_max = (cavity_r * 0.72).max(1.5);
     match n {
         1 => vec![[0.0, 0.0]],
         2 => vec![[-r_max * 0.55, 0.0], [r_max * 0.55, 0.0]],
@@ -360,7 +363,7 @@ pub(crate) fn layout_contact_pins(pin_count: usize, cavity_r: f64) -> Vec<[f64; 
             }
             pts
         }
-        _ => {
+        13..=19 => {
             // 13..=19: 1 center + 6 inner + remaining outer ring
             let mut pts = vec![[0.0, 0.0]];
             for i in 0..6 {
@@ -371,6 +374,20 @@ pub(crate) fn layout_contact_pins(pin_count: usize, cavity_r: f64) -> Vec<[f64; 
             for i in 0..rem {
                 let a = (i as f64) * 2.0 * PI / (rem as f64);
                 pts.push([r_max * 0.84 * a.cos(), r_max * 0.84 * a.sin()]);
+            }
+            pts
+        }
+        _ => {
+            // 20..=26: 1 center + 7 inner + remaining outer ring (balanced density)
+            let mut pts = vec![[0.0, 0.0]];
+            for i in 0..7 {
+                let a = (i as f64) * 2.0 * PI / 7.0;
+                pts.push([r_max * 0.43 * a.cos(), r_max * 0.43 * a.sin()]);
+            }
+            let rem = n - 8;
+            for i in 0..rem {
+                let a = (i as f64) * 2.0 * PI / (rem as f64) + PI / (rem as f64);
+                pts.push([r_max * 0.85 * a.cos(), r_max * 0.85 * a.sin()]);
             }
             pts
         }
@@ -2311,16 +2328,34 @@ pub(crate) fn update_create_vg95234_dialog(values_str: &str) -> Result<String, P
         patch.insert("elbow_angle_deg".to_string(), json!({ "visible": is_vg && bstyle_cur == "angle90" && preset_cur == "custom" }));
         patch.insert("boot_bend_deg".to_string(), json!({ "visible": is_vg && bstyle_cur == "angle90" }));
         patch.insert("shell_size".to_string(), json!({ "visible": is_vg }));
+        patch.insert("mil_pin_choice".to_string(), json!({ "visible": is_vg }));
         patch.insert("gland_size".to_string(), json!({ "visible": is_gland }));
         patch.insert("tb_pitch_mm".to_string(), json!({ "visible": is_tb }));
         patch.insert("contact_gender".to_string(), json!({ "visible": is_vg || is_dt }));
+        if is_vg {
+            let sh_cur = vals.get("shell_size").and_then(|v| v.as_str()).unwrap_or("18");
+            let choices = crate::specs::military_pin_choices_for("vg95234", sh_cur);
+            let cur_choice = vals.get("mil_pin_choice").and_then(|v| v.as_str()).unwrap_or("");
+            let cur_pin = vals.get("pin_count").and_then(|v| v.as_u64()).unwrap_or(7) as u32;
+            let chosen_n = crate::specs::parse_mil_pin_choice(cur_choice).unwrap_or(cur_pin);
+            let mut val_s = chosen_n.to_string();
+            if !choices.iter().any(|c| c.get("const").and_then(|x| x.as_str()) == Some(val_s.as_str())) {
+                if let Some(first_c) = choices.first().and_then(|c| c.get("const")).and_then(|x| x.as_str()) {
+                    val_s = first_c.to_string();
+                }
+            }
+            if let Ok(vn) = val_s.parse::<u32>() {
+                patch.insert("pin_count".to_string(), json!({ "value": vn }));
+            }
+            patch.insert("mil_pin_choice".to_string(), json!({ "visible": true, "choices": choices, "value": val_s }));
+        }
     }
 
     if action == "delete" || action == "replace" {
         if action == "delete" {
             for fk in [
                 "hardware_family", "connector_type", "backshell_style", "boot_orient_preset",
-                "elbow_angle_deg", "boot_bend_deg", "shell_size", "gland_size", "tb_pitch_mm",
+                "elbow_angle_deg", "boot_bend_deg", "shell_size", "mil_pin_choice", "gland_size", "tb_pitch_mm",
                 "pin_count", "contact_gender", "finish", "mount_target", "dir_target", "mount_axis",
                 "flip_direction", "face_offset_mm", "origin_x", "origin_y", "origin_z",
                 "default_stub_mm", "auto_register_port", "hide_helper_sketches", "group_bodies",
@@ -2504,10 +2539,16 @@ pub(crate) fn update_create_vg95234_dialog(values_str: &str) -> Result<String, P
     } else {
         "스트레이트".to_string()
     };
-    let pin_cnt_hk = vals.get("pin_count").and_then(|v| v.as_u64()).unwrap_or(7).clamp(1, 37) as usize;
+    let pin_cnt_hk = patch
+        .get("pin_count")
+        .and_then(|v| v.get("value"))
+        .and_then(|v| v.as_u64())
+        .or_else(|| vals.get("pin_count").and_then(|v| v.as_u64()))
+        .unwrap_or(7)
+        .clamp(1, 48) as usize;
     let cg_hk = vals.get("contact_gender").and_then(|v| v.as_str()).unwrap_or("auto");
     let r_cav_hk = (spec.barrel_od * 0.5 - (spec.barrel_od * 0.085).clamp(1.5, 3.0)).max(3.5);
-    let cm_hk = resolve_vg95234_contact_metrics(spec, pin_cnt_hk.min(19), r_cav_hk);
+    let cm_hk = resolve_vg95234_contact_metrics(spec, pin_cnt_hk.min(26), r_cav_hk);
     let is_pins_hk = resolve_vg95234_is_male_pins(ctype, cg_hk);
     let contact_lbl = if ctype == "mated_pair" || ctype == "mated_pair_90" {
         if is_pins_hk {
@@ -2640,7 +2681,7 @@ pub(crate) fn build_vg95234_for_harness_end_ex(
     };
 
     let cid = format!("VG_R{run_id}_{end_tag}");
-    let pin_cnt = wire_count.clamp(1, 37);
+    let pin_cnt = wire_count.clamp(1, 48);
 
     // v1.15.3: host_calls 512 여유 확보로 미리보기에서도 VG95234 실제 3D 형상을 실시간 표시!
     if false && in_preview {
@@ -2706,7 +2747,7 @@ pub(crate) fn build_vg95234_for_harness_end_ex(
     }
 
     let r_cav_est = (spec.barrel_od * 0.5 - (spec.barrel_od * 0.085).clamp(1.5, 3.0)).max(3.5);
-    let cm_meta = resolve_vg95234_contact_metrics(spec, (pin_cnt as usize).min(7), r_cav_est);
+    let cm_meta = resolve_vg95234_contact_metrics(spec, (pin_cnt as usize).min(26), r_cav_est);
     let mut all_bodies = Vec::new();
     let mut owned_sketches = Vec::new();
     let mut owned_features = Vec::new();
@@ -2717,7 +2758,7 @@ pub(crate) fn build_vg95234_for_harness_end_ex(
         let plug_is_pins = resolve_vg95234_is_male_pins("plug", contact_gender);
         let recp_is_pins = !plug_is_pins;
         let recp = build_receptacle(
-            &j_id, spec, false, false, 0.0, 90.0, origin, u, v, w, pin_cnt, 5, recp_is_pins,
+            &j_id, spec, false, false, 0.0, 90.0, origin, u, v, w, pin_cnt, 12, recp_is_pins,
             "olive_drab", 25.0, hide_sketches, false, false, false,
         )?;
         let overlap = (spec.mate_protrusion * 0.72).clamp(8.0, 16.0);
@@ -2725,7 +2766,7 @@ pub(crate) fn build_vg95234_for_harness_end_ex(
         let plug = build_plug(
             &p_id, spec, is_angle90, boot_clock_deg, bend_deg,
             plug_mate_origin, u, vec_scale(v, -1.0), vec_scale(w, -1.0),
-            pin_cnt, 5, plug_is_pins, "olive_drab", 25.0, Some(&j_id),
+            pin_cnt, 12, plug_is_pins, "olive_drab", 25.0, Some(&j_id),
             hide_sketches, false, false, false,
         )?;
         save_port_pub(&j_id, recp.record.clone());
@@ -2750,7 +2791,7 @@ pub(crate) fn build_vg95234_for_harness_end_ex(
         let recp_is_pins = resolve_vg95234_is_male_pins("receptacle_wall", contact_gender);
         let recp = build_receptacle(
             &cid, spec, with_bs, is_angle90, boot_clock_deg, bend_deg,
-            origin, u, v, w, pin_cnt, 7, recp_is_pins, "olive_drab", 25.0,
+            origin, u, v, w, pin_cnt, 26, recp_is_pins, "olive_drab", 25.0,
             hide_sketches, false, false, false,
         )?;
         save_port_pub(&cid, recp.record.clone());
@@ -2768,7 +2809,7 @@ pub(crate) fn build_vg95234_for_harness_end_ex(
         let plug = build_plug(
             &cid, spec, is_angle90, boot_clock_deg, bend_deg,
             origin, u, vec_scale(v, -1.0), vec_scale(w, -1.0),
-            pin_cnt, 7, plug_is_pins, "olive_drab", 25.0, None,
+            pin_cnt, 26, plug_is_pins, "olive_drab", 25.0, None,
             hide_sketches, false, false, false,
         )?;
         save_port_pub(&cid, plug.record.clone());
@@ -2817,7 +2858,7 @@ pub(crate) fn build_vg95234_visual_only(
     };
     let spec = find_vg95234_shell(shell_key);
     let (u, v, w) = make_frame(cable_exit_dir);
-    let pin_cnt = wire_count.clamp(1, 37);
+    let pin_cnt = wire_count.clamp(1, 48);
     let r_cav_est = (spec.barrel_od * 0.5 - (spec.barrel_od * 0.085).clamp(1.5, 3.0)).max(3.5);
     let cm_meta = resolve_vg95234_contact_metrics(spec, (pin_cnt as usize).min(max_visual_pins), r_cav_est);
     let plug = build_plug(
@@ -2865,8 +2906,13 @@ pub(crate) fn build_vg95234_visual_only(
 }
 
 pub(crate) fn execute_create_vg95234(params: &str) -> Result<String, PluginError> {
-    let p: CreateVg95234Params = serde_json::from_str(params)
+    let mut p: CreateVg95234Params = serde_json::from_str(params)
         .map_err(|e| invalid_input("params", format!("입력 파라미터 오류: {e}")))?;
+    if p.hardware_family == "vg95234" {
+        if let Some(n) = crate::specs::parse_mil_pin_choice(&p.mil_pin_choice) {
+            p.pin_count = n.clamp(1, 48);
+        }
+    }
 
     let in_preview = is_preview_mode();
     let spec = find_vg95234_shell(&p.shell_size);
@@ -3068,7 +3114,7 @@ pub(crate) fn execute_create_vg95234(params: &str) -> Result<String, PluginError
             v,
             w,
             p.pin_count,
-            7, // 결합 세트는 호스트 호출 절감을 위해 대표 최대 7핀
+            12, // 결합 세트는 호스트 호출 절감을 위해 대표 최대 12핀
             recp_is_pins,
             &p.finish,
             p.default_stub_mm,
@@ -3095,7 +3141,7 @@ pub(crate) fn execute_create_vg95234(params: &str) -> Result<String, PluginError
             plug_v,
             plug_w,
             p.pin_count,
-            7,
+            12,
             plug_is_pins,
             &p.finish,
             p.default_stub_mm,
@@ -3127,7 +3173,7 @@ pub(crate) fn execute_create_vg95234(params: &str) -> Result<String, PluginError
             v,
             w,
             p.pin_count,
-            19,
+            26,
             recp_is_pins,
             &p.finish,
             p.default_stub_mm,
@@ -3160,7 +3206,7 @@ pub(crate) fn execute_create_vg95234(params: &str) -> Result<String, PluginError
             plug_v,
             plug_w,
             p.pin_count,
-            19,
+            26,
             plug_is_pins,
             &p.finish,
             p.default_stub_mm,

@@ -360,6 +360,8 @@ struct AutoSplineParams {
     end_vg_conn_kind: String,
     #[serde(default = "default_auto")]
     vg_shell_size: String,
+    #[serde(default)]
+    mil_pin_choice: String,
     #[serde(default = "default_per_core")]
     multi_core_end_mode: String,
     #[serde(default)]
@@ -570,6 +572,8 @@ struct EditHarnessParams {
     end_vg_conn_kind: String,
     #[serde(default = "default_auto")]
     vg_shell_size: String,
+    #[serde(default)]
+    mil_pin_choice: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -13331,6 +13335,38 @@ pub(crate) fn update_harness_dialog_fields(
                 "preview_length_info".to_string(),
                 json!({ "value": sanitize_dialog_text(&combined, 220) }),
             );
+            // v1.39.0: 군용 5종 커넥터 선택 시 쉘별 표준 핀수/배열 드롭다운(`mil_pin_choice`) 동적 필터링 + `wire_count` 양방향 동기화
+            if entry == "auto-spline-harness" {
+                let mil_fam_opt = crate::specs::active_military_family(s_fin_hk, eff_e_fin_hk);
+                if let Some(mil_fam) = mil_fam_opt {
+                    let sh_hk = if matches!(mil_fam, "vg95234" | "vg95234_straight" | "vg95234_angle90") {
+                        vals.get("vg_shell_size").and_then(|v| v.as_str()).unwrap_or("auto")
+                    } else {
+                        "auto"
+                    };
+                    let choices = crate::specs::military_pin_choices_for(mil_fam, sh_hk);
+                    let cur_choice = vals.get("mil_pin_choice").and_then(|v| v.as_str()).unwrap_or("");
+                    let cur_wc = vals.get("wire_count").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as u32;
+                    let target_n = crate::specs::parse_mil_pin_choice(cur_choice).unwrap_or(cur_wc);
+                    let mut val_s = target_n.to_string();
+                    if !choices.is_empty()
+                        && !choices.iter().any(|c| c.get("const").and_then(|x| x.as_str()) == Some(val_s.as_str()))
+                    {
+                        if let Some(first_c) = choices.first().and_then(|c| c.get("const")).and_then(|x| x.as_str()) {
+                            val_s = first_c.to_string();
+                        }
+                    }
+                    if let Ok(vn) = val_s.parse::<u32>() {
+                        if vn != cur_wc {
+                            patch.insert("wire_count".to_string(), json!({ "value": vn }));
+                        }
+                    }
+                    patch.insert("mil_pin_choice".to_string(), json!({ "visible": true, "value": val_s }));
+                    merge_field_choices(&mut patch, "mil_pin_choice", choices, 32);
+                } else {
+                    patch.insert("mil_pin_choice".to_string(), json!({ "visible": false }));
+                }
+            }
         }
         return Ok(Value::Object(patch).to_string());
     }
@@ -13666,6 +13702,9 @@ pub(crate) fn update_harness_dialog_fields(
             {
                 set_saved(&mut patch, "vg_shell_size", json!(sh));
             }
+            if let Some(wc) = rec.get("wire_count").and_then(|v| v.as_u64()) {
+                set_saved(&mut patch, "mil_pin_choice", json!(wc.max(1).to_string()));
+            }
         }
     } else if let Some((hid, rec)) = resolved_pol {
         let summary = format_polarity_summary(&hid, &rec);
@@ -13746,6 +13785,57 @@ pub(crate) fn update_harness_dialog_fields(
             &s_fin_ed,
             &e_fin_ed,
         );
+        // v1.39.0: edit-harness 군용 5종 커넥터 쉘별 핀수/배열 드롭다운(`mil_pin_choice`) 동적 필터링 + `wire_count` 동기화
+        let eff_e_fin_ed = resolve_effective_end_finish(&s_fin_ed, &e_fin_ed);
+        if let Some(mil_fam_ed) = crate::specs::active_military_family(&s_fin_ed, eff_e_fin_ed) {
+            let sh_ed = if matches!(mil_fam_ed, "vg95234" | "vg95234_straight" | "vg95234_angle90") {
+                patch
+                    .get("vg_shell_size")
+                    .and_then(|v| v.get("value").or_else(|| v.get("default")))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| vals.get("vg_shell_size").and_then(|v| v.as_str()))
+                    .unwrap_or("auto")
+                    .to_string()
+            } else {
+                "auto".to_string()
+            };
+            let choices = crate::specs::military_pin_choices_for(mil_fam_ed, &sh_ed);
+            let cur_choice = if should_force_load_edit_values {
+                patch
+                    .get("mil_pin_choice")
+                    .and_then(|v| v.get("value").or_else(|| v.get("default")))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                vals.get("mil_pin_choice").and_then(|v| v.as_str()).unwrap_or("").to_string()
+            };
+            let cur_wc = patch
+                .get("wire_count")
+                .and_then(|v| v.get("value").or_else(|| v.get("default")))
+                .and_then(|v| v.as_u64())
+                .or_else(|| vals.get("wire_count").and_then(|v| v.as_u64()))
+                .unwrap_or(1)
+                .max(1) as u32;
+            let target_n = crate::specs::parse_mil_pin_choice(&cur_choice).unwrap_or(cur_wc);
+            let mut val_s = target_n.to_string();
+            if !choices.is_empty()
+                && !choices.iter().any(|c| c.get("const").and_then(|x| x.as_str()) == Some(val_s.as_str()))
+            {
+                if let Some(first_c) = choices.first().and_then(|c| c.get("const")).and_then(|x| x.as_str()) {
+                    val_s = first_c.to_string();
+                }
+            }
+            if let Ok(vn) = val_s.parse::<u32>() {
+                if vn != cur_wc {
+                    patch.insert("wire_count".to_string(), json!({ "value": vn }));
+                }
+            }
+            patch.insert("mil_pin_choice".to_string(), json!({ "visible": true, "value": val_s }));
+            merge_field_choices(&mut patch, "mil_pin_choice", choices, 32);
+        } else {
+            patch.insert("mil_pin_choice".to_string(), json!({ "visible": false }));
+        }
     }
 
     Ok(Value::Object(patch).to_string())
@@ -15128,16 +15218,22 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
     } else {
         old_e_shell
     };
+    let auto_shell_old = crate::specs::auto_vg95234_shell_for_od(old_bundle_od);
+    let auto_shell_new = crate::specs::auto_vg95234_shell_for_od(bundle_od);
+    let wire_count_changed = old_wc != p.wire_count;
     let shell_changed_s = (p.vg_shell_size != "auto" && p.vg_shell_size != old_s_shell)
-        || (p.vg_shell_size == "auto" && old_vg_shell_cfg != "auto");
+        || (p.vg_shell_size == "auto" && old_vg_shell_cfg != "auto")
+        || (req_shell_s == "auto" && auto_shell_old != auto_shell_new);
     let shell_changed_e = (p.vg_shell_size != "auto" && p.vg_shell_size != old_e_shell)
-        || (p.vg_shell_size == "auto" && old_vg_shell_cfg != "auto");
+        || (p.vg_shell_size == "auto" && old_vg_shell_cfg != "auto")
+        || (req_shell_e == "auto" && auto_shell_old != auto_shell_new);
     let need_vg_rebuild_s = is_vg95234_finish(&p.terminal_finish)
         && (old_s_fin_raw != p.terminal_finish
             || old_s_orient != p.start_term_orient
             || old_s_gender != p.start_conn_gender
             || old_s_kind != eff_vg_kind_s_edit
             || shell_changed_s
+            || wire_count_changed
             || (eff_s_angle_deg - old_s_angle_deg).abs() > 0.1
             || rel_s_deg.abs() > 0.1
             || p.start_flip_face != old_s_flip);
@@ -15147,6 +15243,7 @@ fn edit_harness_entry(p: &EditHarnessParams) -> Result<String, PluginError> {
             || old_e_gender != p.end_conn_gender
             || old_e_kind != eff_vg_kind_e_edit
             || shell_changed_e
+            || wire_count_changed
             || (eff_e_angle_deg - old_e_angle_deg).abs() > 0.1
             || rel_e_deg.abs() > 0.1
             || p.end_flip_face != old_e_flip);
@@ -16500,8 +16597,14 @@ pub(crate) fn execute_harness_entry(entry: &str, params: &str) -> Result<String,
             connect_points_line(&p)
         }
         "auto-spline-harness" => {
-            let p: AutoSplineParams = serde_json::from_str(params)
+            let mut p: AutoSplineParams = serde_json::from_str(params)
                 .map_err(|e| invalid_input("params", format!("입력 파라미터 오류: {e}")))?;
+            let eff_e = resolve_effective_end_finish(&p.terminal_finish, &p.terminal_end_finish);
+            if crate::specs::active_military_family(&p.terminal_finish, eff_e).is_some() {
+                if let Some(n) = crate::specs::parse_mil_pin_choice(&p.mil_pin_choice) {
+                    p.wire_count = n.clamp(1, 200);
+                }
+            }
             auto_spline_harness(&p)
         }
         "route-harness" => {
@@ -16515,8 +16618,14 @@ pub(crate) fn execute_harness_entry(entry: &str, params: &str) -> Result<String,
             move_path_points(&p)
         }
         "edit-harness" => {
-            let p: EditHarnessParams = serde_json::from_str(params)
+            let mut p: EditHarnessParams = serde_json::from_str(params)
                 .map_err(|e| invalid_input("params", format!("입력 파라미터 오류: {e}")))?;
+            let eff_e = resolve_effective_end_finish(&p.terminal_finish, &p.terminal_end_finish);
+            if crate::specs::active_military_family(&p.terminal_finish, eff_e).is_some() {
+                if let Some(n) = crate::specs::parse_mil_pin_choice(&p.mil_pin_choice) {
+                    p.wire_count = n.clamp(1, 200);
+                }
+            }
             edit_harness_entry(&p)
         }
         "inspect-harness" => {

@@ -1640,6 +1640,270 @@ pub fn format_military_part_code(
     }
 }
 
+/// v1.39.0: 군용 5종 커넥터(VG95234 / MIL-DTL-5015 / 38999 / 26482 / 83513 Micro-D) 쉘 ↔ 표준 핀 배열 테이블
+#[derive(Debug, Clone, Copy)]
+pub struct MilitaryPinOption {
+    pub shell: &'static str,
+    pub code: &'static str,
+    pub pin_count: u32,
+    pub contact_size: &'static str,
+}
+
+pub const VG95234_PIN_OPTIONS: &[MilitaryPinOption] = &[
+    MilitaryPinOption { shell: "10SL", code: "10SL-4", pin_count: 2, contact_size: "#16" },
+    MilitaryPinOption { shell: "10SL", code: "10SL-3", pin_count: 3, contact_size: "#16" },
+    MilitaryPinOption { shell: "12S",  code: "12S-3",  pin_count: 2, contact_size: "#16" },
+    MilitaryPinOption { shell: "14S",  code: "14S-9",  pin_count: 2, contact_size: "#16" },
+    MilitaryPinOption { shell: "14S",  code: "14S-7",  pin_count: 3, contact_size: "#16" },
+    MilitaryPinOption { shell: "14S",  code: "14S-2",  pin_count: 4, contact_size: "#16" },
+    MilitaryPinOption { shell: "14S",  code: "14S-5",  pin_count: 5, contact_size: "#16" },
+    MilitaryPinOption { shell: "14S",  code: "14S-6",  pin_count: 6, contact_size: "#16" },
+    MilitaryPinOption { shell: "16S",  code: "16S-4",  pin_count: 2, contact_size: "#16" },
+    MilitaryPinOption { shell: "16S",  code: "16S-5",  pin_count: 3, contact_size: "#16" },
+    MilitaryPinOption { shell: "16S",  code: "16S-1",  pin_count: 7, contact_size: "#16" },
+    MilitaryPinOption { shell: "16",   code: "16-11",  pin_count: 2, contact_size: "#12" },
+    MilitaryPinOption { shell: "16",   code: "16-10",  pin_count: 3, contact_size: "#12" },
+    MilitaryPinOption { shell: "16",   code: "16-9",   pin_count: 4, contact_size: "#12/#16" },
+    MilitaryPinOption { shell: "18",   code: "18-3",   pin_count: 2, contact_size: "#12" },
+    MilitaryPinOption { shell: "18",   code: "18-10",  pin_count: 4, contact_size: "#12" },
+    MilitaryPinOption { shell: "18",   code: "18-11",  pin_count: 5, contact_size: "#12" },
+    MilitaryPinOption { shell: "18",   code: "18-12",  pin_count: 6, contact_size: "#16" },
+    MilitaryPinOption { shell: "18",   code: "18-9",   pin_count: 7, contact_size: "#12/#16" },
+    MilitaryPinOption { shell: "18",   code: "18-8",   pin_count: 8, contact_size: "#12/#16" },
+    MilitaryPinOption { shell: "18",   code: "18-1",   pin_count: 10, contact_size: "#16" },
+    MilitaryPinOption { shell: "20",   code: "20-2",   pin_count: 1, contact_size: "#0" },
+    MilitaryPinOption { shell: "20",   code: "20-4",   pin_count: 4, contact_size: "#12" },
+    MilitaryPinOption { shell: "20",   code: "20-15",  pin_count: 7, contact_size: "#12" },
+    MilitaryPinOption { shell: "20",   code: "20-7",   pin_count: 8, contact_size: "#16" },
+    MilitaryPinOption { shell: "20",   code: "20-16",  pin_count: 9, contact_size: "#12/#16" },
+    MilitaryPinOption { shell: "20",   code: "20-27",  pin_count: 14, contact_size: "#16" },
+    MilitaryPinOption { shell: "20",   code: "20-29",  pin_count: 17, contact_size: "#16" },
+    MilitaryPinOption { shell: "22",   code: "22-2",   pin_count: 3, contact_size: "#8" },
+    MilitaryPinOption { shell: "22",   code: "22-22",  pin_count: 4, contact_size: "#8" },
+    MilitaryPinOption { shell: "22",   code: "22-23",  pin_count: 8, contact_size: "#12" },
+    MilitaryPinOption { shell: "22",   code: "22-19",  pin_count: 14, contact_size: "#16" },
+    MilitaryPinOption { shell: "22",   code: "22-14",  pin_count: 19, contact_size: "#16" },
+    MilitaryPinOption { shell: "24",   code: "24-2",   pin_count: 7, contact_size: "#12" },
+    MilitaryPinOption { shell: "24",   code: "24-10",  pin_count: 7, contact_size: "#8" },
+    MilitaryPinOption { shell: "24",   code: "24-11",  pin_count: 9, contact_size: "#8/#12" },
+    MilitaryPinOption { shell: "24",   code: "24-5",   pin_count: 16, contact_size: "#16" },
+    MilitaryPinOption { shell: "24",   code: "24-28",  pin_count: 24, contact_size: "#16" },
+    MilitaryPinOption { shell: "28",   code: "28-6",   pin_count: 3, contact_size: "#4" },
+    MilitaryPinOption { shell: "28",   code: "28-2",   pin_count: 14, contact_size: "#12/#16" },
+    MilitaryPinOption { shell: "28",   code: "28-16",  pin_count: 20, contact_size: "#16" },
+    MilitaryPinOption { shell: "28",   code: "28-11",  pin_count: 22, contact_size: "#12/#16" },
+    MilitaryPinOption { shell: "28",   code: "28-12",  pin_count: 26, contact_size: "#16" },
+    MilitaryPinOption { shell: "28",   code: "28-21",  pin_count: 37, contact_size: "#16" },
+    MilitaryPinOption { shell: "32",   code: "32-17",  pin_count: 4, contact_size: "#4" },
+    MilitaryPinOption { shell: "32",   code: "32-1",   pin_count: 5, contact_size: "#0/#12" },
+    MilitaryPinOption { shell: "32",   code: "32-6",   pin_count: 23, contact_size: "#4/#8/#12/#16" },
+    MilitaryPinOption { shell: "32",   code: "32-7",   pin_count: 35, contact_size: "#12/#16" },
+    MilitaryPinOption { shell: "36",   code: "36-5",   pin_count: 4, contact_size: "#0" },
+    MilitaryPinOption { shell: "36",   code: "36-6",   pin_count: 6, contact_size: "#0/#4" },
+    MilitaryPinOption { shell: "36",   code: "36-9",   pin_count: 31, contact_size: "#4/#8/#12/#16" },
+    MilitaryPinOption { shell: "36",   code: "36-15",  pin_count: 35, contact_size: "#16" },
+    MilitaryPinOption { shell: "36",   code: "36-10",  pin_count: 48, contact_size: "#16" },
+];
+
+pub const MIL38999_PIN_OPTIONS: &[MilitaryPinOption] = &[
+    MilitaryPinOption { shell: "09", code: "9-98",  pin_count: 3, contact_size: "#20" },
+    MilitaryPinOption { shell: "09", code: "9-35",  pin_count: 6, contact_size: "#22D" },
+    MilitaryPinOption { shell: "11", code: "11-2",  pin_count: 2, contact_size: "#16" },
+    MilitaryPinOption { shell: "11", code: "11-4",  pin_count: 4, contact_size: "#20" },
+    MilitaryPinOption { shell: "11", code: "11-5",  pin_count: 5, contact_size: "#20" },
+    MilitaryPinOption { shell: "11", code: "11-98", pin_count: 6, contact_size: "#20" },
+    MilitaryPinOption { shell: "11", code: "11-35", pin_count: 13, contact_size: "#22D" },
+    MilitaryPinOption { shell: "13", code: "13-4",  pin_count: 4, contact_size: "#16" },
+    MilitaryPinOption { shell: "13", code: "13-8",  pin_count: 8, contact_size: "#20" },
+    MilitaryPinOption { shell: "13", code: "13-98", pin_count: 10, contact_size: "#20" },
+    MilitaryPinOption { shell: "13", code: "13-35", pin_count: 22, contact_size: "#22D" },
+    MilitaryPinOption { shell: "15", code: "15-5",  pin_count: 5, contact_size: "#16" },
+    MilitaryPinOption { shell: "15", code: "15-15", pin_count: 15, contact_size: "#16/#20" },
+    MilitaryPinOption { shell: "15", code: "15-18", pin_count: 18, contact_size: "#20" },
+    MilitaryPinOption { shell: "15", code: "15-19", pin_count: 19, contact_size: "#20" },
+    MilitaryPinOption { shell: "15", code: "15-35", pin_count: 37, contact_size: "#22D" },
+    MilitaryPinOption { shell: "17", code: "17-6",  pin_count: 6, contact_size: "#12" },
+    MilitaryPinOption { shell: "17", code: "17-8",  pin_count: 8, contact_size: "#16" },
+    MilitaryPinOption { shell: "17", code: "17-26", pin_count: 26, contact_size: "#20" },
+    MilitaryPinOption { shell: "17", code: "17-35", pin_count: 55, contact_size: "#22D" },
+    MilitaryPinOption { shell: "19", code: "19-11", pin_count: 11, contact_size: "#16" },
+    MilitaryPinOption { shell: "19", code: "19-32", pin_count: 32, contact_size: "#20" },
+    MilitaryPinOption { shell: "19", code: "19-35", pin_count: 66, contact_size: "#22D" },
+    MilitaryPinOption { shell: "21", code: "21-11", pin_count: 11, contact_size: "#12" },
+    MilitaryPinOption { shell: "21", code: "21-16", pin_count: 16, contact_size: "#16" },
+    MilitaryPinOption { shell: "21", code: "21-41", pin_count: 41, contact_size: "#20" },
+    MilitaryPinOption { shell: "21", code: "21-35", pin_count: 79, contact_size: "#22D" },
+    MilitaryPinOption { shell: "23", code: "23-21", pin_count: 21, contact_size: "#16" },
+    MilitaryPinOption { shell: "23", code: "23-53", pin_count: 53, contact_size: "#20" },
+    MilitaryPinOption { shell: "23", code: "23-55", pin_count: 55, contact_size: "#20" },
+    MilitaryPinOption { shell: "25", code: "25-19", pin_count: 19, contact_size: "#12" },
+    MilitaryPinOption { shell: "25", code: "25-24", pin_count: 24, contact_size: "#12/#16" },
+    MilitaryPinOption { shell: "25", code: "25-29", pin_count: 29, contact_size: "#16" },
+    MilitaryPinOption { shell: "25", code: "25-61", pin_count: 61, contact_size: "#20" },
+];
+
+pub const MIL26482_PIN_OPTIONS: &[MilitaryPinOption] = &[
+    MilitaryPinOption { shell: "08", code: "8-2",   pin_count: 2, contact_size: "#20" },
+    MilitaryPinOption { shell: "08", code: "8-3",   pin_count: 3, contact_size: "#20" },
+    MilitaryPinOption { shell: "08", code: "8-4",   pin_count: 4, contact_size: "#20" },
+    MilitaryPinOption { shell: "10", code: "10-6",  pin_count: 6, contact_size: "#20" },
+    MilitaryPinOption { shell: "12", code: "12-3",  pin_count: 3, contact_size: "#16" },
+    MilitaryPinOption { shell: "12", code: "12-8",  pin_count: 8, contact_size: "#20" },
+    MilitaryPinOption { shell: "12", code: "12-10", pin_count: 10, contact_size: "#20" },
+    MilitaryPinOption { shell: "14", code: "14-5",  pin_count: 5, contact_size: "#16" },
+    MilitaryPinOption { shell: "14", code: "14-12", pin_count: 12, contact_size: "#16/#20" },
+    MilitaryPinOption { shell: "14", code: "14-15", pin_count: 15, contact_size: "#16/#20" },
+    MilitaryPinOption { shell: "14", code: "14-18", pin_count: 18, contact_size: "#20" },
+    MilitaryPinOption { shell: "14", code: "14-19", pin_count: 19, contact_size: "#20" },
+    MilitaryPinOption { shell: "16", code: "16-8",  pin_count: 8, contact_size: "#16" },
+    MilitaryPinOption { shell: "16", code: "16-23", pin_count: 23, contact_size: "#16/#20" },
+    MilitaryPinOption { shell: "16", code: "16-26", pin_count: 26, contact_size: "#20" },
+    MilitaryPinOption { shell: "18", code: "18-11", pin_count: 11, contact_size: "#16" },
+    MilitaryPinOption { shell: "18", code: "18-32", pin_count: 32, contact_size: "#20" },
+    MilitaryPinOption { shell: "20", code: "20-16", pin_count: 16, contact_size: "#16" },
+    MilitaryPinOption { shell: "20", code: "20-39", pin_count: 39, contact_size: "#16/#20" },
+    MilitaryPinOption { shell: "20", code: "20-41", pin_count: 41, contact_size: "#20" },
+    MilitaryPinOption { shell: "22", code: "22-21", pin_count: 21, contact_size: "#16" },
+    MilitaryPinOption { shell: "22", code: "22-41", pin_count: 41, contact_size: "#16/#20" },
+    MilitaryPinOption { shell: "22", code: "22-55", pin_count: 55, contact_size: "#20" },
+];
+
+pub const MICROD_PIN_OPTIONS: &[MilitaryPinOption] = &[
+    MilitaryPinOption { shell: "A(9P)",  code: "9P",  pin_count: 9,  contact_size: "#24" },
+    MilitaryPinOption { shell: "B(15P)", code: "15P", pin_count: 15, contact_size: "#24" },
+    MilitaryPinOption { shell: "C(21P)", code: "21P", pin_count: 21, contact_size: "#24" },
+    MilitaryPinOption { shell: "D(25P)", code: "25P", pin_count: 25, contact_size: "#24" },
+    MilitaryPinOption { shell: "E(31P)", code: "31P", pin_count: 31, contact_size: "#24" },
+    MilitaryPinOption { shell: "F(37P)", code: "37P", pin_count: 37, contact_size: "#24" },
+    MilitaryPinOption { shell: "G(51P)", code: "51P", pin_count: 51, contact_size: "#24" },
+];
+
+/// 군용 커넥터 종류 문자열을 표준 테이블로 매핑합니다.
+pub fn military_pin_table(finish: &str) -> Option<&'static [MilitaryPinOption]> {
+    match finish {
+        "vg95234" | "vg95234_straight" | "vg95234_angle90" | "conn_mil5015" => Some(VG95234_PIN_OPTIONS),
+        "conn_mil38999" => Some(MIL38999_PIN_OPTIONS),
+        "conn_mil26482" => Some(MIL26482_PIN_OPTIONS),
+        "conn_microd" => Some(MICROD_PIN_OPTIONS),
+        _ => None,
+    }
+}
+
+/// 시작/끝 단자 중 우선 적용할 군용 커넥터 패밀리를 반환합니다 (VG95234 우선).
+pub fn active_military_family<'a>(start_fin: &'a str, end_fin: &'a str) -> Option<&'a str> {
+    if matches!(start_fin, "vg95234" | "vg95234_straight" | "vg95234_angle90") {
+        Some(start_fin)
+    } else if matches!(end_fin, "vg95234" | "vg95234_straight" | "vg95234_angle90") {
+        Some(end_fin)
+    } else if is_military_connector_finish(start_fin) {
+        Some(start_fin)
+    } else if is_military_connector_finish(end_fin) {
+        Some(end_fin)
+    } else {
+        None
+    }
+}
+
+/// `mil_pin_choice` 문자열(`"7"`, `"18-1"`, `"18-1|10"`, `""`)에서 핀 수를 파싱합니다.
+pub fn parse_mil_pin_choice(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    if let Some((_, tail)) = s.rsplit_once('|') {
+        if let Ok(n) = tail.trim().parse::<u32>() {
+            if n >= 1 {
+                return Some(n.clamp(1, 200));
+            }
+        }
+    }
+    if let Ok(n) = s.parse::<u32>() {
+        if n >= 1 {
+            return Some(n.clamp(1, 200));
+        }
+    }
+    // 배열 코드(예: "18-1")로도 역조회 허용
+    for tbl in [VG95234_PIN_OPTIONS, MIL38999_PIN_OPTIONS, MIL26482_PIN_OPTIONS, MICROD_PIN_OPTIONS] {
+        if let Some(opt) = tbl.iter().find(|o| o.code.eq_ignore_ascii_case(s)) {
+            return Some(opt.pin_count);
+        }
+    }
+    None
+}
+
+/// 선택한 군용 커넥터와 쉘 크기에 따라 드롭다운 `choices` 배열을 생성합니다.
+/// - `shell == "auto"`(또는 빈 값): 전체 대표 핀수를 중복 제거해 오름차순으로 보여주고 추천 쉘을 함께 표기합니다.
+/// - 특정 쉘(예: `"20"`): 해당 쉘에서 실제 적용 가능한 핀수(배열)만 필터링해 표시합니다.
+pub fn military_pin_choices_for(finish: &str, shell: &str) -> Vec<serde_json::Value> {
+    let Some(tbl) = military_pin_table(finish) else {
+        return Vec::new();
+    };
+    let sh_trim = shell.trim();
+    let is_auto = sh_trim.is_empty() || sh_trim.eq_ignore_ascii_case("auto");
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    let mut seen: Vec<u32> = Vec::new();
+    let is_vg_or_5015 = matches!(finish, "vg95234" | "vg95234_straight" | "vg95234_angle90" | "conn_mil5015");
+
+    if !is_auto && is_vg_or_5015 {
+        let mut filtered: Vec<&MilitaryPinOption> = tbl
+            .iter()
+            .filter(|o| o.shell.eq_ignore_ascii_case(sh_trim))
+            .collect();
+        filtered.sort_by_key(|o| o.pin_count);
+        for o in filtered {
+            if seen.contains(&o.pin_count) {
+                continue;
+            }
+            seen.push(o.pin_count);
+            out.push(serde_json::json!({
+                "const": o.pin_count.to_string(),
+                "title": format!("{}핀 · {} ({})", o.pin_count, o.code, o.contact_size)
+            }));
+        }
+    } else {
+        let mut all_sorted: Vec<&MilitaryPinOption> = tbl.iter().collect();
+        all_sorted.sort_by_key(|o| (o.pin_count, o.shell));
+        for o in all_sorted {
+            if seen.contains(&o.pin_count) {
+                continue;
+            }
+            seen.push(o.pin_count);
+            let title = if finish == "conn_microd" {
+                format!("{}핀 · Shell {}", o.pin_count, o.shell)
+            } else {
+                format!("{}핀 · Shell {} · {} ({})", o.pin_count, o.shell, o.code, o.contact_size)
+            };
+            out.push(serde_json::json!({
+                "const": o.pin_count.to_string(),
+                "title": title
+            }));
+        }
+    }
+    out
+}
+
+/// 특정 VG95234/MIL-5015 쉘에서 허용되는 핀수인지 확인합니다 (드롭다운 안내·보정용).
+#[allow(dead_code)]
+pub fn is_valid_pin_count_for_shell(finish: &str, shell: &str, pin_count: u32) -> bool {
+    let sh_trim = shell.trim();
+    if sh_trim.is_empty() || sh_trim.eq_ignore_ascii_case("auto") {
+        return true;
+    }
+    let Some(tbl) = military_pin_table(finish) else {
+        return true;
+    };
+    let is_vg_or_5015 = matches!(finish, "vg95234" | "vg95234_straight" | "vg95234_angle90" | "conn_mil5015");
+    if !is_vg_or_5015 {
+        return true;
+    }
+    let any_shell = tbl.iter().any(|o| o.shell.eq_ignore_ascii_case(sh_trim));
+    if !any_shell {
+        return true;
+    }
+    tbl.iter()
+        .any(|o| o.shell.eq_ignore_ascii_case(sh_trim) && o.pin_count == pin_count)
+}
+
 /// v1.17.0: XT30/60/90·Anderson 무외피 2선(적/흑 밀착 병렬) 위 보호피복 적용 시 두 선을 모두 감싸는 등가 외경(mm) 산출
 pub fn effective_twin_sleeve_base_od(single_core_od_mm: f64, bundle_od_mm: f64) -> f64 {
     let wire_od = single_core_od_mm.clamp(1.6, 5.2);
